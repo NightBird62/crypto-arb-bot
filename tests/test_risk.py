@@ -195,3 +195,38 @@ def test_min_spread_threshold_rejects_004_when_threshold_is_005(
         default_taker_fee=Decimal("0.001"),
     )
     assert strategy.evaluate(state, "SOL/USDT") is None
+
+
+def test_risk_manager_respects_configured_negative_test_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Allow non-positive test spreads only when min_spread_pct is explicitly <= 0."""
+    fixed_now_s = 1_730_000_300.0
+    monkeypatch.setattr(time, "time", lambda: fixed_now_s)
+    now_ms = 1_730_000_300_000
+
+    test_risk = RiskManager(
+        min_spread_pct=Decimal("-0.01"),
+        max_trades_per_min=10,
+        trade_size_usdt=Decimal("50.0"),
+    )
+    negative_in_range = _make_signal(
+        spread_net_pct="-0.005",
+        estimated_profit_usdt="-0.0025",
+        timestamp_ms=now_ms,
+    )
+    negative_below_threshold = _make_signal(
+        spread_net_pct="-0.02",
+        estimated_profit_usdt="-0.01",
+        timestamp_ms=now_ms,
+    )
+
+    assert test_risk.validate(negative_in_range) is True
+    assert test_risk.validate(negative_below_threshold) is False
+
+    prod_risk = RiskManager(
+        min_spread_pct=Decimal("0.05"),
+        max_trades_per_min=10,
+        trade_size_usdt=Decimal("50.0"),
+    )
+    assert prod_risk.validate(negative_in_range) is False

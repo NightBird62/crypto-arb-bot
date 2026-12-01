@@ -12,12 +12,65 @@ pairs:
   - "SOL/USDT"
   - "LINK/USDT"
   - "ARB/USDT"
+  - "RUNE/USDT"
+  - "ZEN/USDT"
+  - "UNI/USDT"
+  - "RENDER/USDT"
 
 risk:
   min_spread_pct: "0.05"
   max_quote_age_ms: 2000
   max_trades_per_min: 10
-  default_trade_size_usdt: "50.0"
+  default_trade_size_usdt: "25.0"
+  pair_cooldown_ms: 5000
+  same_quote_cooldown_ms: 30000
+  failure_cooldown_ms: 30000
+
+paper:
+  initial_usdt_balance: "1000.0"
+  initial_crypto_balance: "0"
+  initial_crypto_value_usdt: "250.0"
+  auto_rebalance: true
+  rebalance_delay_ms: 300000
+  rebalance_fee_pct: "0.001"
+
+simulation:
+  enabled: true
+  use_l2_orderbook: true
+  unwind_one_leg: true
+  enforce_exchange_rules: true
+  rest_metadata_sync: true
+  rest_metadata_sync_interval_s: 60
+  rest_rtt_probe_interval_s: 15
+  rest_simulation_enabled: true
+  order_type: "limit_ioc"
+  ioc_slippage_bps: "5"
+  fee_currency_mode: "base_on_buy"
+  block_on_suspended_transfers: true
+  require_open_transfers: true
+  assume_withdraw_matches_deposit_when_unknown: true
+  withdraw_processing_ms: 90000
+  telemetry_sync_interval_ms: 5000
+  telemetry_ttl_ms: 60000
+  book_level_step_bps: "10"
+  partial_fill_only: true
+  max_depth_multiplier: "3"
+  abort_if_unprofitable_on_arrival: false
+  exchanges:
+    binance:
+      base_network_rtt_ms: 80
+      base_feed_delay_ms: 25
+      order_processing_ms: 45
+      fallback_jitter_ms: 30
+      rest_max_orders: 50
+      rest_window_ms: 10000
+    bybit:
+      base_network_rtt_ms: 100
+      base_feed_delay_ms: 30
+      order_processing_ms: 60
+      fallback_jitter_ms: 40
+      rest_max_orders: 100
+      rest_window_ms: 5000
 
 storage:
   db_path: "data/trades.db"

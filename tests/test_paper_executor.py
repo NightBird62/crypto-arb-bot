@@ -165,3 +165,65 @@ async def test_paper_executor_rejects_insufficient_usdt_or_base_reserve() -> Non
     assert "Insufficient SOL" in res_sol.error_message
     assert low_sol_exec.get_balance("binance", "USDT") == Decimal("1000.0")
     assert low_sol_exec.get_balance("bybit", "SOL") == Decimal("0.25")
+
+
+@pytest.mark.asyncio
+async def test_paper_executor_auto_rebalance_conserves_total_portfolio() -> None:
+    """Verify auto_rebalance shifts surplus across exchanges while conserving total balances."""
+    executor = PaperExecutor(
+        trade_size_usdt=Decimal("50.0"),
+        initial_balances={
+            "binance": {"USDT": Decimal("120.0"), "RUNE": Decimal("0")},
+            "bybit": {"USDT": Decimal("200.0"), "RUNE": Decimal("300.0")},
+        },
+        taker_fees={"binance": Decimal("0.001"), "bybit": Decimal("0.001")},
+        auto_rebalance=True,
+    )
+
+    signal = _make_signal(
+        pair="RUNE/USDT",
+        buy_exchange="binance",
+        sell_exchange="bybit",
+        buy_price="0.50",
+        sell_price="0.51",
+        spread_net_pct="1.80",
+        estimated_profit_usdt="0.90",
+    )
+
+    total_usdt_start = executor.get_balance("binance", "USDT") + executor.get_balance("bybit", "USDT")
+    total_rune_start = executor.get_balance("binance", "RUNE") + executor.get_balance("bybit", "RUNE")
+    total_net_pnl = Decimal("0")
+
+    # Trades 1-5 each need 100 RUNE (exceeds Bybit's initial 300 RUNE) and $50.05 USDT
+    # (exceeds Binance's initial $120 USDT); auto_rebalance shifts surplus back and forth
+    # while conserving total portfolio RUNE and exact total USDT + net PnL.
+    results = []
+    for _ in range(5):
+        res = await executor.execute_arbitrage(signal)
+        results.append(res)
+        if res.success:
+            total_net_pnl += res.net_pnl_usdt
+
+    assert all(r.success for r in results)
+
+    total_usdt_end = executor.get_balance("binance", "USDT") + executor.get_balance("bybit", "USDT")
+    total_rune_end = executor.get_balance("binance", "RUNE") + executor.get_balance("bybit", "RUNE")
+
+    assert total_rune_end == total_rune_start
+    assert total_usdt_end == total_usdt_start + total_net_pnl
+
+    # When total aggregate reserve across all exchanges is insufficient, trade still fails cleanly.
+    depleted = PaperExecutor(
+        trade_size_usdt=Decimal("50.0"),
+        initial_balances={
+            "binance": {"USDT": Decimal("200.0"), "RUNE": Decimal("40.0")},
+            "bybit": {"USDT": Decimal("200.0"), "RUNE": Decimal("40.0")},
+        },
+        auto_rebalance=True,
+    )
+    failed = await depleted.execute_arbitrage(signal)
+    assert failed.success is False
+    assert failed.error_message is not None
+    assert "Insufficient RUNE reserve" in failed.error_message
+    assert depleted.get_balance("binance", "RUNE") == Decimal("40.0")
+    assert depleted.get_balance("bybit", "RUNE") == Decimal("40.0")

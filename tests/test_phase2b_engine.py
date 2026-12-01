@@ -16,7 +16,12 @@ from arb_bot.core.market_state import MarketState
 from arb_bot.core.models import Quote, TradeSignal
 from arb_bot.core.risk import RiskManager
 from arb_bot.core.strategy import ArbitrageStrategy
-from arb_bot.services.engine import load_config, process_quote, run_engine
+from arb_bot.services.engine import (
+    TradeCooldownTracker,
+    load_config,
+    process_quote,
+    run_engine,
+)
 
 
 def _now_ms() -> int:
@@ -297,3 +302,161 @@ async def test_engine_pipeline_and_graceful_shutdown(tmp_path: Path) -> None:
         res2 = await process_quote(quotes[1], state, strat, risk, executor, mem_repo)
         assert res1 is None
         assert res2 is not None and res2.success is True
+
+
+@pytest.mark.asyncio
+async def test_engine_bootstraps_market_state_and_resumes_stream_id(tmp_path: Path) -> None:
+    now_ms = _now_ms()
+    cached_bybit = _make_quote("bybit", "ARB/USDT", "1.0040", "1.0050", ts_ms=now_ms - 500)
+    live_binance = _make_quote("binance", "ARB/USDT", "0.9990", "1.0000", ts_ms=now_ms)
+
+    class BootstrappableBus(MessageBus):
+        def __init__(self) -> None:
+            self.resumed_start_id: str | None = None
+
+        async def publish_quote(self, quote: Quote) -> None:
+            return None
+
+        async def fetch_latest_quotes(self, count: int = 500) -> tuple[list[Quote], str | None]:
+            return [cached_bybit], "1730000000000-42"
+
+        async def subscribe_quotes(self, start_id: str = "$") -> AsyncIterator[Quote]:
+            self.resumed_start_id = start_id
+            yield live_binance
+
+    config = load_config("config/config.yaml")
+    db_file = tmp_path / "bootstrap_trades.db"
+    config["storage"] = {"db_path": str(db_file)}
+
+    bus = BootstrappableBus()
+    executor = PaperExecutor(trade_size_usdt=Decimal("50.0"))
+    repo = SqliteRepository(db_path=db_file)
+    await repo.initialize()
+
+    await run_engine(
+        config,
+        redis_bus=bus,
+        executor=executor,
+        repository=repo,
+        stop_event=asyncio.Event(),
+    )
+
+    saved = await repo.get_recent_trades(limit=10)
+    await repo.close()
+
+    assert bus.resumed_start_id == "1730000000000-42"
+    assert len(saved) == 1
+    assert saved[0].buy_exchange == "binance"
+    assert saved[0].sell_exchange == "bybit"
+    assert saved[0].success is True
+
+
+@pytest.mark.asyncio
+async def test_failed_execution_does_not_starve_other_pairs_and_cooldown_dedups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    current_s = 1_730_000_500.0
+    monkeypatch.setattr(time, "time", lambda: current_s)
+    now_ms = int(current_s * 1000)
+
+    state = MarketState()
+    strategy = ArbitrageStrategy(
+        min_spread_pct=Decimal("0.05"),
+        max_quote_age_ms=2000,
+        trade_size_usdt=Decimal("50.0"),
+        default_taker_fee=Decimal("0.001"),
+    )
+    # Tight rate limit of 1 trade/min to prove failed RUNE execution does not consume the slot
+    risk = RiskManager(
+        min_spread_pct=Decimal("0.05"),
+        max_trades_per_min=1,
+        trade_size_usdt=Decimal("50.0"),
+    )
+    executor = PaperExecutor(
+        trade_size_usdt=Decimal("50.0"),
+        initial_balances={
+            "binance": {"USDT": Decimal("1000"), "RUNE": Decimal("100"), "SOL": Decimal("10")},
+            "bybit": {"USDT": Decimal("1000"), "RUNE": Decimal("1"), "SOL": Decimal("10")},
+        },
+        auto_rebalance=False,
+    )
+    tracker = TradeCooldownTracker(
+        pair_cooldown_ms=5000,
+        same_quote_cooldown_ms=30_000,
+        failure_cooldown_ms=30_000,
+    )
+
+    async with SqliteRepository(db_path=":memory:") as repo:
+        # RUNE/USDT signal fails due to insufficient RUNE on bybit
+        await process_quote(
+            _make_quote("bybit", "RUNE/USDT", "0.5860", "0.5870", ts_ms=now_ms),
+            state,
+            strategy,
+            risk,
+            executor,
+            repo,
+            cooldown_tracker=tracker,
+        )
+        res_rune_fail = await process_quote(
+            _make_quote("binance", "RUNE/USDT", "0.5790", "0.5800", ts_ms=now_ms),
+            state,
+            strategy,
+            risk,
+            executor,
+            repo,
+            cooldown_tracker=tracker,
+        )
+        assert res_rune_fail is not None
+        assert res_rune_fail.success is False
+
+        # Subsequent RUNE quote within failure_cooldown_ms is suppressed without hitting DB
+        res_rune_suppressed = await process_quote(
+            _make_quote("binance", "RUNE/USDT", "0.5790", "0.5800", ts_ms=now_ms + 500),
+            state,
+            strategy,
+            risk,
+            executor,
+            repo,
+            cooldown_tracker=tracker,
+        )
+        assert res_rune_suppressed is None
+
+        # SOL/USDT must STILL succeed because failed RUNE trade did NOT consume the 1/min slot
+        await process_quote(
+            _make_quote("bybit", "SOL/USDT", "100.40", "100.50", ts_ms=now_ms),
+            state,
+            strategy,
+            risk,
+            executor,
+            repo,
+            cooldown_tracker=tracker,
+        )
+        res_sol = await process_quote(
+            _make_quote("binance", "SOL/USDT", "99.90", "100.00", ts_ms=now_ms),
+            state,
+            strategy,
+            risk,
+            executor,
+            repo,
+            cooldown_tracker=tracker,
+        )
+        assert res_sol is not None
+        assert res_sol.success is True
+
+        # Unchanged SOL refresh quote within same_quote_cooldown_ms is suppressed
+        current_s += 6.0
+        now_ms = int(current_s * 1000)
+        res_sol_dup = await process_quote(
+            _make_quote("binance", "SOL/USDT", "99.90", "100.00", ts_ms=now_ms),
+            state,
+            strategy,
+            risk,
+            executor,
+            repo,
+            cooldown_tracker=tracker,
+        )
+        assert res_sol_dup is None
+
+        recent = await repo.get_recent_trades(limit=10)
+        assert len(recent) == 2
+        assert sum(1 for r in recent if r.success) == 1

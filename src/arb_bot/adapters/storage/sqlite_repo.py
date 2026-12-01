@@ -1,6 +1,7 @@
 """Async SQLite adapter implementing the TradeRepository port."""
 
 import asyncio
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from types import TracebackType
@@ -10,6 +11,21 @@ from loguru import logger
 
 from arb_bot.core.interfaces import TradeRepository
 from arb_bot.core.models import ExecutionResult
+
+ZERO = Decimal("0")
+
+
+@dataclass(frozen=True)
+class ProfitSummary:
+    """Exact Decimal profit and fee summary aggregated from persisted trades."""
+
+    total_trades: int
+    successful_trades: int
+    failed_trades: int
+    total_net_pnl_usdt: Decimal
+    total_fees_usdt: Decimal
+    total_gross_pnl_usdt: Decimal
+    pnl_by_pair: dict[str, Decimal]
 
 CREATE_TRADES_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS trades (
@@ -26,6 +42,29 @@ CREATE TABLE IF NOT EXISTS trades (
     success INTEGER NOT NULL,
     error_message TEXT
 );
+"""
+
+CREATE_REBALANCE_FEES_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS rebalance_fees (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp_ms INTEGER NOT NULL,
+    asset TEXT NOT NULL,
+    from_exchange TEXT NOT NULL,
+    to_exchange TEXT NOT NULL,
+    fee_amount TEXT NOT NULL,
+    fee_usdt TEXT NOT NULL
+);
+"""
+
+INSERT_REBALANCE_FEE_SQL = """
+INSERT INTO rebalance_fees (
+    timestamp_ms,
+    asset,
+    from_exchange,
+    to_exchange,
+    fee_amount,
+    fee_usdt
+) VALUES (?, ?, ?, ?, ?, ?);
 """
 
 INSERT_TRADE_SQL = """
@@ -93,9 +132,11 @@ class SqliteRepository(TradeRepository):
                 await asyncio.to_thread(db_file.parent.mkdir, parents=True, exist_ok=True)
 
             self._conn = await aiosqlite.connect(self._db_path_str)
+            await self._conn.execute("PRAGMA busy_timeout=5000;")
             if self._db_path_str != ":memory:":
                 await self._conn.execute("PRAGMA journal_mode=WAL;")
             await self._conn.execute(CREATE_TRADES_TABLE_SQL)
+            await self._conn.execute(CREATE_REBALANCE_FEES_TABLE_SQL)
             await self._conn.commit()
             logger.info("Initialized SQLite trade repository at {}", self._db_path_str)
 
@@ -134,6 +175,31 @@ class SqliteRepository(TradeRepository):
         )
         await conn.commit()
 
+    async def save_rebalance_fee(
+        self,
+        *,
+        timestamp_ms: int,
+        asset: str,
+        from_exchange: str,
+        to_exchange: str,
+        fee_amount: Decimal,
+        fee_usdt: Decimal,
+    ) -> None:
+        """Persist a settled rebalance transfer fee in USDT for accurate net P&L."""
+        conn = await self._ensure_connection()
+        await conn.execute(
+            INSERT_REBALANCE_FEE_SQL,
+            (
+                timestamp_ms,
+                asset,
+                from_exchange,
+                to_exchange,
+                str(fee_amount),
+                str(fee_usdt),
+            ),
+        )
+        await conn.commit()
+
     async def get_recent_trades(self, limit: int) -> list[ExecutionResult]:
         """Retrieve up to `limit` most recent execution results with exact Decimals."""
         if limit <= 0:
@@ -162,10 +228,77 @@ class SqliteRepository(TradeRepository):
             )
         return results
 
+    async def get_profit_summary(self) -> ProfitSummary:
+        """Aggregate exact Decimal profit and fee totals from the `trades` table."""
+        conn = await self._ensure_connection()
+        async with conn.execute(
+            "SELECT pair, net_pnl_usdt, fees_total_usdt, success FROM trades;"
+        ) as cursor:
+            rows = await cursor.fetchall()
+
+        total_trades = 0
+        successful_trades = 0
+        failed_trades = 0
+        total_net = ZERO
+        total_fees = ZERO
+        pnl_by_pair: dict[str, Decimal] = {}
+
+        for row in rows:
+            total_trades += 1
+            pair = str(row[0])
+            net_pnl = Decimal(str(row[1]))
+            fees = Decimal(str(row[2]))
+            is_success = bool(row[3])
+            if is_success:
+                successful_trades += 1
+                total_net += net_pnl
+                total_fees += fees
+                pnl_by_pair[pair] = pnl_by_pair.get(pair, ZERO) + net_pnl
+            else:
+                failed_trades += 1
+
+        async with conn.execute("SELECT fee_usdt FROM rebalance_fees;") as cursor:
+            rebalance_rows = await cursor.fetchall()
+
+        rebalance_fees_usdt = ZERO
+        for row in rebalance_rows:
+            rebalance_fees_usdt += Decimal(str(row[0]))
+
+        total_gross = total_net + total_fees
+        total_fees += rebalance_fees_usdt
+        total_net -= rebalance_fees_usdt
+
+        return ProfitSummary(
+            total_trades=total_trades,
+            successful_trades=successful_trades,
+            failed_trades=failed_trades,
+            total_net_pnl_usdt=total_net,
+            total_fees_usdt=total_fees,
+            total_gross_pnl_usdt=total_gross,
+            pnl_by_pair=pnl_by_pair,
+        )
+
+    async def reset_trades(self) -> int:
+        """Delete all persisted trades and rebalance fees from SQLite and checkpoint WAL."""
+        conn = await self._ensure_connection()
+        async with conn.execute("DELETE FROM trades;") as cursor:
+            deleted_count = cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
+        await conn.execute("DELETE FROM rebalance_fees;")
+        await conn.commit()
+        if self._db_path_str != ":memory:":
+            await conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        logger.info("Reset SQLite trade history (deleted {} records)", deleted_count)
+        return deleted_count
+
     async def close(self) -> None:
         """Gracefully close the underlying aiosqlite connection."""
         async with self._init_lock:
             if self._conn is not None:
+                if self._db_path_str != ":memory:":
+                    try:
+                        await self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                    except Exception as exc:
+                        logger.debug("SQLite WAL checkpoint skipped during close: {}", exc)
                 await self._conn.close()
                 self._conn = None
                 logger.info("Closed SQLite trade repository ({})", self._db_path_str)

@@ -13,11 +13,14 @@ from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import WebSocketException
 
 from arb_bot.core.interfaces import ExchangeFeed
-from arb_bot.core.models import Quote
+from arb_bot.core.models import OrderBookLevel, OrderBookSnapshot, Quote
+
+ZERO = Decimal("0")
+SUPPORTED_TOPIC_TYPES = frozenset({"tickers", "orderbook.1", "orderbook.50"})
 
 
 class BybitFeed(ExchangeFeed):
-    """Async WebSocket feed for Bybit v5 Spot orderbook.1 streams."""
+    """Async WebSocket feed for Bybit v5 Spot ticker / orderbook.1 / orderbook.50 streams."""
 
     BASE_WS_URL = "wss://stream.bybit.com/v5/public/spot"
 
@@ -26,29 +29,56 @@ class BybitFeed(ExchangeFeed):
         pairs: list[str],
         ws_url: str = BASE_WS_URL,
         ping_interval_s: int = 20,
+        ping_timeout_s: int = 10,
         initial_backoff_s: int = 1,
         max_backoff_s: int = 60,
+        topic_type: str = "orderbook.1",
+        quote_refresh_interval_ms: int = 500,
     ) -> None:
         if not pairs:
             raise ValueError("BybitFeed requires at least one trading pair.")
+        if topic_type not in SUPPORTED_TOPIC_TYPES:
+            raise ValueError(
+                f"Unsupported Bybit topic_type '{topic_type}'; "
+                f"expected one of {sorted(SUPPORTED_TOPIC_TYPES)}."
+            )
+        if quote_refresh_interval_ms < 0:
+            raise ValueError("quote_refresh_interval_ms must be non-negative.")
 
         self._pairs = pairs
         self._ws_url = ws_url
         self._ping_interval_s = ping_interval_s
+        self._ping_timeout_s = ping_timeout_s
         self._initial_backoff_s = initial_backoff_s
         self._max_backoff_s = max_backoff_s
+        self._topic_type = topic_type
+        self._quote_refresh_interval_ms = quote_refresh_interval_ms
 
         self._symbol_map: dict[str, str] = {
             pair.replace("/", "").upper(): pair for pair in pairs
         }
         self._topics: list[str] = [
-            f"orderbook.1.{pair.replace('/', '').upper()}" for pair in pairs
+            f"{topic_type}.{pair.replace('/', '').upper()}" for pair in pairs
         ]
 
         self._ws: ClientConnection | None = None
         self._ping_task: asyncio.Task[None] | None = None
         self._running = False
         self._book_state: dict[str, dict[str, tuple[Decimal, Decimal]]] = {}
+        self._l2_books: dict[str, dict[str, dict[Decimal, Decimal]]] = {}
+        self._last_orderbooks: dict[str, OrderBookSnapshot] = {}
+        self._last_emitted_ms: dict[str, int] = {}
+        self._seen_symbols: set[str] = set()
+        self._last_rx_monotonic_ms: int = 0
+        self._last_ping_sent_mono_ms: int | None = None
+        self._last_rtt_ms: int | None = None
+        self._last_feed_delay_ms: int | None = None
+        self._latency_updated_ms: int = 0
+        self._last_quote_had_server_ts: bool = False
+
+    def get_latest_orderbook(self, symbol: str) -> OrderBookSnapshot | None:
+        """Return latest L2 OrderBookSnapshot for `symbol`, if streaming orderbook.50."""
+        return self._last_orderbooks.get(symbol)
 
     def map_symbol(self, exchange_symbol: str) -> str:
         """Map Bybit symbol (e.g. SOLUSDT) to normalized pair (e.g. SOL/USDT)."""
@@ -59,69 +89,222 @@ class BybitFeed(ExchangeFeed):
             return f"{normalized[:-4]}/USDT"
         return normalized
 
+    def get_latency_metrics(self) -> dict[str, Any] | None:
+        """Return latest measured Bybit WebSocket RTT and feed latency telemetry."""
+        if self._last_rtt_ms is None and self._last_feed_delay_ms is None:
+            return None
+        return {
+            "exchange": "bybit",
+            "network_rtt_ms": self._last_rtt_ms,
+            "feed_delay_ms": self._last_feed_delay_ms,
+            "updated_at_ms": self._latency_updated_ms,
+        }
+
     async def _ping_loop(self, ws: ClientConnection) -> None:
         """Send application-level ping every 20 seconds to keep the Bybit stream alive."""
         ping_payload = json.dumps({"op": "ping"})
+        delay_s = min(2, self._ping_interval_s)
         while self._running:
-            await asyncio.sleep(self._ping_interval_s)
+            await asyncio.sleep(delay_s)
+            delay_s = self._ping_interval_s
             if not self._running:
                 break
+            self._last_ping_sent_mono_ms = time.monotonic_ns() // 1_000_000
             await ws.send(ping_payload)
             logger.debug("Sent Bybit WebSocket ping")
 
+    @staticmethod
+    def _apply_orderbook_levels(
+        state: dict[str, tuple[Decimal, Decimal]],
+        side_key: str,
+        levels: list[Any],
+    ) -> bool:
+        """Apply Bybit orderbook.1 bid/ask level entries to local BBO state."""
+        if not levels:
+            return False
+
+        updated = False
+        for level in levels:
+            if not isinstance(level, (list, tuple)) or len(level) < 2:
+                continue
+            price = Decimal(str(level[0]))
+            volume = Decimal(str(level[1]))
+            if volume > ZERO and price > ZERO:
+                state[side_key] = (price, volume)
+                updated = True
+            elif side_key in state and (len(levels) == 1 or state[side_key][0] == price):
+                state.pop(side_key, None)
+        return updated
+
+    @staticmethod
+    def _apply_ticker_snapshot(
+        state: dict[str, tuple[Decimal, Decimal]],
+        data: dict[str, Any],
+    ) -> bool:
+        """Apply Bybit Spot tickers.{symbol} BBO fields to local BBO state."""
+        updated = False
+
+        bid_price_raw = data.get("bid1Price")
+        bid_size_raw = data.get("bid1Size")
+        if bid_price_raw is not None and bid_size_raw is not None:
+            bid_p_str = str(bid_price_raw).strip()
+            bid_s_str = str(bid_size_raw).strip()
+            if bid_p_str and bid_s_str:
+                bid_price = Decimal(bid_p_str)
+                bid_vol = Decimal(bid_s_str)
+                if bid_price > ZERO and bid_vol > ZERO:
+                    state["bid"] = (bid_price, bid_vol)
+                    updated = True
+                else:
+                    state.pop("bid", None)
+
+        ask_price_raw = data.get("ask1Price")
+        ask_size_raw = data.get("ask1Size")
+        if ask_price_raw is not None and ask_size_raw is not None:
+            ask_p_str = str(ask_price_raw).strip()
+            ask_s_str = str(ask_size_raw).strip()
+            if ask_p_str and ask_s_str:
+                ask_price = Decimal(ask_p_str)
+                ask_vol = Decimal(ask_s_str)
+                if ask_price > ZERO and ask_vol > ZERO:
+                    state["ask"] = (ask_price, ask_vol)
+                    updated = True
+                else:
+                    state.pop("ask", None)
+
+        return updated
+
+    @staticmethod
+    def _apply_l2_levels(
+        l2_book: dict[str, dict[Decimal, Decimal]],
+        side_key: str,
+        levels: list[Any],
+    ) -> bool:
+        """Apply Bybit orderbook.50 snapshot/delta entries to full L2 price-level map."""
+        if not levels:
+            return False
+        side_map = l2_book.setdefault(side_key, {})
+        updated = False
+        for level in levels:
+            if not isinstance(level, (list, tuple)) or len(level) < 2:
+                continue
+            price = Decimal(str(level[0]))
+            volume = Decimal(str(level[1]))
+            if price <= ZERO:
+                continue
+            if volume > ZERO:
+                side_map[price] = volume
+                updated = True
+            elif price in side_map:
+                side_map.pop(price, None)
+                updated = True
+        return updated
+
     def parse_message(self, raw_message: str | bytes) -> Quote | None:
-        """Parse a Bybit orderbook.1 JSON payload into a normalized Quote."""
+        """Parse a Bybit tickers, orderbook.1, or orderbook.50 JSON payload into a Quote."""
         if isinstance(raw_message, bytes):
             raw_message = raw_message.decode("utf-8")
 
         payload: dict[str, Any] = json.loads(raw_message)
 
-        # Ignore pong and subscription confirmation frames
+        # Handle control / subscription frames
         op = payload.get("op")
-        if op in {"pong", "subscribe"} or payload.get("ret_msg") == "pong":
+        if op == "subscribe":
+            if payload.get("success") is False:
+                logger.error("Bybit subscription failed: {}", payload)
+            else:
+                logger.info("Bybit subscription confirmed: {}", payload.get("ret_msg", "ok"))
+            return None
+        if op in {"ping", "pong"} or payload.get("ret_msg") == "pong":
+            if self._last_ping_sent_mono_ms is not None:
+                rtt = (time.monotonic_ns() // 1_000_000) - self._last_ping_sent_mono_ms
+                if 0 <= rtt <= 30_000:
+                    self._last_rtt_ms = rtt
+                    self._latency_updated_ms = time.time_ns() // 1_000_000
+                    logger.debug("Measured Bybit WebSocket RTT: {}ms", rtt)
             return None
 
         topic = str(payload.get("topic", ""))
-        if not topic.startswith("orderbook.1."):
-            return None
-
         data = payload.get("data")
-        if not isinstance(data, dict) or "s" not in data:
+        if not isinstance(data, dict):
             return None
 
-        raw_symbol = str(data["s"]).upper()
+        raw_symbol_val = data.get("symbol") or data.get("s")
+        if not raw_symbol_val:
+            return None
+
+        raw_symbol = str(raw_symbol_val).upper()
         symbol = self.map_symbol(raw_symbol)
         state = self._book_state.setdefault(raw_symbol, {})
 
-        updated = False
-        bids = data.get("b") or []
-        if bids:
-            bid_price = Decimal(str(bids[0][0]))
-            bid_vol = Decimal(str(bids[0][1]))
-            if bid_vol > Decimal("0"):
-                state["bid"] = (bid_price, bid_vol)
-                updated = True
-            else:
-                state.pop("bid", None)
+        if topic.startswith("orderbook.50."):
+            msg_type = str(payload.get("type", "")).lower()
+            l2_book = self._l2_books.setdefault(raw_symbol, {"bids": {}, "asks": {}})
+            if msg_type == "snapshot":
+                l2_book["bids"].clear()
+                l2_book["asks"].clear()
+            bid_updated = self._apply_l2_levels(l2_book, "bids", data.get("b") or [])
+            ask_updated = self._apply_l2_levels(l2_book, "asks", data.get("a") or [])
+            if not (bid_updated or ask_updated) and msg_type != "snapshot":
+                return None
+            if not l2_book["bids"] or not l2_book["asks"]:
+                return None
 
-        asks = data.get("a") or []
-        if asks:
-            ask_price = Decimal(str(asks[0][0]))
-            ask_vol = Decimal(str(asks[0][1]))
-            if ask_vol > Decimal("0"):
-                state["ask"] = (ask_price, ask_vol)
-                updated = True
-            else:
-                state.pop("ask", None)
+            sorted_bids: list[OrderBookLevel] = sorted(
+                l2_book["bids"].items(),
+                key=lambda lvl: lvl[0],
+                reverse=True,
+            )[:50]
+            sorted_asks: list[OrderBookLevel] = sorted(
+                l2_book["asks"].items(),
+                key=lambda lvl: lvl[0],
+            )[:50]
+            state["bid"] = sorted_bids[0]
+            state["ask"] = sorted_asks[0]
+
+            has_server_ts = "ts" in payload and payload["ts"] is not None
+            self._last_quote_had_server_ts = has_server_ts
+            timestamp_ms = (
+                int(payload["ts"])
+                if has_server_ts
+                else time.time_ns() // 1_000_000
+            )
+            self._last_orderbooks[symbol] = OrderBookSnapshot(
+                exchange="bybit",
+                symbol=symbol,
+                bids=sorted_bids,
+                asks=sorted_asks,
+                timestamp_ms=timestamp_ms,
+            )
+            return Quote(
+                exchange="bybit",
+                symbol=symbol,
+                bid_price=sorted_bids[0][0],
+                bid_volume=sorted_bids[0][1],
+                ask_price=sorted_asks[0][0],
+                ask_volume=sorted_asks[0][1],
+                timestamp_ms=timestamp_ms,
+            )
+
+        if topic.startswith("tickers."):
+            updated = self._apply_ticker_snapshot(state, data)
+        elif topic.startswith("orderbook.1."):
+            bid_updated = self._apply_orderbook_levels(state, "bid", data.get("b") or [])
+            ask_updated = self._apply_orderbook_levels(state, "ask", data.get("a") or [])
+            updated = bid_updated or ask_updated
+        else:
+            return None
 
         if not updated or "bid" not in state or "ask" not in state:
             return None
 
         bid_price, bid_volume = state["bid"]
         ask_price, ask_volume = state["ask"]
+        has_server_ts = "ts" in payload and payload["ts"] is not None
+        self._last_quote_had_server_ts = has_server_ts
         timestamp_ms = (
             int(payload["ts"])
-            if "ts" in payload and payload["ts"] is not None
+            if has_server_ts
             else time.time_ns() // 1_000_000
         )
 
@@ -135,22 +318,65 @@ class BybitFeed(ExchangeFeed):
             timestamp_ms=timestamp_ms,
         )
 
+    def _build_refresh_quotes(self, now_mono_ms: int) -> list[Quote]:
+        """Re-emit standing BBO quotes for quiet pairs while the WebSocket is alive."""
+        if self._quote_refresh_interval_ms <= 0:
+            return []
+
+        refreshed: list[Quote] = []
+        now_wall_ms = time.time_ns() // 1_000_000
+
+        for raw_symbol, state in self._book_state.items():
+            if "bid" not in state or "ask" not in state:
+                continue
+            symbol = self.map_symbol(raw_symbol)
+            last_emitted = self._last_emitted_ms.get(symbol, 0)
+            if now_mono_ms - last_emitted < self._quote_refresh_interval_ms:
+                continue
+
+            bid_price, bid_volume = state["bid"]
+            ask_price, ask_volume = state["ask"]
+            self._last_emitted_ms[symbol] = now_mono_ms
+            if symbol in self._last_orderbooks:
+                self._last_orderbooks[symbol] = self._last_orderbooks[symbol].model_copy(
+                    update={"timestamp_ms": now_wall_ms}
+                )
+            refreshed.append(
+                Quote(
+                    exchange="bybit",
+                    symbol=symbol,
+                    bid_price=bid_price,
+                    bid_volume=bid_volume,
+                    ask_price=ask_price,
+                    ask_volume=ask_volume,
+                    timestamp_ms=now_wall_ms,
+                )
+            )
+        return refreshed
+
     async def connect(self) -> None:
         """Establish connection to Bybit v5 public spot WebSocket and subscribe."""
         if self._ws is not None:
             return
 
         self._book_state.clear()
+        self._l2_books.clear()
+        self._last_orderbooks.clear()
+        self._last_emitted_ms.clear()
+        self._seen_symbols.clear()
         self._ws = await websockets.connect(
             self._ws_url,
             ping_interval=None,
             ping_timeout=None,
         )
+        self._last_rx_monotonic_ms = time.monotonic_ns() // 1_000_000
         logger.info("Connected to Bybit WebSocket: {}", self._ws_url)
 
-        subscribe_msg = {"op": "subscribe", "args": self._topics}
-        await self._ws.send(json.dumps(subscribe_msg))
-        logger.info("Subscribed to Bybit topics: {}", self._topics)
+        for idx in range(0, len(self._topics), 10):
+            batch = self._topics[idx : idx + 10]
+            subscribe_msg = {"op": "subscribe", "args": batch}
+            await self._ws.send(json.dumps(subscribe_msg))
+            logger.info("Subscribed to Bybit topics: {}", batch)
 
         self._ping_task = asyncio.create_task(
             self._ping_loop(self._ws),
@@ -188,16 +414,47 @@ class BybitFeed(ExchangeFeed):
         """Yield normalized Quote events with exponential backoff on reconnect."""
         self._running = True
         backoff_s = self._initial_backoff_s
+        poll_timeout_s: int | float = (
+            1
+            if self._quote_refresh_interval_ms <= 0 or self._quote_refresh_interval_ms >= 1000
+            else self._quote_refresh_interval_ms / 1000
+        )
+        liveness_timeout_ms = (self._ping_interval_s + self._ping_timeout_s) * 1000
 
         while self._running:
             try:
                 await self.connect()
                 assert self._ws is not None
                 backoff_s = self._initial_backoff_s
+                last_refresh_check_ms = time.monotonic_ns() // 1_000_000
 
-                async for raw_message in self._ws:
-                    if not self._running:
-                        break
+                while self._running:
+                    if self._ping_task is not None and self._ping_task.done():
+                        exc = self._ping_task.exception()
+                        if exc is not None:
+                            raise OSError(f"Bybit ping task failed: {exc}") from exc
+                        raise OSError("Bybit ping task exited unexpectedly")
+
+                    try:
+                        raw_message = await asyncio.wait_for(
+                            self._ws.recv(),
+                            timeout=poll_timeout_s,
+                        )
+                    except TimeoutError:
+                        now_mono_ms = time.monotonic_ns() // 1_000_000
+                        silence_ms = now_mono_ms - self._last_rx_monotonic_ms
+                        if silence_ms > liveness_timeout_ms:
+                            raise TimeoutError(
+                                f"Bybit WebSocket silent for {silence_ms}ms; reconnecting"
+                            )
+                        last_refresh_check_ms = now_mono_ms
+                        for refresh_quote in self._build_refresh_quotes(now_mono_ms):
+                            yield refresh_quote
+                        continue
+
+                    now_mono_ms = time.monotonic_ns() // 1_000_000
+                    self._last_rx_monotonic_ms = now_mono_ms
+
                     try:
                         quote = self.parse_message(raw_message)
                     except Exception as exc:
@@ -207,8 +464,37 @@ class BybitFeed(ExchangeFeed):
                             exc,
                         )
                         continue
+
                     if quote is not None:
-                        yield quote
+                        local_ts_ms = time.time_ns() // 1_000_000
+                        if self._last_quote_had_server_ts:
+                            feed_delay = local_ts_ms - quote.timestamp_ms
+                            if 0 <= feed_delay <= 10_000:
+                                self._last_feed_delay_ms = feed_delay
+                                self._latency_updated_ms = local_ts_ms
+                        live_quote = quote.model_copy(update={"timestamp_ms": local_ts_ms})
+                        if live_quote.symbol in self._last_orderbooks:
+                            self._last_orderbooks[live_quote.symbol] = self._last_orderbooks[
+                                live_quote.symbol
+                            ].model_copy(update={"timestamp_ms": local_ts_ms})
+                        self._last_emitted_ms[live_quote.symbol] = now_mono_ms
+                        if live_quote.symbol not in self._seen_symbols:
+                            self._seen_symbols.add(live_quote.symbol)
+                            logger.info(
+                                "Bybit quote stream active | symbol={} | bid={} | ask={}",
+                                live_quote.symbol,
+                                live_quote.bid_price,
+                                live_quote.ask_price,
+                            )
+                        yield live_quote
+
+                    if (
+                        self._quote_refresh_interval_ms > 0
+                        and now_mono_ms - last_refresh_check_ms >= self._quote_refresh_interval_ms
+                    ):
+                        last_refresh_check_ms = now_mono_ms
+                        for refresh_quote in self._build_refresh_quotes(now_mono_ms):
+                            yield refresh_quote
 
             except asyncio.CancelledError:
                 logger.info("BybitFeed stream cancelled")

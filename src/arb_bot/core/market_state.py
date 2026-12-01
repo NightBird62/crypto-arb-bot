@@ -2,14 +2,15 @@
 
 import time
 
-from arb_bot.core.models import Quote
+from arb_bot.core.models import OrderBookSnapshot, Quote
 
 
 class MarketState:
-    """Maintains latest top-of-book quotes indexed as symbol -> exchange -> Quote."""
+    """Maintains latest top-of-book quotes and L2 orderbooks indexed by symbol -> exchange."""
 
     def __init__(self) -> None:
         self._quotes: dict[str, dict[str, Quote]] = {}
+        self._orderbooks: dict[str, dict[str, OrderBookSnapshot]] = {}
 
     @property
     def quotes(self) -> dict[str, dict[str, Quote]]:
@@ -23,9 +24,22 @@ class MarketState:
         """Store or overwrite the latest quote for its symbol and exchange."""
         self._quotes.setdefault(quote.symbol, {})[quote.exchange] = quote
 
+    def update_orderbook(self, orderbook: OrderBookSnapshot) -> None:
+        """Store or overwrite the latest L2 OrderBookSnapshot for its symbol and exchange."""
+        self._orderbooks.setdefault(orderbook.symbol, {})[orderbook.exchange] = orderbook
+
+    def clear(self) -> None:
+        """Remove all stored quotes and orderbooks from the in-memory market state."""
+        self._quotes.clear()
+        self._orderbooks.clear()
+
     def get_quote(self, symbol: str, exchange: str) -> Quote | None:
         """Retrieve the latest quote for a specific trading pair and exchange."""
         return self._quotes.get(symbol, {}).get(exchange)
+
+    def get_orderbook(self, symbol: str, exchange: str) -> OrderBookSnapshot | None:
+        """Retrieve the latest L2 OrderBookSnapshot for a specific trading pair and exchange."""
+        return self._orderbooks.get(symbol, {}).get(exchange)
 
     def get_pair_quotes(self, symbol: str) -> dict[str, Quote]:
         """Retrieve all exchange quotes currently stored for a trading pair."""

@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 import json
+import time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -145,3 +146,152 @@ def test_ingestor_config_and_feed_builder() -> None:
     assert len(feeds) == 2
     assert isinstance(feeds[0], BinanceFeed)
     assert isinstance(feeds[1], BybitFeed)
+
+
+def test_bybit_feed_defaults_to_orderbook1_and_parses_tickers_snapshot() -> None:
+    feed = BybitFeed(pairs=["SOL/USDT", "ARB/USDT"])
+    assert feed._topics == ["orderbook.1.SOLUSDT", "orderbook.1.ARBUSDT"]
+
+    assert feed.parse_message(json.dumps({"op": "subscribe", "success": True})) is None
+
+    ticker_msg = json.dumps(
+        {
+            "topic": "tickers.ARBUSDT",
+            "type": "snapshot",
+            "ts": 1730000000789,
+            "data": {
+                "symbol": "ARBUSDT",
+                "lastPrice": "0.8500",
+                "bid1Price": "0.8495",
+                "bid1Size": "1200.50",
+                "ask1Price": "0.8505",
+                "ask1Size": "950.25",
+            },
+        }
+    )
+    quote = feed.parse_message(ticker_msg)
+    assert quote is not None
+    assert quote.exchange == "bybit"
+    assert quote.symbol == "ARB/USDT"
+    assert quote.bid_price == Decimal("0.8495")
+    assert quote.bid_volume == Decimal("1200.50")
+    assert quote.ask_price == Decimal("0.8505")
+    assert quote.ask_volume == Decimal("950.25")
+
+
+def test_bybit_feed_orderbook_delta_zero_deletion_and_replacement() -> None:
+    feed = BybitFeed(pairs=["LINK/USDT"], topic_type="orderbook.1")
+    snap = json.dumps(
+        {
+            "topic": "orderbook.1.LINKUSDT",
+            "type": "snapshot",
+            "ts": 1730000000100,
+            "data": {
+                "s": "LINKUSDT",
+                "b": [["18.10", "50.0"]],
+                "a": [["18.12", "40.0"]],
+            },
+        }
+    )
+    assert feed.parse_message(snap) is not None
+
+    delta = json.dumps(
+        {
+            "topic": "orderbook.1.LINKUSDT",
+            "type": "delta",
+            "ts": 1730000000200,
+            "data": {
+                "s": "LINKUSDT",
+                "b": [["18.08", "60.0"], ["18.10", "0"]],
+                "a": [],
+            },
+        }
+    )
+    quote = feed.parse_message(delta)
+    assert quote is not None
+    assert quote.bid_price == Decimal("18.08")
+    assert quote.bid_volume == Decimal("60.0")
+    assert quote.ask_price == Decimal("18.12")
+
+
+@pytest.mark.asyncio
+async def test_bybit_feed_stream_uses_local_timestamp_and_refreshes_quiet_bbo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stale_server_ts = 1_700_000_000_000
+    ticker_payload = json.dumps(
+        {
+            "topic": "tickers.SOLUSDT",
+            "type": "snapshot",
+            "ts": stale_server_ts,
+            "data": {
+                "symbol": "SOLUSDT",
+                "bid1Price": "145.10",
+                "bid1Size": "20.0",
+                "ask1Price": "145.20",
+                "ask1Size": "15.0",
+            },
+        }
+    )
+
+    class FakeWebSocket:
+        def __init__(self) -> None:
+            self._calls = 0
+            self.sent: list[str] = []
+
+        async def send(self, msg: str) -> None:
+            self.sent.append(msg)
+
+        async def close(self) -> None:
+            return None
+
+        async def recv(self) -> str:
+            self._calls += 1
+            if self._calls == 1:
+                return ticker_payload
+            raise TimeoutError()
+
+    fake_ws = FakeWebSocket()
+    feed = BybitFeed(pairs=["SOL/USDT"], quote_refresh_interval_ms=10)
+    monkeypatch.setattr(
+        "arb_bot.adapters.exchanges.bybit.websockets.connect",
+        AsyncMock(return_value=fake_ws),
+    )
+
+    before_ms = time.time_ns() // 1_000_000
+    stream = feed.stream_quotes()
+    first = await anext(stream)
+    second = await anext(stream)
+    await feed.disconnect()
+    await stream.aclose()
+
+    assert first.timestamp_ms >= before_ms
+    assert first.timestamp_ms != stale_server_ts
+    assert second.symbol == "SOL/USDT"
+    assert second.bid_price == Decimal("145.10")
+    assert second.timestamp_ms >= first.timestamp_ms
+
+
+@pytest.mark.asyncio
+async def test_redis_bus_fetch_latest_quotes() -> None:
+    q_binance = _sample_quote()
+    q_bybit = Quote(
+        exchange="bybit",
+        symbol="SOL/USDT",
+        bid_price=Decimal("142.30"),
+        bid_volume=Decimal("10.0"),
+        ask_price=Decimal("142.40"),
+        ask_volume=Decimal("10.0"),
+        timestamp_ms=1730000000500,
+    )
+    mock_client = AsyncMock()
+    mock_client.xrevrange.return_value = [
+        ("1730000000500-0", {"quote": RedisBus.serialize_quote(q_bybit)}),
+        ("1730000000000-0", {"quote": RedisBus.serialize_quote(q_binance)}),
+    ]
+
+    bus = RedisBus(client=mock_client)
+    quotes, latest_id = await bus.fetch_latest_quotes(count=100)
+
+    assert latest_id == "1730000000500-0"
+    assert quotes == [q_binance, q_bybit]

@@ -13,11 +13,14 @@ from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import WebSocketException
 
 from arb_bot.core.interfaces import ExchangeFeed
-from arb_bot.core.models import Quote
+from arb_bot.core.models import OrderBookLevel, OrderBookSnapshot, Quote
+
+ZERO = Decimal("0")
+SUPPORTED_STREAM_TYPES = frozenset({"bookTicker", "depth20"})
 
 
 class BinanceFeed(ExchangeFeed):
-    """Async WebSocket feed for Binance Spot bookTicker streams."""
+    """Async WebSocket feed for Binance Spot bookTicker or depth20 L2 streams."""
 
     BASE_WS_URL = "wss://stream.binance.com:9443/ws"
 
@@ -27,28 +30,65 @@ class BinanceFeed(ExchangeFeed):
         ws_base_url: str = BASE_WS_URL,
         initial_backoff_s: int = 1,
         max_backoff_s: int = 60,
+        stream_type: str = "bookTicker",
+        depth_update_ms: int = 100,
     ) -> None:
         if not pairs:
             raise ValueError("BinanceFeed requires at least one trading pair.")
+        if stream_type not in SUPPORTED_STREAM_TYPES:
+            raise ValueError(
+                f"Unsupported Binance stream_type '{stream_type}'; "
+                f"expected one of {sorted(SUPPORTED_STREAM_TYPES)}."
+            )
 
         self._pairs = pairs
         self._ws_base_url = ws_base_url.rstrip("/")
         self._initial_backoff_s = initial_backoff_s
         self._max_backoff_s = max_backoff_s
+        self._stream_type = stream_type
+        self._depth_update_ms = depth_update_ms
 
         self._symbol_map: dict[str, str] = {
             pair.replace("/", "").upper(): pair for pair in pairs
         }
-        self._streams: list[str] = [
-            f"{pair.replace('/', '').lower()}@bookTicker" for pair in pairs
-        ]
+        if stream_type == "depth20":
+            suffix = f"@depth20@{depth_update_ms}ms" if depth_update_ms > 0 else "@depth20"
+            self._streams: list[str] = [
+                f"{pair.replace('/', '').lower()}{suffix}" for pair in pairs
+            ]
+        else:
+            self._streams = [
+                f"{pair.replace('/', '').lower()}@bookTicker" for pair in pairs
+            ]
 
         self._ws: ClientConnection | None = None
+        self._ping_task: asyncio.Task[None] | None = None
         self._running = False
+        self._quote_refresh_interval_ms = 500
+        self._rtt_probe_interval_s = 15
+        self._last_quotes: dict[str, Quote] = {}
+        self._last_orderbooks: dict[str, OrderBookSnapshot] = {}
+        self._last_emitted_ms: dict[str, int] = {}
+        self._seen_symbols: set[str] = set()
+        self._last_rtt_ms: int | None = None
+        self._last_feed_delay_ms: int | None = None
+        self._latency_updated_ms: int = 0
+        self._last_quote_had_server_ts: bool = False
 
     def build_ws_url(self) -> str:
-        """Build the primary WebSocket URL for the first configured bookTicker stream."""
+        """Build WebSocket URL for bookTicker or combined L2 depth20 streams."""
+        if self._stream_type == "depth20":
+            base = (
+                self._ws_base_url[:-3]
+                if self._ws_base_url.endswith("/ws")
+                else self._ws_base_url
+            )
+            return f"{base}/stream?streams={'/'.join(self._streams)}"
         return f"{self._ws_base_url}/{self._streams[0]}"
+
+    def get_latest_orderbook(self, symbol: str) -> OrderBookSnapshot | None:
+        """Return latest L2 OrderBookSnapshot for `symbol`, if streaming depth20."""
+        return self._last_orderbooks.get(symbol)
 
     def map_symbol(self, exchange_symbol: str) -> str:
         """Map Binance symbol (e.g. SOLUSDT) to normalized pair (e.g. SOL/USDT)."""
@@ -59,23 +99,89 @@ class BinanceFeed(ExchangeFeed):
             return f"{normalized[:-4]}/USDT"
         return normalized
 
+    @staticmethod
+    def _parse_depth_levels(
+        raw_levels: list[Any],
+        *,
+        descending: bool,
+    ) -> list[OrderBookLevel]:
+        parsed: list[OrderBookLevel] = []
+        for level in raw_levels:
+            if not isinstance(level, (list, tuple)) or len(level) < 2:
+                continue
+            price = Decimal(str(level[0]))
+            volume = Decimal(str(level[1]))
+            if price > ZERO and volume > ZERO:
+                parsed.append((price, volume))
+        parsed.sort(key=lambda lvl: lvl[0], reverse=descending)
+        return parsed
+
     def parse_message(self, raw_message: str | bytes) -> Quote | None:
-        """Parse a Binance bookTicker JSON payload into a normalized Quote."""
+        """Parse a Binance bookTicker or depth20 JSON payload into a normalized Quote."""
         if isinstance(raw_message, bytes):
             raw_message = raw_message.decode("utf-8")
 
-        payload: dict[str, Any] = json.loads(raw_message)
-        if "data" in payload and isinstance(payload["data"], dict):
-            payload = payload["data"]
+        raw_payload: dict[str, Any] = json.loads(raw_message)
+        stream_name = str(raw_payload.get("stream", ""))
+        payload: dict[str, Any] = (
+            raw_payload["data"]
+            if "data" in raw_payload and isinstance(raw_payload["data"], dict)
+            else raw_payload
+        )
+
+        # Partial L2 book depth payload: {"bids": [...], "asks": [...]}
+        if "bids" in payload and "asks" in payload:
+            raw_sym = payload.get("s")
+            if not raw_sym and stream_name:
+                raw_sym = stream_name.split("@", 1)[0]
+            if not raw_sym and len(self._pairs) == 1:
+                symbol = self._pairs[0]
+            elif raw_sym:
+                symbol = self.map_symbol(str(raw_sym))
+            else:
+                return None
+
+            bids = self._parse_depth_levels(payload.get("bids") or [], descending=True)
+            asks = self._parse_depth_levels(payload.get("asks") or [], descending=False)
+            if not bids or not asks:
+                return None
+
+            has_server_ts = "E" in payload and payload["E"] is not None
+            self._last_quote_had_server_ts = has_server_ts
+            timestamp_ms = (
+                int(payload["E"])
+                if has_server_ts
+                else time.time_ns() // 1_000_000
+            )
+            self._last_orderbooks[symbol] = OrderBookSnapshot(
+                exchange="binance",
+                symbol=symbol,
+                bids=bids,
+                asks=asks,
+                timestamp_ms=timestamp_ms,
+            )
+            best_bid_price, best_bid_vol = bids[0]
+            best_ask_price, best_ask_vol = asks[0]
+            return Quote(
+                exchange="binance",
+                symbol=symbol,
+                bid_price=best_bid_price,
+                bid_volume=best_bid_vol,
+                ask_price=best_ask_price,
+                ask_volume=best_ask_vol,
+                timestamp_ms=timestamp_ms,
+            )
 
         # Ignore subscription ack messages (e.g. {"result": null, "id": 1})
         if "b" not in payload or "a" not in payload or "s" not in payload:
             return None
 
         symbol = self.map_symbol(str(payload["s"]))
+        has_server_ts = "E" in payload and payload["E"] is not None
+        self._last_quote_had_server_ts = has_server_ts
         timestamp_ms = (
             int(payload["E"])
-            if "E" in payload and payload["E"] is not None
+            if has_server_ts
             else time.time_ns() // 1_000_000
         )
 
@@ -89,16 +195,76 @@ class BinanceFeed(ExchangeFeed):
             timestamp_ms=timestamp_ms,
         )
 
+    def _build_refresh_quotes(self, now_mono_ms: int) -> list[Quote]:
+        """Re-emit standing BBO quotes for quiet pairs while the WebSocket is alive."""
+        if self._quote_refresh_interval_ms <= 0:
+            return []
+
+        refreshed: list[Quote] = []
+        now_wall_ms = time.time_ns() // 1_000_000
+        for symbol, last_quote in self._last_quotes.items():
+            last_emitted = self._last_emitted_ms.get(symbol, 0)
+            if now_mono_ms - last_emitted < self._quote_refresh_interval_ms:
+                continue
+            self._last_emitted_ms[symbol] = now_mono_ms
+            if symbol in self._last_orderbooks:
+                self._last_orderbooks[symbol] = self._last_orderbooks[symbol].model_copy(
+                    update={"timestamp_ms": now_wall_ms}
+                )
+            refreshed.append(last_quote.model_copy(update={"timestamp_ms": now_wall_ms}))
+        return refreshed
+
+    def get_latency_metrics(self) -> dict[str, Any] | None:
+        """Return latest measured WebSocket RTT / feed latency telemetry for Binance."""
+        if self._last_rtt_ms is None and self._last_feed_delay_ms is None:
+            return None
+        return {
+            "exchange": "binance",
+            "network_rtt_ms": self._last_rtt_ms,
+            "feed_delay_ms": self._last_feed_delay_ms,
+            "updated_at_ms": self._latency_updated_ms,
+        }
+
+    async def _rtt_probe_loop(self, ws: ClientConnection) -> None:
+        """Measure real Binance WebSocket RTT using control ping/pong frames."""
+        ping_fn = getattr(ws, "ping", None)
+        if not callable(ping_fn):
+            return
+        delay_s = 2
+        while self._running:
+            await asyncio.sleep(delay_s)
+            delay_s = self._rtt_probe_interval_s
+            if not self._running:
+                break
+            try:
+                sent_mono_ms = time.monotonic_ns() // 1_000_000
+                pong_waiter = await ping_fn()
+                if pong_waiter is not None:
+                    await asyncio.wait_for(pong_waiter, timeout=10)
+                    rtt = (time.monotonic_ns() // 1_000_000) - sent_mono_ms
+                    if 0 <= rtt <= 30_000:
+                        self._last_rtt_ms = rtt
+                        self._latency_updated_ms = time.time_ns() // 1_000_000
+                        logger.debug("Measured Binance WebSocket RTT: {}ms", rtt)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Binance RTT probe skipped: {}", exc)
+
     async def connect(self) -> None:
         """Establish connection to Binance bookTicker WebSocket."""
         if self._ws is not None:
             return
 
+        self._last_quotes.clear()
+        self._last_orderbooks.clear()
+        self._last_emitted_ms.clear()
+        self._seen_symbols.clear()
         url = self.build_ws_url()
         self._ws = await websockets.connect(url, ping_interval=20, ping_timeout=20)
         logger.info("Connected to Binance WebSocket: {}", url)
 
-        if len(self._streams) > 1:
+        if self._stream_type != "depth20" and len(self._streams) > 1:
             subscribe_msg = {
                 "method": "SUBSCRIBE",
                 "params": self._streams[1:],
@@ -110,9 +276,24 @@ class BinanceFeed(ExchangeFeed):
                 self._streams[1:],
             )
 
-    async def disconnect(self) -> None:
-        """Gracefully close Binance WebSocket connection."""
-        self._running = False
+        self._ping_task = asyncio.create_task(
+            self._rtt_probe_loop(self._ws),
+            name="binance-ws-rtt-probe",
+        )
+
+    async def _cleanup_connection(self) -> None:
+        """Cancel RTT probe task and close active WebSocket connection."""
+        if self._ping_task is not None:
+            self._ping_task.cancel()
+            try:
+                await self._ping_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+            finally:
+                self._ping_task = None
+
         if self._ws is not None:
             try:
                 await self._ws.close()
@@ -120,22 +301,46 @@ class BinanceFeed(ExchangeFeed):
                 logger.warning("Error closing Binance WebSocket: {}", exc)
             finally:
                 self._ws = None
+
+    async def disconnect(self) -> None:
+        """Gracefully close Binance WebSocket connection."""
+        self._running = False
+        had_ws = self._ws is not None
+        await self._cleanup_connection()
+        if had_ws:
             logger.info("Disconnected from Binance WebSocket")
 
     async def stream_quotes(self) -> AsyncIterator[Quote]:
         """Yield normalized Quote events with exponential backoff on reconnect."""
         self._running = True
         backoff_s = self._initial_backoff_s
+        poll_timeout_s: int | float = (
+            1
+            if self._quote_refresh_interval_ms <= 0 or self._quote_refresh_interval_ms >= 1000
+            else self._quote_refresh_interval_ms / 1000
+        )
 
         while self._running:
             try:
                 await self.connect()
                 assert self._ws is not None
                 backoff_s = self._initial_backoff_s
+                last_refresh_check_ms = time.monotonic_ns() // 1_000_000
 
-                async for raw_message in self._ws:
-                    if not self._running:
-                        break
+                while self._running:
+                    try:
+                        raw_message = await asyncio.wait_for(
+                            self._ws.recv(),
+                            timeout=poll_timeout_s,
+                        )
+                    except TimeoutError:
+                        now_mono_ms = time.monotonic_ns() // 1_000_000
+                        last_refresh_check_ms = now_mono_ms
+                        for refresh_quote in self._build_refresh_quotes(now_mono_ms):
+                            yield refresh_quote
+                        continue
+
+                    now_mono_ms = time.monotonic_ns() // 1_000_000
                     try:
                         quote = self.parse_message(raw_message)
                     except Exception as exc:
@@ -146,7 +351,36 @@ class BinanceFeed(ExchangeFeed):
                         )
                         continue
                     if quote is not None:
-                        yield quote
+                        local_ts_ms = time.time_ns() // 1_000_000
+                        if self._last_quote_had_server_ts:
+                            feed_delay = local_ts_ms - quote.timestamp_ms
+                            if 0 <= feed_delay <= 10_000:
+                                self._last_feed_delay_ms = feed_delay
+                                self._latency_updated_ms = local_ts_ms
+                        live_quote = quote.model_copy(update={"timestamp_ms": local_ts_ms})
+                        if live_quote.symbol in self._last_orderbooks:
+                            self._last_orderbooks[live_quote.symbol] = self._last_orderbooks[
+                                live_quote.symbol
+                            ].model_copy(update={"timestamp_ms": local_ts_ms})
+                        self._last_quotes[live_quote.symbol] = live_quote
+                        self._last_emitted_ms[live_quote.symbol] = now_mono_ms
+                        if live_quote.symbol not in self._seen_symbols:
+                            self._seen_symbols.add(live_quote.symbol)
+                            logger.info(
+                                "Binance quote stream active | symbol={} | bid={} | ask={}",
+                                live_quote.symbol,
+                                live_quote.bid_price,
+                                live_quote.ask_price,
+                            )
+                        yield live_quote
+
+                    if (
+                        self._quote_refresh_interval_ms > 0
+                        and now_mono_ms - last_refresh_check_ms >= self._quote_refresh_interval_ms
+                    ):
+                        last_refresh_check_ms = now_mono_ms
+                        for refresh_quote in self._build_refresh_quotes(now_mono_ms):
+                            yield refresh_quote
 
             except asyncio.CancelledError:
                 logger.info("BinanceFeed stream cancelled")
@@ -160,12 +394,7 @@ class BinanceFeed(ExchangeFeed):
                     backoff_s,
                 )
             finally:
-                if self._ws is not None:
-                    try:
-                        await self._ws.close()
-                    except Exception:
-                        pass
-                    self._ws = None
+                await self._cleanup_connection()
 
             if self._running:
                 await asyncio.sleep(backoff_s)

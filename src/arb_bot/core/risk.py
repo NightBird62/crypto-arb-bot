@@ -68,13 +68,27 @@ class RiskManager:
         while self._trade_timestamps and self._trade_timestamps[0] <= cutoff_ms:
             self._trade_timestamps.popleft()
 
+    def reset(self) -> None:
+        """Clear the sliding-window rate-limit history."""
+        self._trade_timestamps.clear()
+
+    def record_trade(self, timestamp_ms: int | None = None) -> None:
+        """Record a successful trade timestamp in the sliding rate-limit window."""
+        ts_ms = timestamp_ms if timestamp_ms is not None else int(time.time() * 1000)
+        self._prune_expired_timestamps(ts_ms)
+        self._trade_timestamps.append(ts_ms)
+
     def validate(
         self,
         signal: TradeSignal,
         trade_size_usdt: Decimal | str | None = None,
+        *,
+        record_trade: bool = True,
     ) -> bool:
         """Validate spread threshold, position size, and sliding-window rate limit."""
-        if signal.spread_net_pct <= ZERO or signal.spread_net_pct < self._min_spread_pct:
+        if signal.spread_net_pct < self._min_spread_pct or (
+            self._min_spread_pct > ZERO and signal.spread_net_pct <= ZERO
+        ):
             logger.warning(
                 "Signal rejected (spread below threshold) | pair={} | spread_net_pct={} | min={}",
                 signal.pair,
@@ -92,7 +106,7 @@ class RiskManager:
             )
             return False
 
-        if signal.estimated_profit_usdt <= ZERO:
+        if self._min_spread_pct > ZERO and signal.estimated_profit_usdt <= ZERO:
             logger.warning(
                 "Signal rejected (non-positive estimated profit) | pair={} | profit={}",
                 signal.pair,
@@ -126,5 +140,6 @@ class RiskManager:
             )
             return False
 
-        self._trade_timestamps.append(now_ms)
+        if record_trade:
+            self._trade_timestamps.append(now_ms)
         return True

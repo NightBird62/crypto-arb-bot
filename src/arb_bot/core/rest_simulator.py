@@ -1,0 +1,237 @@
+"""Shadow-mode REST order payload builder, rate limiter, and dispatch simulator.
+
+Strictly Shadow Mode: constructs realistic exchange REST payloads and validates
+rate limits and filters in memory without API keys, signatures, or network calls.
+"""
+
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass
+from decimal import Decimal
+import uuid
+
+from loguru import logger
+
+from arb_bot.core.exchange_rules import ExchangeRulesRegistry
+
+ZERO = Decimal("0")
+
+
+def _to_exchange_symbol(pair: str) -> str:
+    return pair.replace("/", "").upper()
+
+
+@dataclass(frozen=True)
+class ExchangeRestLimitConfig:
+    """Sliding-window REST order rate limit for an exchange."""
+
+    max_orders: int = 50
+    window_ms: int = 10_000
+
+
+class RestRateLimiter:
+    """Tracks per-exchange REST order request timestamps in a sliding window."""
+
+    def __init__(
+        self,
+        limits: Mapping[str, ExchangeRestLimitConfig] | None = None,
+        default_limit: ExchangeRestLimitConfig | None = None,
+    ) -> None:
+        self._limits: dict[str, ExchangeRestLimitConfig] = {
+            ex.lower(): cfg for ex, cfg in (limits or {}).items()
+        }
+        self._default_limit = default_limit or ExchangeRestLimitConfig()
+        self._history: dict[str, deque[int]] = {}
+
+    def reset(self) -> None:
+        """Clear all recorded REST request timestamps."""
+        self._history.clear()
+
+    def _prune(self, ex_key: str, now_ms: int, window_ms: int) -> deque[int]:
+        bucket = self._history.setdefault(ex_key, deque())
+        cutoff = now_ms - window_ms
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        return bucket
+
+    def try_acquire(self, exchange: str, now_ms: int) -> tuple[bool, str | None]:
+        """Attempt to consume one REST order slot for `exchange` at `now_ms`."""
+        ex_key = exchange.lower()
+        cfg = self._limits.get(ex_key, self._default_limit)
+        if cfg.max_orders <= 0:
+            return False, f"REST order placement disabled on {ex_key} (max_orders=0)."
+        bucket = self._prune(ex_key, now_ms, cfg.window_ms)
+        if len(bucket) >= cfg.max_orders:
+            return (
+                False,
+                f"HTTP 429 REST rate limit exceeded on {ex_key} "
+                f"({len(bucket)}/{cfg.max_orders} orders in {cfg.window_ms}ms)",
+            )
+        bucket.append(now_ms)
+        return True, None
+
+
+@dataclass(frozen=True)
+class SimulatedRestOrderAck:
+    """Result of dry-run REST order validation and dispatch simulation."""
+
+    accepted: bool
+    exchange: str
+    endpoint: str
+    client_order_id: str
+    payload: dict[str, str]
+    http_status: int
+    error_code: str | None = None
+    error_message: str | None = None
+
+
+class SimulatedRestOrderClient:
+    """Builds and validates realistic Binance/Bybit REST order requests in Shadow Mode."""
+
+    def __init__(
+        self,
+        *,
+        rules_registry: ExchangeRulesRegistry | None = None,
+        rate_limiter: RestRateLimiter | None = None,
+        order_type: str = "limit_ioc",
+    ) -> None:
+        normalized_type = order_type.strip().lower()
+        if normalized_type not in {"market", "limit_ioc"}:
+            raise ValueError(
+                f"Unsupported REST order_type '{order_type}'; expected 'market' or 'limit_ioc'."
+            )
+        self._rules = rules_registry
+        self._rate_limiter = rate_limiter or RestRateLimiter()
+        self._order_type = normalized_type
+
+    @property
+    def order_type(self) -> str:
+        """Configured REST order type ('market' or 'limit_ioc')."""
+        return self._order_type
+
+    @staticmethod
+    def build_payload(
+        *,
+        exchange: str,
+        pair: str,
+        side: str,
+        qty: Decimal,
+        price: Decimal,
+        order_type: str,
+        client_order_id: str,
+    ) -> tuple[str, dict[str, str]]:
+        """Build exchange-accurate dry-run REST endpoint and JSON parameters."""
+        ex_key = exchange.lower()
+        ex_symbol = _to_exchange_symbol(pair)
+        side_up = side.upper()
+        is_limit = order_type == "limit_ioc"
+
+        if ex_key == "bybit":
+            payload: dict[str, str] = {
+                "category": "spot",
+                "symbol": ex_symbol,
+                "side": "Buy" if side_up == "BUY" else "Sell",
+                "orderType": "Limit" if is_limit else "Market",
+                "qty": str(qty),
+                "orderLinkId": client_order_id,
+            }
+            if is_limit:
+                payload["price"] = str(price)
+                payload["timeInForce"] = "IOC"
+            else:
+                payload["marketUnit"] = "baseCoin"
+            return "POST /v5/order/create", payload
+
+        # Default / Binance Spot REST v3
+        payload = {
+            "symbol": ex_symbol,
+            "side": side_up,
+            "type": "LIMIT" if is_limit else "MARKET",
+            "quantity": str(qty),
+            "newClientOrderId": client_order_id,
+        }
+        if is_limit:
+            payload["price"] = str(price)
+            payload["timeInForce"] = "IOC"
+        return "POST /api/v3/order", payload
+
+    def dispatch_shadow_order(
+        self,
+        *,
+        exchange: str,
+        pair: str,
+        side: str,
+        qty: Decimal,
+        price: Decimal,
+        now_ms: int,
+        order_type: str | None = None,
+    ) -> SimulatedRestOrderAck:
+        """Validate rate limits and symbol filters, then emit a Shadow Mode REST ack."""
+        ex_key = exchange.lower()
+        eff_type = (order_type or self._order_type).strip().lower()
+        client_id = f"shadow-{uuid.uuid4().hex[:20]}"
+        endpoint, payload = self.build_payload(
+            exchange=ex_key,
+            pair=pair,
+            side=side,
+            qty=qty,
+            price=price,
+            order_type=eff_type,
+            client_order_id=client_id,
+        )
+
+        allowed, rate_err = self._rate_limiter.try_acquire(ex_key, now_ms)
+        if not allowed:
+            logger.warning(
+                "Shadow REST order rejected (429) | exchange={} | endpoint={} | err={}",
+                ex_key,
+                endpoint,
+                rate_err,
+            )
+            return SimulatedRestOrderAck(
+                accepted=False,
+                exchange=ex_key,
+                endpoint=endpoint,
+                client_order_id=client_id,
+                payload=payload,
+                http_status=429,
+                error_code="RATE_LIMIT",
+                error_message=rate_err,
+            )
+
+        if self._rules is not None:
+            sym_rules = self._rules.get_symbol_rules(ex_key, pair)
+            if sym_rules is not None:
+                filter_err = sym_rules.validate_order(qty, price)
+                if filter_err is not None:
+                    logger.warning(
+                        "Shadow REST order rejected (400 filter) | exchange={} | endpoint={} | err={}",
+                        ex_key,
+                        endpoint,
+                        filter_err,
+                    )
+                    return SimulatedRestOrderAck(
+                        accepted=False,
+                        exchange=ex_key,
+                        endpoint=endpoint,
+                        client_order_id=client_id,
+                        payload=payload,
+                        http_status=400,
+                        error_code="FILTER_FAILURE",
+                        error_message=filter_err,
+                    )
+
+        logger.debug(
+            "Shadow REST order dispatched | exchange={} | endpoint={} | payload={}",
+            ex_key,
+            endpoint,
+            payload,
+        )
+        return SimulatedRestOrderAck(
+            accepted=True,
+            exchange=ex_key,
+            endpoint=endpoint,
+            client_order_id=client_id,
+            payload=payload,
+            http_status=200,
+        )

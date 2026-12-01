@@ -65,11 +65,11 @@ Przepływ danych dzieli się na pięć wyraźnie odseparowanych etapów:
 1. **Ingestor (`src/arb_bot/services/ingestor.py`)**
    - Nawiązuje trwałe, asynchroniczne połączenia WebSocket do publicznych strumieni rynkowych:
      - `BinanceFeed` (`wss://stream.binance.com:9443/ws`) — strumień `@bookTicker` (najlepszy bid/ask w czasie rzeczywistym).
-     - `BybitFeed` (`wss://stream.bybit.com/v5/public/spot`) — temat `orderbook.1.<SYMBOL>` z aplikacyjnym mechanizmem `ping`/`pong` co 20 sekund oraz utrzymaniem lokalnego stanu L1.
-   - Oba konektory posiadają automatyczny reconnect z **exponential backoff** (od `1 s` do `60 s`), normalizują symbole giełdowe (np. `SOLUSDT` → `SOL/USDT`) i tworzą niemutowalne obiekty `Quote`.
+     - `BybitFeed` (`wss://stream.bybit.com/v5/public/spot`) — temat `orderbook.1.<SYMBOL>` z aplikacyjnym mechanizmem `ping`/`pong` co 20 sekund, kontrolą ciszy na gnieździe oraz utrzymaniem lokalnego stanu L1.
+   - Oba konektory posiadają automatyczny reconnect z **exponential backoff** (od `1 s` do `60 s`), normalizują symbole giełdowe (np. `SOLUSDT` → `SOL/USDT`), stemplują kwotowania lokalnym czasem odbioru (eliminując rozjazd NTP), odświeżają stojące BBO co `500 ms` przy aktywnym połączeniu i tworzą niemutowalne obiekty `Quote`.
 2. **Szyna zdarzeń (`src/arb_bot/adapters/bus/redis_bus.py`)**
    - `RedisBus` publikuje znormalizowane kwotowania do strumienia Redis Streams `market:quotes` poleceniem `XADD` z przybliżonym limitem długości (`maxlen=10000`, `approximate=True`), co chroni pamięć RAM przed niekontrolowanym rozrostem bufora.
-   - Serwis `engine` konsumuje wyłącznie nowe zdarzenia (`start_id="$"`) za pomocą blokującego `XREAD` (`count=100`, `block=1000 ms`).
+   - Przy starcie `engine` pobiera najnowsze kwotowania per `(symbol, exchange)` przez `fetch_latest_quotes()` (`XREVRANGE`), zasila nimi `MarketState` i wznawia `XREAD` od ostatniego ID strumienia (`count=100`, `block=1000 ms`).
 3. **Silnik decyzyjny (`src/arb_bot/services/engine.py`)**
    - **`MarketState` (`core/market_state.py`)**: przechowuje najnowsze kwotowania w strukturze `symbol -> exchange -> Quote` i weryfikuje ich świeżość względem zegara systemowego (`is_quote_fresh`).
    - **`ArbitrageStrategy` (`core/strategy.py`)**: dla każdej pary ocenia oba kierunki (`binance -> bybit` oraz `bybit -> binance`), wyznaczając:
@@ -77,7 +77,7 @@ Przepływ danych dzieli się na pięć wyraźnie odseparowanych etapów:
      - spread netto: `gross_spread - (taker_fee_A + taker_fee_B)`,
      - procentowy spread netto: `net_spread * 100`.
      Jeśli wynik przekracza `min_spread_pct`, emitowany jest najlepszy `TradeSignal`.
-   - **`RiskManager` (`core/risk.py`)**: końcowa bramka bezpieczeństwa sprawdzająca dodatni spread netto i próg `min_spread_pct`, dodatnie ceny, dodatni szacowany zysk (`estimated_profit_usdt > 0`), limit nominalny pozycji (`trade_size_usdt`) oraz **rate limiter** w przesuwnym oknie 60 sekund (`max_trades_per_min`).
+   - **`RiskManager` (`core/risk.py`)**: końcowa bramka bezpieczeństwa sprawdzająca próg `min_spread_pct` (dla konfiguracji dodatnich dodatkowo wymuszająca `spread_net_pct > 0` oraz `estimated_profit_usdt > 0`), dodatnie ceny, limit nominalny pozycji (`trade_size_usdt`) oraz **rate limiter** w przesuwnym oknie 60 sekund (`max_trades_per_min`).
 4. **Egzekucja (`src/arb_bot/adapters/execution/paper_executor.py`)**
    - `PaperExecutor` symuluje atomowy zakup na `buy_exchange` i sprzedaż na `sell_exchange` na wirtualnych portfelach utrzymywanych wyłącznie w pamięci RAM (domyślnie `1000 USDT` oraz `1000` jednostek każdego aktywa bazowego na każdą giełdę).
    - Wylicza wolumen `trade_size_usdt / buy_price` z kwantyzacją do `0.00000001` (`ROUND_DOWN`), nalicza prowizje taker po obu stronach i aktualizuje salda wirtualne.
@@ -201,10 +201,11 @@ podman logs --tail 50 -f crypto-arb-bot_ingestor_1
 > W Dockerze skrót `-n 50` jest aliasem dla `--tail 50`. W Podmanie flaga `-n` oznacza **`--names`** (wyświetlanie nazwy kontenera zamiast jego ID), **nie** liczbę ostatnich linii. Użycie `podman logs -n 50` zakończy się błędem lub nieoczekiwanym zachowaniem — w Podmanie zawsze używaj pełnej flagi `--tail <liczba>`.
 
 Najważniejsze zdarzenia w logach `engine`:
+- `Bootstrapped MarketState with ... fresh quotes from Redis` — zasilenie stanu rynku najnowszymi kwotowaniami przy starcie.
 - `Engine started (Shadow Mode) | ...` — potwierdzenie aktywnej konfiguracji po starcie.
 - `TradeSignal detected | pair=... | route=... | spread_net_pct=...%` — wykrycie okazji przez `ArbitrageStrategy`.
 - `Signal rejected (...)` — odrzucenie sygnału przez `RiskManager` (np. przekroczony rate limit lub zbyt niski spread).
-- `Paper trade executed & saved | id=... | net_pnl_usdt=...` — pomyślna wirtualna egzekucja i zapis do SQLite.
+- `Paper trade executed & saved | id=... | net_pnl_usdt=...` oraz `Cumulative net profit | total_net_pnl_usdt=...` — pomyślna wirtualna egzekucja, zapis do SQLite i aktualizacja licznika zysku.
 
 ### 3.2. Inspekcja szyny zdarzeń Redis Streams
 
@@ -297,7 +298,29 @@ ORDER BY trades_count DESC;
 "
 ```
 
-#### Historia ostatnich 20 transakcji z formatowaniem daty i kierunkiem arbitrażu
+#### Wyłącznie udane transakcje (`WHERE success = 1`)
+
+Kolumna `success` w tabeli `trades` oznacza, czy próba egzekucji zakończyła się powodzeniem (`1` = udana, `0` = nieudana, powód w kolumnie `error_message`). Aby wyświetlić **wyłącznie** udane transakcje:
+
+```bash
+sqlite3 -header -column data/trades.db "
+SELECT
+    datetime(timestamp_ms / 1000, 'unixepoch', 'localtime') AS executed_at,
+    pair,
+    buy_exchange || ' -> ' || sell_exchange AS route,
+    buy_price,
+    sell_price,
+    volume,
+    fees_total_usdt,
+    net_pnl_usdt
+FROM trades
+WHERE success = 1
+ORDER BY timestamp_ms DESC, rowid DESC
+LIMIT 20;
+"
+```
+
+#### Historia ostatnich 20 prób egzekucji z czytelnym statusem (`UDANA` / `NIEUDANA`)
 
 ```bash
 sqlite3 -header -column data/trades.db "
@@ -310,7 +333,8 @@ SELECT
     volume,
     fees_total_usdt,
     net_pnl_usdt,
-    success
+    CASE WHEN success = 1 THEN 'UDANA' ELSE 'NIEUDANA' END AS status,
+    error_message
 FROM trades
 ORDER BY timestamp_ms DESC, rowid DESC
 LIMIT 20;
@@ -332,6 +356,68 @@ Przykładowy wynik:
 ```text
 Trades: 14 | Net PnL: 0.42815023 USDT | Total Fees: 1.40085630 USDT
 ```
+
+### 4.4. Raport zysków na żądanie i pełny reset programu (`arb_bot.services.admin`)
+
+Moduł `src/arb_bot/services/admin.py` udostępnia funkcje Pythonowe (`calculate_profits()`, `print_profits()`, `reset_program()`) oraz interfejs CLI do podglądu skumulowanych zysków na żądanie i pełnego czyszczenia stanu programu.
+
+#### Wypisywanie zysków na żądanie (`profits`)
+
+W uruchomionym środowisku Podmana:
+
+```bash
+podman exec crypto-arb-bot_engine_1 python -m arb_bot.services.admin profits
+```
+
+Lokalnie (bezpośrednio przez `uv`):
+
+```bash
+uv run python -m arb_bot.services.admin profits
+```
+
+Przykładowy wydruk (wartości liczone wyłącznie w `decimal.Decimal` na podstawie tabeli `trades`):
+
+```text
+=== Crypto Arb Bot — Profit Report (Shadow Mode) ===
+Total trades      : 10 (successful=10, failed=0)
+Gross PnL (USDT)  : 3.9948453607800000000
+Total fees (USDT) : 1.0039948453495800000
+Net PnL (USDT)    : 2.9908505154304200000
+Net PnL by pair   :
+  - RUNE/USDT: 2.9908505154304200000 USDT
+```
+
+Dodatkowo można wymusić wypisanie bieżącego licznika zysku bezpośrednio w logach działającego silnika sygnałem `SIGUSR1`:
+
+```bash
+podman kill --signal USR1 crypto-arb-bot_engine_1
+```
+
+#### Pełny reset całego programu (`reset`)
+
+W uruchomionym środowisku Podmana:
+
+```bash
+podman exec crypto-arb-bot_engine_1 python -m arb_bot.services.admin reset
+```
+
+Polecenie wykonuje pełny, atomowy reset:
+1. Usuwa wszystkie rekordy z tabeli `trades` w `data/trades.db` i wykonuje `PRAGMA wal_checkpoint(TRUNCATE);` (zerując trwały licznik zysków).
+2. Usuwa bufor strumienia `market:quotes` w Redisie (`RedisBus.clear_stream()`).
+3. Wysyła sygnał `SIGHUP` do działającego procesu `Engine` (PID 1), co bez restartu kontenera zeruje `cumulative_net_pnl_usdt`, czyści `MarketState` i okno rate limitera `RiskManager` oraz przywraca początkowe wirtualne salda w `PaperExecutor`.
+
+Przykładowy wynik:
+
+```text
+=== Crypto Arb Bot — Full Reset Complete ===
+Database          : data/trades.db
+Deleted trades    : 190
+Profit counter    : 0 USDT
+Redis stream wiped: True
+Engine RAM reset  : True
+```
+
+*(Przy uruchamianiu lokalnie bez działającego Redisa dodaj flagę `--no-redis`: `uv run python -m arb_bot.services.admin reset --no-redis`. Aby zresetować sam stan w pamięci działającego silnika bez czyszczenia bazy, można wysłać `podman kill --signal HUP crypto-arb-bot_engine_1` lub zrestartować kontener `podman restart crypto-arb-bot_engine_1`.)*
 
 ---
 
@@ -357,6 +443,10 @@ pairs:
   - "SOL/USDT"
   - "LINK/USDT"
   - "ARB/USDT"
+  - "RUNE/USDT"
+  - "ZEN/USDT"
+  - "UNI/USDT"
+  - "RENDER/USDT"
 
 # Parametry strategii i zarządzania ryzykiem
 risk:
@@ -387,7 +477,7 @@ Szczegółowy opis kluczowych parametrów:
 
 | Parametr | Typ w YAML | Domyślnie | Opis i wpływ na działanie systemu |
 | :--- | :--- | :--- | :--- |
-| `pairs` | `list[str]` | `SOL/USDT`, `LINK/USDT`, `ARB/USDT` | Lista par subskrybowanych przez `ingestor` (mapowanych na `@bookTicker` / `orderbook.1`) i inicjalizowanych w portfelach `PaperExecutor`. |
+| `pairs` | `list[str]` | `SOL/USDT`, `LINK/USDT`, `ARB/USDT` | Lista par subskrybowanych przez `ingestor` (L2 `@depth20@100ms` / `orderbook.50` przy włączonym `simulation.use_l2_orderbook`, w przeciwnym razie `@bookTicker` / `orderbook.1`) i inicjalizowanych w portfelach `PaperExecutor`. |
 | `risk.min_spread_pct` | `str` (`Decimal`) | `"0.05"` | Minimalny wymagany **spread netto w procentach** (`0.05` oznacza `0.05%`, czyli `5 bps` ponad sumę prowizji obu giełd). Przy domyślnych prowizjach `0.1% + 0.1% = 0.20%` oznacza to wymagany spread brutto co najmniej `0.25%`. |
 | `risk.max_quote_age_ms` | `int` | `2000` | Maksymalny dopuszczalny wiek kwotowania w milisekundach. Starsze kwotowania są odrzucane przez `MarketState.is_quote_fresh()` jako nieaktualne (*stale*). |
 | `risk.max_trades_per_min` | `int` | `10` | Twardy limit liczby przepuszczonych transakcji w przesuwnym oknie 60 000 ms (`RiskManager`). Chroni przed nadmiernym obrotem przy gwałtownej zmienności. |
@@ -419,9 +509,9 @@ fees:
 
 Na płynnych rynkach CEX–CEX realny spread netto przekraczający `0.25%` brutto pojawia się stosunkowo rzadko (zwykle podczas skoków zmienności). Aby szybko przetestować działanie potoku na żywych danych bez czekania na anomalię rynkową:
 
-1. **Test detekcji sygnałów (`ArbitrageStrategy` → `RiskManager`) przez ujemny `min_spread_pct`**:
-   Ustawienie np. `min_spread_pct: "-0.50"` zmusza `ArbitrageStrategy` do emitowania sygnałów `TradeSignal` niemal dla każdego kwotowania (w logach natychmiast pojawią się wpisy `TradeSignal detected`).
-   > **Ważna uwaga architektoniczna (`src/arb_bot/core/risk.py`):** `RiskManager.validate()` posiada twardy bezpiecznik odrzucający sygnały o niedodatnim spreadzie netto lub zysku (`signal.spread_net_pct <= 0` lub `signal.estimated_profit_usdt <= 0` → log `Signal rejected (spread below threshold)`). Dzięki temu nawet przy błędnym ujemnym `min_spread_pct` w konfiguracji silnik nie zrealizuje z góry stratnej transakcji.
+1. **Test potoku decyzyjnego z tymczasowym progiem testowym**:
+   Gdy `min_spread_pct` jest ustawione jako wartość `<= 0` (np. `"-0.25"`), zarówno `ArbitrageStrategy`, jak i `RiskManager` przepuszczają sygnały spełniające skonfigurowany próg, co pozwala wymusić zapisy w `data/trades.db` bez zmiany prowizji.
+   > **Uwaga bezpieczeństwa:** Gdy `min_spread_pct > 0` (np. `"0.001"` lub `"0.05"`), `RiskManager.validate()` ściśle wymusza `spread_net_pct > 0` oraz `estimated_profit_usdt > 0`, gwarantując brak stratnych transakcji.
 
 2. **Wymuszenie wirtualnych zleceń i weryfikacja zapisu w `data/trades.db`**:
    Aby sygnały przeszły również przez bezpiecznik `RiskManager` i zapisały wiersze w SQLite bez modyfikowania kodu źródłowego, tymczasowo wyzeruj prowizje taker i ustaw minimalny dodatni próg spreadu:
@@ -530,10 +620,11 @@ Zależności projektu zarządzane są wyłącznie przez **`uv`** (`uv sync`, `uv
 uv run pytest -v
 ```
 
-Zestaw testów (31 testów) weryfikuje:
+Zestaw testów (40 testów) weryfikuje:
 - kontrakty modeli i portów (`tests/test_core_contracts.py`),
-- logikę ingestora i konektorów WebSocket (`tests/test_phase2a_ingestor.py`),
+- logikę ingestora, konektorów WebSocket i bootstrapu Redisa (`tests/test_phase2a_ingestor.py`),
 - integrację silnika, `MarketState`, `RiskManager` i `SqliteRepository` (`tests/test_phase2b_engine.py`),
+- raportowanie zysków na żądanie i pełny reset programu (`tests/test_admin_and_reset.py`),
 - arytmetykę `Decimal` z precyzją ≥ 8 miejsc po przecinku (`tests/test_math.py`),
 - progi ryzyka, świeżość kwotowań i rate limiter (`tests/test_risk.py`),
 - wirtualną egzekucję i rozliczanie prowizji w `PaperExecutor` (`tests/test_paper_executor.py`),
@@ -561,7 +652,8 @@ Po każdej modyfikacji kodu w `src/arb_bot/` lub zależności w `pyproject.toml`
 # Przebudowa obrazów na podstawie Containerfile
 podman-compose build
 
-# Ponowne uruchomienie stosu z nowymi obrazami
+# Zatrzymanie starych kontenerów i uruchomienie stosu z nowymi obrazami
+podman-compose --in-pod false down
 podman-compose --in-pod false up -d
 ```
 

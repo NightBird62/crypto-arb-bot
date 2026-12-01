@@ -100,14 +100,17 @@ class ArbitrageStrategy:
             if buy_quote is None:
                 continue
             if not market_state.is_quote_fresh(buy_quote, self._max_quote_age_ms):
+                age_ms = int(time.time() * 1000) - buy_quote.timestamp_ms
                 logger.debug(
-                    "Skipping stale buy quote | pair={} | exchange={} | ts={}",
+                    "Skipping stale buy quote | pair={} | exchange={} | ts={} | age_ms={} | max_age_ms={}",
                     pair,
                     buy_exchange,
                     buy_quote.timestamp_ms,
+                    age_ms,
+                    self._max_quote_age_ms,
                 )
                 continue
-            if buy_quote.ask_price <= ZERO:
+            if buy_quote.ask_price <= ZERO or buy_quote.ask_volume <= ZERO:
                 continue
 
             for sell_exchange in self._exchanges:
@@ -118,14 +121,17 @@ class ArbitrageStrategy:
                 if sell_quote is None:
                     continue
                 if not market_state.is_quote_fresh(sell_quote, self._max_quote_age_ms):
+                    age_ms = int(time.time() * 1000) - sell_quote.timestamp_ms
                     logger.debug(
-                        "Skipping stale sell quote | pair={} | exchange={} | ts={}",
+                        "Skipping stale sell quote | pair={} | exchange={} | ts={} | age_ms={} | max_age_ms={}",
                         pair,
                         sell_exchange,
                         sell_quote.timestamp_ms,
+                        age_ms,
+                        self._max_quote_age_ms,
                     )
                     continue
-                if sell_quote.bid_price <= ZERO:
+                if sell_quote.bid_price <= ZERO or sell_quote.bid_volume <= ZERO:
                     continue
 
                 fee_buy = self.get_taker_fee(buy_exchange)

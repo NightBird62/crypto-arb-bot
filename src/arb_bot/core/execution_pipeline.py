@@ -1,0 +1,234 @@
+"""Non-blocking event-driven execution scheduler for realistic latency simulation."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from decimal import Decimal
+import time
+import uuid
+
+from arb_bot.core.latency import LatencyModel
+from arb_bot.core.market_state import MarketState
+from arb_bot.core.models import OrderBookSnapshot, Quote, TradeSignal
+
+ZERO = Decimal("0")
+HUNDRED = Decimal("100")
+
+
+@dataclass
+class PendingArbitrageOrder:
+    """In-flight arbitrage order awaiting independent leg arrival timestamps."""
+
+    order_id: str
+    signal: TradeSignal
+    submitted_at_ms: int
+    buy_latency_ms: int
+    sell_latency_ms: int
+    buy_arrival_ms: int
+    sell_arrival_ms: int
+    buy_arrival_quote: Quote | None = None
+    sell_arrival_quote: Quote | None = None
+    buy_arrival_book: OrderBookSnapshot | None = None
+    sell_arrival_book: OrderBookSnapshot | None = None
+
+    @property
+    def ready_at_ms(self) -> int:
+        """Timestamp when both exchange legs have arrived."""
+        return max(self.buy_arrival_ms, self.sell_arrival_ms)
+
+
+@dataclass(frozen=True)
+class SettledArbitrageOrder:
+    """In-flight order whose legs have both reached their respective exchanges."""
+
+    order_id: str
+    original_signal: TradeSignal
+    effective_signal: TradeSignal
+    submitted_at_ms: int
+    settled_at_ms: int
+    buy_latency_ms: int
+    sell_latency_ms: int
+    buy_quote: Quote | None
+    sell_quote: Quote | None
+    buy_book: OrderBookSnapshot | None = None
+    sell_book: OrderBookSnapshot | None = None
+
+
+class ExecutionScheduler:
+    """Schedules and settles simulated orders asynchronously without blocking with sleep."""
+
+    def __init__(
+        self,
+        latency_model: LatencyModel,
+        *,
+        max_pending_orders: int = 32,
+        default_taker_fee: Decimal = ZERO,
+        taker_fees: Mapping[str, Decimal] | None = None,
+        trade_size_usdt: Decimal = Decimal("50.0"),
+    ) -> None:
+        if max_pending_orders <= 0:
+            raise ValueError("max_pending_orders must be strictly positive.")
+        self._latency_model = latency_model
+        self._max_pending_orders = max_pending_orders
+        self._default_taker_fee = default_taker_fee
+        self._taker_fees: dict[str, Decimal] = {
+            ex.lower(): fee for ex, fee in (taker_fees or {}).items()
+        }
+        self._trade_size_usdt = trade_size_usdt
+        self._pending: list[PendingArbitrageOrder] = []
+
+    def _get_taker_fee(self, exchange: str) -> Decimal:
+        return self._taker_fees.get(exchange.lower(), self._default_taker_fee)
+
+    @property
+    def pending_count(self) -> int:
+        """Number of orders currently in flight."""
+        return len(self._pending)
+
+    def has_pending_for_pair(self, pair: str) -> bool:
+        """Return True if an order for `pair` is already in flight."""
+        return any(order.signal.pair == pair for order in self._pending)
+
+    def next_deadline_ms(self) -> int | None:
+        """Return earliest arrival timestamp among pending legs, or None when idle."""
+        if not self._pending:
+            return None
+        deadlines: list[int] = []
+        for order in self._pending:
+            if order.buy_arrival_quote is None:
+                deadlines.append(order.buy_arrival_ms)
+            if order.sell_arrival_quote is None:
+                deadlines.append(order.sell_arrival_ms)
+            deadlines.append(order.ready_at_ms)
+        return min(deadlines)
+
+    def submit(
+        self,
+        signal: TradeSignal,
+        now_ms: int | None = None,
+    ) -> PendingArbitrageOrder | None:
+        """Submit a TradeSignal into the in-flight execution queue."""
+        if len(self._pending) >= self._max_pending_orders:
+            return None
+
+        ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        buy_latency_ms = self._latency_model.sample_leg_latency_ms(
+            signal.buy_exchange,
+            leg="order",
+            now_ms=ts_ms,
+        )
+        sell_latency_ms = self._latency_model.sample_leg_latency_ms(
+            signal.sell_exchange,
+            leg="order",
+            now_ms=ts_ms,
+        )
+
+        order = PendingArbitrageOrder(
+            order_id=f"{signal.pair}:{uuid.uuid4().hex}",
+            signal=signal,
+            submitted_at_ms=ts_ms,
+            buy_latency_ms=buy_latency_ms,
+            sell_latency_ms=sell_latency_ms,
+            buy_arrival_ms=ts_ms + buy_latency_ms,
+            sell_arrival_ms=ts_ms + sell_latency_ms,
+        )
+        self._pending.append(order)
+        return order
+
+    def capture_and_pop_due(
+        self,
+        now_ms: int,
+        market_state: MarketState,
+        *,
+        force_flush: bool = False,
+    ) -> list[SettledArbitrageOrder]:
+        """Capture arrival quotes for legs at or past arrival time and pop settled orders."""
+        if not self._pending:
+            return []
+
+        settled: list[SettledArbitrageOrder] = []
+        still_pending: list[PendingArbitrageOrder] = []
+
+        for order in self._pending:
+            if order.buy_arrival_quote is None and (
+                force_flush or now_ms >= order.buy_arrival_ms
+            ):
+                order.buy_arrival_quote = market_state.get_quote(
+                    order.signal.pair,
+                    order.signal.buy_exchange,
+                )
+                order.buy_arrival_book = market_state.get_orderbook(
+                    order.signal.pair,
+                    order.signal.buy_exchange,
+                )
+
+            if order.sell_arrival_quote is None and (
+                force_flush or now_ms >= order.sell_arrival_ms
+            ):
+                order.sell_arrival_quote = market_state.get_quote(
+                    order.signal.pair,
+                    order.signal.sell_exchange,
+                )
+                order.sell_arrival_book = market_state.get_orderbook(
+                    order.signal.pair,
+                    order.signal.sell_exchange,
+                )
+
+            if not force_flush and now_ms < order.ready_at_ms:
+                still_pending.append(order)
+                continue
+
+            buy_price = (
+                order.buy_arrival_quote.ask_price
+                if order.buy_arrival_quote is not None and order.buy_arrival_quote.ask_price > ZERO
+                else (
+                    order.buy_arrival_book.asks[0][0]
+                    if order.buy_arrival_book is not None and order.buy_arrival_book.asks
+                    else order.signal.buy_price
+                )
+            )
+            sell_price = (
+                order.sell_arrival_quote.bid_price
+                if order.sell_arrival_quote is not None and order.sell_arrival_quote.bid_price > ZERO
+                else (
+                    order.sell_arrival_book.bids[0][0]
+                    if order.sell_arrival_book is not None and order.sell_arrival_book.bids
+                    else order.signal.sell_price
+                )
+            )
+            gross_spread = (sell_price - buy_price) / buy_price
+            fee_sum = (
+                self._get_taker_fee(order.signal.buy_exchange)
+                + self._get_taker_fee(order.signal.sell_exchange)
+            )
+            net_spread = gross_spread - fee_sum
+            effective_signal = order.signal.model_copy(
+                update={
+                    "buy_price": buy_price,
+                    "sell_price": sell_price,
+                    "spread_net_pct": net_spread * HUNDRED,
+                    "estimated_profit_usdt": self._trade_size_usdt * net_spread,
+                    "timestamp_ms": now_ms,
+                }
+            )
+            settled.append(
+                SettledArbitrageOrder(
+                    order_id=order.order_id,
+                    original_signal=order.signal,
+                    effective_signal=effective_signal,
+                    submitted_at_ms=order.submitted_at_ms,
+                    settled_at_ms=now_ms,
+                    buy_latency_ms=order.buy_latency_ms,
+                    sell_latency_ms=order.sell_latency_ms,
+                    buy_quote=order.buy_arrival_quote,
+                    sell_quote=order.sell_arrival_quote,
+                    buy_book=order.buy_arrival_book,
+                    sell_book=order.sell_arrival_book,
+                )
+            )
+
+        self._pending = still_pending
+        return settled
+
+    def clear(self) -> None:
+        """Discard all pending in-flight orders."""
+        self._pending.clear()

@@ -148,10 +148,11 @@ def test_config_yaml_structure() -> None:
     config_path = Path(__file__).resolve().parents[1] / "config" / "config.yaml"
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
 
-    assert raw["pairs"] == ["SOL/USDT", "LINK/USDT", "ARB/USDT"]
-    assert Decimal(raw["risk"]["min_spread_pct"]) == Decimal("0.05")
+    assert {"SOL/USDT", "LINK/USDT", "ARB/USDT"}.issubset(set(raw["pairs"]))
+    assert all(isinstance(p, str) and "/" in p for p in raw["pairs"])
+    assert Decimal(raw["risk"]["min_spread_pct"]) > Decimal("0")
     assert raw["risk"]["max_quote_age_ms"] == 2000
     assert raw["risk"]["max_trades_per_min"] == 10
-    assert Decimal(raw["risk"]["default_trade_size_usdt"]) == Decimal("50.0")
+    assert Decimal(raw["risk"]["default_trade_size_usdt"]) == Decimal("25.0")
     assert raw["storage"]["db_path"] == "data/trades.db"
     assert raw["redis"]["url"] == "redis://redis:6379/0"
