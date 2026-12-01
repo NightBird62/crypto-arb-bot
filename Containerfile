@@ -32,6 +32,6 @@ ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-USER appuser
+USER 10001:10001
 
 CMD ["python", "-m", "arb_bot.services.engine"]

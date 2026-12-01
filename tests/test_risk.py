@@ -1,0 +1,197 @@
+"""Risk management and market data filtration tests (Phase 3)."""
+
+from decimal import Decimal
+import time
+
+import pytest
+
+from arb_bot.core.market_state import MarketState
+from arb_bot.core.models import Quote, TradeSignal
+from arb_bot.core.risk import RiskManager
+from arb_bot.core.strategy import ArbitrageStrategy
+
+
+def _make_quote(
+    exchange: str,
+    symbol: str,
+    bid: str,
+    ask: str,
+    timestamp_ms: int,
+) -> Quote:
+    return Quote(
+        exchange=exchange,
+        symbol=symbol,
+        bid_price=Decimal(bid),
+        bid_volume=Decimal("100.0"),
+        ask_price=Decimal(ask),
+        ask_volume=Decimal("100.0"),
+        timestamp_ms=timestamp_ms,
+    )
+
+
+def _make_signal(
+    spread_net_pct: str = "0.10",
+    buy_price: str = "100.00",
+    sell_price: str = "100.30",
+    estimated_profit_usdt: str = "0.05",
+    timestamp_ms: int = 1_730_000_000_000,
+) -> TradeSignal:
+    return TradeSignal(
+        pair="SOL/USDT",
+        buy_exchange="binance",
+        sell_exchange="bybit",
+        buy_price=Decimal(buy_price),
+        sell_price=Decimal(sell_price),
+        spread_net_pct=Decimal(spread_net_pct),
+        estimated_profit_usdt=Decimal(estimated_profit_usdt),
+        timestamp_ms=timestamp_ms,
+    )
+
+
+def test_reject_stale_quotes_above_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject quotes with age delta = 2500 ms when max_age_ms = 2000 ms."""
+    fixed_now_s = 1_730_000_000.0
+    monkeypatch.setattr(time, "time", lambda: fixed_now_s)
+    now_ms = 1_730_000_000_000
+
+    stale_quote = _make_quote(
+        exchange="binance",
+        symbol="SOL/USDT",
+        bid="99.90",
+        ask="100.00",
+        timestamp_ms=now_ms - 2500,
+    )
+    fresh_counterpart = _make_quote(
+        exchange="bybit",
+        symbol="SOL/USDT",
+        bid="101.00",
+        ask="101.10",
+        timestamp_ms=now_ms - 150,
+    )
+
+    assert MarketState.is_quote_fresh(stale_quote, max_age_ms=2000) is False
+
+    state = MarketState()
+    state.update_quote(stale_quote)
+    state.update_quote(fresh_counterpart)
+
+    strategy = ArbitrageStrategy(
+        min_spread_pct=Decimal("0.05"),
+        max_quote_age_ms=2000,
+        trade_size_usdt=Decimal("50.0"),
+        default_taker_fee=Decimal("0.001"),
+    )
+    # Even with 1.00% gross spread, stale buy quote must prevent signal emission
+    assert strategy.evaluate(state, "SOL/USDT") is None
+
+
+def test_accept_fresh_quotes_within_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Accept quotes with age delta = 150 ms when max_age_ms = 2000 ms."""
+    fixed_now_s = 1_730_000_000.0
+    monkeypatch.setattr(time, "time", lambda: fixed_now_s)
+    now_ms = 1_730_000_000_000
+
+    binance_quote = _make_quote(
+        exchange="binance",
+        symbol="SOL/USDT",
+        bid="99.90",
+        ask="100.00",
+        timestamp_ms=now_ms - 150,
+    )
+    bybit_quote = _make_quote(
+        exchange="bybit",
+        symbol="SOL/USDT",
+        bid="100.35",
+        ask="100.45",
+        timestamp_ms=now_ms - 150,
+    )
+
+    assert MarketState.is_quote_fresh(binance_quote, max_age_ms=2000) is True
+    assert MarketState.is_quote_fresh(bybit_quote, max_age_ms=2000) is True
+
+    state = MarketState()
+    state.update_quote(binance_quote)
+    state.update_quote(bybit_quote)
+
+    strategy = ArbitrageStrategy(
+        min_spread_pct=Decimal("0.05"),
+        max_quote_age_ms=2000,
+        trade_size_usdt=Decimal("50.0"),
+        default_taker_fee=Decimal("0.001"),
+    )
+    signal = strategy.evaluate(state, "SOL/USDT")
+    assert signal is not None
+    assert signal.buy_exchange == "binance"
+    assert signal.sell_exchange == "bybit"
+    assert signal.spread_net_pct == Decimal("0.15")
+
+
+def test_rate_limiter_blocks_eleventh_trade_within_one_minute(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Allow 10 trades in a 60s window and block the 11th trade."""
+    current_s = 1_730_000_100.0
+    monkeypatch.setattr(time, "time", lambda: current_s)
+
+    risk = RiskManager(
+        min_spread_pct=Decimal("0.05"),
+        max_trades_per_min=10,
+        trade_size_usdt=Decimal("50.0"),
+    )
+    signal = _make_signal(spread_net_pct="0.10")
+
+    # First 10 trades spaced 5 seconds apart (total 45s < 60s) must succeed
+    for i in range(10):
+        assert risk.validate(signal) is True, f"Trade #{i + 1} should be allowed"
+        current_s += 5.0
+
+    # 11th trade within the same 1-minute window (at t + 50s) must be blocked
+    assert risk.validate(signal) is False
+
+    # Advance past 60s from the first trade (t + 61s) -> slot frees up
+    current_s = 1_730_000_161.0
+    assert risk.validate(signal) is True
+
+
+def test_min_spread_threshold_rejects_004_when_threshold_is_005(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject signal with 0.04% net spread when min_spread_pct is 0.05%."""
+    fixed_now_s = 1_730_000_200.0
+    monkeypatch.setattr(time, "time", lambda: fixed_now_s)
+    now_ms = 1_730_000_200_000
+
+    risk = RiskManager(
+        min_spread_pct=Decimal("0.05"),
+        max_trades_per_min=10,
+        trade_size_usdt=Decimal("50.0"),
+    )
+
+    below_threshold_signal = _make_signal(
+        spread_net_pct="0.04",
+        estimated_profit_usdt="0.02",
+        timestamp_ms=now_ms,
+    )
+    at_threshold_signal = _make_signal(
+        spread_net_pct="0.05",
+        estimated_profit_usdt="0.025",
+        timestamp_ms=now_ms,
+    )
+
+    assert risk.validate(below_threshold_signal) is False
+    assert risk.validate(at_threshold_signal) is True
+
+    # Also verify strategy-level filtering for 0.04% net spread:
+    # Gross = (100.24 - 100.00) / 100.00 = 0.0024 (0.24%)
+    # Fees = 0.001 + 0.001 = 0.0020 (0.20%) -> Net = 0.0004 (0.04% < 0.05%)
+    state = MarketState()
+    state.update_quote(_make_quote("binance", "SOL/USDT", "99.90", "100.00", now_ms))
+    state.update_quote(_make_quote("bybit", "SOL/USDT", "100.24", "100.30", now_ms))
+
+    strategy = ArbitrageStrategy(
+        min_spread_pct=Decimal("0.05"),
+        max_quote_age_ms=2000,
+        trade_size_usdt=Decimal("50.0"),
+        default_taker_fee=Decimal("0.001"),
+    )
+    assert strategy.evaluate(state, "SOL/USDT") is None

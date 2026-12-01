@@ -2,7 +2,12 @@ services:
   redis:
     image: docker.io/library/redis:7-alpine
     restart: unless-stopped
+    user: "999:999"
     command: ["redis-server", "--save", "", "--appendonly", "no"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     networks:
       - arb_internal
     healthcheck:
@@ -17,6 +22,11 @@ services:
       dockerfile: Containerfile
     command: ["python", "-m", "arb_bot.services.ingestor"]
     restart: unless-stopped
+    userns_mode: "keep-id:uid=10001,gid=10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       redis:
         condition: service_healthy
@@ -35,6 +45,11 @@ services:
       dockerfile: Containerfile
     command: ["python", "-m", "arb_bot.services.engine"]
     restart: unless-stopped
+    userns_mode: "keep-id:uid=10001,gid=10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       redis:
         condition: service_healthy
