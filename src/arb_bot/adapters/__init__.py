@@ -1,0 +1,1 @@
+"""Domain adapters (Hexagonal Architecture)."""

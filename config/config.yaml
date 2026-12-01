@@ -1,0 +1,27 @@
+# Konfiguracja systemu Crypto Arb Bot (v0.1 - Shadow Mode / Paper Trading)
+# UWAGA: Wartości dziesiętne zapisane jako stringi, aby uniknąć parsowania do float przez PyYAML
+# i zachować pełną precyzję decimal.Decimal.
+
+mode: "shadow"
+
+exchanges:
+  - "binance"
+  - "bybit"
+
+pairs:
+  - "SOL/USDT"
+  - "LINK/USDT"
+  - "ARB/USDT"
+
+risk:
+  min_spread_pct: "0.05"
+  max_quote_age_ms: 2000
+  max_trades_per_min: 10
+  default_trade_size_usdt: "50.0"
+
+storage:
+  db_path: "data/trades.db"
+
+redis:
+  url: "redis://redis:6379/0"
+  stream: "market:quotes"

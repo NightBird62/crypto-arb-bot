@@ -1,0 +1,58 @@
+services:
+  redis:
+    image: docker.io/library/redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    networks:
+      - arb_internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  ingestor:
+    build:
+      context: .
+      dockerfile: Containerfile
+    command: ["python", "-m", "arb_bot.services.ingestor"]
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      CONFIG_PATH: "/app/config/config.yaml"
+      REDIS_URL: "redis://redis:6379/0"
+    volumes:
+      - ./config:/app/config:ro,Z
+    networks:
+      - arb_internal
+      - arb_egress
+
+  engine:
+    build:
+      context: .
+      dockerfile: Containerfile
+    command: ["python", "-m", "arb_bot.services.engine"]
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      CONFIG_PATH: "/app/config/config.yaml"
+      REDIS_URL: "redis://redis:6379/0"
+    volumes:
+      - ./config:/app/config:ro,Z
+      - ./data:/app/data:Z
+    networks:
+      - arb_internal
+
+networks:
+  # Odizolowana sieć wewnętrzna dla komunikacji Redis <-> Ingestor <-> Engine
+  # (engine i redis nie mają wyjścia do internetu - gwarancja Shadow Mode)
+  arb_internal:
+    driver: bridge
+    internal: true
+  # Sieć wychodząca wyłącznie dla ingestora (publiczne strumienie WebSocket CEX)
+  arb_egress:
+    driver: bridge
