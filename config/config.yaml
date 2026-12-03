@@ -25,6 +25,7 @@ risk:
   pair_cooldown_ms: 5000
   same_quote_cooldown_ms: 30000
   failure_cooldown_ms: 30000
+  enforce_wallet_transfer_checks: true
 
 paper:
   initial_usdt_balance: "1000.0"

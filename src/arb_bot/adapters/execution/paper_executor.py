@@ -103,6 +103,7 @@ class PaperExecutor(ExecutionEngine):
         ioc_slippage_bps: Decimal | str = Decimal("0"),
         fee_currency_mode: str = "quote_always",
         require_open_transfers: bool = False,
+        require_known_wallets: bool = False,
     ) -> None:
         if rebalance_delay_ms < 0:
             raise ValueError("rebalance_delay_ms must be non-negative.")
@@ -129,6 +130,7 @@ class PaperExecutor(ExecutionEngine):
             raise ValueError("ioc_slippage_bps must be non-negative.")
         self._fee_currency_mode = normalized_fee_mode
         self._require_open_transfers = bool(require_open_transfers)
+        self._require_known_wallets = bool(require_known_wallets)
         self._rebalance_delay_ms = rebalance_delay_ms
         self._rebalance_fee_pct = _to_strict_decimal(rebalance_fee_pct, "rebalance_fee_pct")
         if self._rebalance_fee_pct < ZERO or self._rebalance_fee_pct >= ONE:
@@ -207,6 +209,79 @@ class PaperExecutor(ExecutionEngine):
         self._pending_transfers.clear()
         self._settled_rebalance_fees.clear()
         self._asset_reference_prices = {"USDT": ONE}
+
+    def update_parameters(
+        self,
+        *,
+        trade_size_usdt: Decimal | str | None = None,
+        default_taker_fee: Decimal | str | None = None,
+        taker_fees: Mapping[str, Decimal | str] | None = None,
+        auto_rebalance: bool | None = None,
+        rebalance_delay_ms: int | None = None,
+        rebalance_fee_pct: Decimal | str | None = None,
+        unwind_one_leg: bool | None = None,
+        order_type: str | None = None,
+        ioc_slippage_bps: Decimal | str | None = None,
+        fee_currency_mode: str | None = None,
+        require_open_transfers: bool | None = None,
+        require_known_wallets: bool | None = None,
+    ) -> None:
+        """Dynamically update execution parameters during live configuration reload."""
+        if trade_size_usdt is not None:
+            parsed_size = _to_strict_decimal(trade_size_usdt, "trade_size_usdt")
+            if parsed_size <= ZERO:
+                raise ValueError("trade_size_usdt must be strictly positive.")
+            self._trade_size_usdt = parsed_size
+        if default_taker_fee is not None:
+            parsed_default_fee = _to_strict_decimal(default_taker_fee, "default_taker_fee")
+            if parsed_default_fee < ZERO:
+                raise ValueError("default_taker_fee must be non-negative.")
+            self._default_taker_fee = parsed_default_fee
+        if taker_fees is not None:
+            updated_fees: dict[str, Decimal] = {}
+            for ex, fee in taker_fees.items():
+                parsed_fee = _to_strict_decimal(fee, f"taker_fees[{ex}]")
+                if parsed_fee < ZERO:
+                    raise ValueError(f"Taker fee for {ex} must be non-negative.")
+                updated_fees[ex.lower()] = parsed_fee
+            self._taker_fees = updated_fees
+        if auto_rebalance is not None:
+            self._auto_rebalance = bool(auto_rebalance)
+        if rebalance_delay_ms is not None:
+            if rebalance_delay_ms < 0:
+                raise ValueError("rebalance_delay_ms must be non-negative.")
+            self._rebalance_delay_ms = rebalance_delay_ms
+        if rebalance_fee_pct is not None:
+            parsed_reb_fee = _to_strict_decimal(rebalance_fee_pct, "rebalance_fee_pct")
+            if parsed_reb_fee < ZERO or parsed_reb_fee >= ONE:
+                raise ValueError("rebalance_fee_pct must be in [0, 1).")
+            self._rebalance_fee_pct = parsed_reb_fee
+        if unwind_one_leg is not None:
+            self._unwind_one_leg = bool(unwind_one_leg)
+        if order_type is not None:
+            norm_type = order_type.strip().lower()
+            if norm_type not in {"market", "limit_ioc"}:
+                raise ValueError(
+                    f"Unsupported order_type '{order_type}'; expected 'market' or 'limit_ioc'."
+                )
+            self._order_type = norm_type
+        if ioc_slippage_bps is not None:
+            parsed_slip = _to_strict_decimal(ioc_slippage_bps, "ioc_slippage_bps")
+            if parsed_slip < ZERO:
+                raise ValueError("ioc_slippage_bps must be non-negative.")
+            self._ioc_slippage_bps = parsed_slip
+        if fee_currency_mode is not None:
+            norm_fee_mode = fee_currency_mode.strip().lower()
+            if norm_fee_mode not in {"quote_always", "base_on_buy"}:
+                raise ValueError(
+                    f"Unsupported fee_currency_mode '{fee_currency_mode}'; "
+                    "expected 'quote_always' or 'base_on_buy'."
+                )
+            self._fee_currency_mode = norm_fee_mode
+        if require_open_transfers is not None:
+            self._require_open_transfers = bool(require_open_transfers)
+        if require_known_wallets is not None:
+            self._require_known_wallets = bool(require_known_wallets)
 
     @property
     def pending_transfers_count(self) -> int:
@@ -379,6 +454,7 @@ class PaperExecutor(ExecutionEngine):
                     amount=min(donor_bal, max(deficit, target_level - current)),
                     fallback_delay_ms=self._rebalance_delay_ms,
                     fallback_fee_pct=self._rebalance_fee_pct,
+                    require_known_wallets=self._require_known_wallets,
                 )
                 if check.allowed:
                     allowed_donors.append(donor)
@@ -400,18 +476,21 @@ class PaperExecutor(ExecutionEngine):
             remaining_desired = desired_total
 
         moved_parts: list[tuple[str, Decimal]] = []
+        donor_virtual: dict[str, Decimal] = {
+            donor: self._balances[donor].get(asset_key, ZERO)
+            for donor in donors
+        }
 
         # Pass 1: move excess above target_level to equalize wallets cleanly.
         for donor in donors:
             if remaining_desired <= ZERO:
                 break
-            donor_wallet = self._balances[donor]
-            donor_bal = donor_wallet.get(asset_key, ZERO)
+            donor_bal = donor_virtual[donor]
             surplus = donor_bal - target_level
             if surplus <= ZERO:
                 continue
             transfer = min(surplus, remaining_desired)
-            donor_wallet[asset_key] = donor_bal - transfer
+            donor_virtual[donor] = donor_bal - transfer
             moved_parts.append((donor, transfer))
             remaining_desired -= transfer
 
@@ -422,33 +501,24 @@ class PaperExecutor(ExecutionEngine):
             for donor in donors:
                 if still_needed <= ZERO:
                     break
-                donor_wallet = self._balances[donor]
-                donor_bal = donor_wallet.get(asset_key, ZERO)
+                donor_bal = donor_virtual[donor]
                 if donor_bal <= ZERO:
                     continue
                 transfer = min(donor_bal, still_needed)
-                donor_wallet[asset_key] = donor_bal - transfer
+                donor_virtual[donor] = donor_bal - transfer
                 moved_parts.append((donor, transfer))
                 still_needed -= transfer
 
-        if effective_delay_ms == 0 and self._rebalance_fee_pct == ZERO and (
-            network_flat_fee is None or network_flat_fee == ZERO
-        ):
-            for donor, transfer in moved_parts:
-                target_wallet[asset_key] = target_wallet.get(asset_key, ZERO) + transfer
-                logger.info(
-                    "Paper wallet rebalanced | asset={} | from={} | to={} | amount={}",
-                    asset_key,
-                    donor,
-                    target_key,
-                    transfer,
-                )
-            return None
-
-        arrival_ms = now_ms + effective_delay_ms
-        ref_price_usdt = self._asset_reference_prices.get(asset_key, ZERO)
+        planned_transfers: list[tuple[str, Decimal, Decimal, Decimal]] = []
+        total_receive = ZERO
         for idx, (donor, send_amount) in enumerate(moved_parts):
-            if network_flat_fee is not None and network_flat_fee > ZERO and idx == 0:
+            if (
+                effective_delay_ms == 0
+                and self._rebalance_fee_pct == ZERO
+                and (network_flat_fee is None or network_flat_fee == ZERO)
+            ):
+                fee_amount = ZERO
+            elif network_flat_fee is not None and network_flat_fee > ZERO and idx == 0:
                 fee_amount = min(
                     send_amount,
                     network_flat_fee.quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN),
@@ -459,6 +529,35 @@ class PaperExecutor(ExecutionEngine):
                     rounding=ROUND_DOWN,
                 )
             receive_amount = send_amount - fee_amount
+            planned_transfers.append((donor, send_amount, receive_amount, fee_amount))
+            total_receive += receive_amount
+
+        if current + total_receive < required_amount:
+            return (
+                f"Insufficient {asset_key} balance across exchanges after transfer fee: "
+                f"can reach {current + total_receive}, need {required_amount}"
+            )
+
+        for donor, new_bal in donor_virtual.items():
+            self._balances[donor][asset_key] = new_bal
+
+        if effective_delay_ms == 0 and self._rebalance_fee_pct == ZERO and (
+            network_flat_fee is None or network_flat_fee == ZERO
+        ):
+            for donor, send_amount, _, _ in planned_transfers:
+                target_wallet[asset_key] = target_wallet.get(asset_key, ZERO) + send_amount
+                logger.info(
+                    "Paper wallet rebalanced | asset={} | from={} | to={} | amount={}",
+                    asset_key,
+                    donor,
+                    target_key,
+                    send_amount,
+                )
+            return None
+
+        arrival_ms = now_ms + effective_delay_ms
+        ref_price_usdt = self._asset_reference_prices.get(asset_key, ZERO)
+        for donor, send_amount, receive_amount, fee_amount in planned_transfers:
             if effective_delay_ms == 0:
                 target_wallet[asset_key] = target_wallet.get(asset_key, ZERO) + receive_amount
                 self._record_rebalance_fee(
@@ -720,6 +819,7 @@ class PaperExecutor(ExecutionEngine):
                 sell_exchange=signal.sell_exchange,
                 sample_base_amount=target_volume,
                 sample_quote_amount=self._trade_size_usdt,
+                require_known_wallets=self._require_known_wallets,
             )
             if not transferable:
                 return self._failed_result(
@@ -1091,7 +1191,12 @@ class PaperExecutor(ExecutionEngine):
         else:
             # Asymmetric fill -> market-unwind excess one-leg exposure on the larger leg's exchange
             if buy_vol > sell_vol:
-                excess = buy_vol - sell_vol
+                acquired_base = (
+                    buy_received_base
+                    if self._fee_currency_mode == "base_on_buy"
+                    else buy_vol
+                )
+                excess = max(ZERO, acquired_base - sell_vol)
                 unwind_target = (
                     self._round_exchange_qty(
                         signal.buy_exchange,

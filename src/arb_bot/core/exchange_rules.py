@@ -220,6 +220,22 @@ class ExchangeRulesRegistry:
         self._default_withdraw_processing_ms = max(0, default_exchange_withdraw_processing_ms)
         self._block_on_suspended_transfers = bool(block_on_suspended_transfers)
 
+    @property
+    def block_on_suspended_transfers(self) -> bool:
+        """Whether suspended deposits/withdrawals block transfers and pair eligibility."""
+        return self._block_on_suspended_transfers
+
+    def set_block_on_suspended_transfers(self, enabled: bool) -> None:
+        """Dynamically update whether suspended wallet transfers block execution."""
+        self._block_on_suspended_transfers = bool(enabled)
+
+    def replace_wallet_overrides(self, overrides: Sequence[CoinTransferRules]) -> None:
+        """Atomically replace static config wallet overrides."""
+        self._wallet_overrides = {
+            (rule.exchange.lower(), rule.asset.upper()): rule
+            for rule in overrides
+        }
+
     def update_symbol_rules(self, rules: SymbolTradingRules) -> None:
         """Store or refresh symbol trading rules for `(exchange, symbol)`."""
         key = (rules.exchange.lower(), rules.symbol.upper())
@@ -336,6 +352,8 @@ class ExchangeRulesRegistry:
         amount: Decimal,
         fallback_delay_ms: int = 300_000,
         fallback_fee_pct: Decimal = ZERO,
+        require_known_wallets: bool = False,
+        enforce_min_withdraw: bool = True,
     ) -> TransferCheckResult:
         """Verify whether `asset` can be withdrawn from `from_exchange` and deposited to `to_exchange`."""
         asset_key = asset.upper()
@@ -346,6 +364,20 @@ class ExchangeRulesRegistry:
         to_rules = self.get_wallet_rules(to_key, asset_key)
 
         if self._block_on_suspended_transfers:
+            if require_known_wallets and from_rules is None:
+                return TransferCheckResult(
+                    allowed=False,
+                    reason=(
+                        f"Rebalance blocked: {asset_key} wallet status not yet synced on {from_key}"
+                    ),
+                )
+            if require_known_wallets and to_rules is None:
+                return TransferCheckResult(
+                    allowed=False,
+                    reason=(
+                        f"Rebalance blocked: {asset_key} wallet status not yet synced on {to_key}"
+                    ),
+                )
             if from_rules is not None and not self._effective_withdraw_enabled(from_rules):
                 return TransferCheckResult(
                     allowed=False,
@@ -368,6 +400,7 @@ class ExchangeRulesRegistry:
                 to_by_chain.setdefault(net.canonical_network, []).append(net)
 
             candidates: list[tuple[CoinNetworkInfo, CoinNetworkInfo]] = []
+            min_withdraw_floor: Decimal | None = None
             for src_net in from_rules.networks:
                 src_wd_ok = (
                     src_net.withdraw_enabled
@@ -380,14 +413,29 @@ class ExchangeRulesRegistry:
                 )
                 if self._block_on_suspended_transfers and not src_wd_ok:
                     continue
-                if src_net.min_withdraw > ZERO and amount < src_net.min_withdraw:
+                active_dst_nets = [
+                    dst_net
+                    for dst_net in to_by_chain.get(src_net.canonical_network, [])
+                    if not self._block_on_suspended_transfers or dst_net.deposit_enabled
+                ]
+                if not active_dst_nets:
                     continue
-                for dst_net in to_by_chain.get(src_net.canonical_network, []):
-                    if self._block_on_suspended_transfers and not dst_net.deposit_enabled:
-                        continue
+                if enforce_min_withdraw and src_net.min_withdraw > ZERO and amount < src_net.min_withdraw:
+                    if min_withdraw_floor is None or src_net.min_withdraw < min_withdraw_floor:
+                        min_withdraw_floor = src_net.min_withdraw
+                    continue
+                for dst_net in active_dst_nets:
                     candidates.append((src_net, dst_net))
 
             if not candidates and self._block_on_suspended_transfers:
+                if min_withdraw_floor is not None:
+                    return TransferCheckResult(
+                        allowed=False,
+                        reason=(
+                            f"Rebalance blocked: amount {amount} {asset_key} below "
+                            f"min_withdraw {min_withdraw_floor} on {from_key}"
+                        ),
+                    )
                 return TransferCheckResult(
                     allowed=False,
                     reason=(
@@ -441,6 +489,8 @@ class ExchangeRulesRegistry:
         sell_exchange: str,
         sample_base_amount: Decimal = ONE,
         sample_quote_amount: Decimal = Decimal("50"),
+        require_known_wallets: bool = False,
+        enforce_min_withdraw: bool = False,
     ) -> tuple[bool, str | None]:
         """Check whether both base (buy->sell) and quote (sell->buy) assets can be rebalanced."""
         parts = pair.split("/")
@@ -453,6 +503,8 @@ class ExchangeRulesRegistry:
             from_exchange=buy_exchange,
             to_exchange=sell_exchange,
             amount=sample_base_amount,
+            require_known_wallets=require_known_wallets,
+            enforce_min_withdraw=enforce_min_withdraw,
         )
         if not base_check.allowed:
             return False, base_check.reason
@@ -462,6 +514,8 @@ class ExchangeRulesRegistry:
             from_exchange=sell_exchange,
             to_exchange=buy_exchange,
             amount=sample_quote_amount,
+            require_known_wallets=require_known_wallets,
+            enforce_min_withdraw=enforce_min_withdraw,
         )
         if not quote_check.allowed:
             return False, quote_check.reason

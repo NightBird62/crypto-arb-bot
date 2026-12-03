@@ -245,6 +245,34 @@ podman exec -it crypto-arb-bot_redis_1 redis-cli XINFO STREAM market:quotes
 podman exec -it crypto-arb-bot_redis_1 redis-cli PING
 ```
 
+### 3.3. Inspektor rynku i portfeli na żywo (`inspect-pair` / `monitor`)
+
+Moduł `arb_bot.services.admin` udostępnia nieblokujący inspektor CLI, który pozwala podejrzeć aktualne kwotowania, spready brutto/netto (`decimal.Decimal`) oraz status wpłat/wypłat dla wybranej pary bez zatrzymywania ani blokowania pracy silnika.
+
+#### Uruchomienie w uruchomionym stosie Podmana (odczyt z Redis)
+
+```bash
+podman exec crypto-arb-bot_engine_1 python -m arb_bot.services.admin inspect-pair RUNE/USDT
+podman exec crypto-arb-bot_engine_1 python -m arb_bot.services.admin inspect-pair SOL/USDT --watch --interval 2
+```
+
+#### Uruchomienie bezpośrednio z hosta (publiczne REST API giełd)
+
+```bash
+uv run python -m arb_bot.services.admin inspect-pair RUNE/USDT --live-rest
+uv run python -m arb_bot.services.admin monitor SOL/USDT --live-rest --watch
+```
+
+Dostępne opcje komendy `inspect-pair` (alias `monitor`):
+- `--live-rest` — wymusza bezpośrednie zapytanie publicznych endpointów REST (`PublicExchangeRestClient`) zamiast odczytu cache z Redisa (automatyczny fallback działa też wtedy, gdy Redis nie jest dostępny z hosta).
+- `--watch` / `--interval <sekundy>` — cykliczne odświeżanie widoku w terminalu (domyślnie co `2 s`).
+- `--redis-url <url>` — nadpisanie adresu Redis z `config/config.yaml`.
+
+Inspektor prezentuje trzy tabele:
+1. **Market Quotes (Top of Book)** — `Bid (Sell)`, `Ask (Buy)`, timestamp oraz wiek kwotowania w `ms` dla Binance i Bybit.
+2. **Arbitrage Spreads (Decimal)** — wyliczony w `decimal.Decimal` spread brutto, suma prowizji taker oraz spread netto dla obu tras (`binance->bybit` i `bybit->binance`).
+3. **Wallet & Transfer Status** — status `Deposit` i `Withdraw` (`Aktywne` / `Zawieszone`) dla aktywa bazowego, czas ostatniej weryfikacji oraz dokładne źródło danych (`RedisBus` / `PublicExchangeRestClient` i odpytywany endpoint REST).
+
 ---
 
 ## 4. Baza danych SQLite i analityka handlowa
@@ -454,6 +482,7 @@ risk:
   max_quote_age_ms: 2000          # Maksymalny wiek kwotowania w ms względem zegara hosta
   max_trades_per_min: 10          # Limit transakcji w przesuwnym oknie 60 sekund
   default_trade_size_usdt: "50.0" # Nominalna wartość pojedynczej transakcji w USDT
+  enforce_wallet_transfer_checks: true  # Blokuje handel na parach z zawieszonymi wpłatami/wypłatami (ustaw false w trybie shadow, aby je symulować)
 
 # Opcjonalna sekcja prowizji taker (ułamki dziesiętne: "0.001" = 0.1% = 10 bps)
 # Jeśli pominięta, silnik używa domyślnie default_taker_fee: "0.001" dla każdej giełdy.
@@ -482,6 +511,7 @@ Szczegółowy opis kluczowych parametrów:
 | `risk.max_quote_age_ms` | `int` | `2000` | Maksymalny dopuszczalny wiek kwotowania w milisekundach. Starsze kwotowania są odrzucane przez `MarketState.is_quote_fresh()` jako nieaktualne (*stale*). |
 | `risk.max_trades_per_min` | `int` | `10` | Twardy limit liczby przepuszczonych transakcji w przesuwnym oknie 60 000 ms (`RiskManager`). Chroni przed nadmiernym obrotem przy gwałtownej zmienności. |
 | `risk.default_trade_size_usdt` | `str` (`Decimal`) | `"50.0"` | Wielkość pojedynczego zlecenia w USDT. `PaperExecutor` wylicza z niej wolumen aktywa bazowego (`trade_size_usdt / buy_price`). |
+| `risk.enforce_wallet_transfer_checks` | `bool` | `true` | Określa, czy sygnały mają być blokowane przy zawieszonych wpłatach/wypłatach (`TradeSignal blocked (wallet transfers suspended)`). W trybie `shadow` ustawienie `false` umożliwia symulację na parach z zablokowanymi transferami (np. `RUNE/USDT`); poza trybem `shadow` kontrola jest zawsze wymuszana. |
 | `fees.default_taker_fee` | `str` (`Decimal`) | `"0.001"` | Domyślna stawka prowizji taker jako ułamek (`"0.001"` = `0.1%`). Wykorzystywana zarówno w kalkulacji spreadu netto (`ArbitrageStrategy`), jak i w rozliczeniu portfela (`PaperExecutor`). |
 | `fees.exchanges.<name>` | `str` (`Decimal`) | *(brak — fallback do `default_taker_fee`)* | Nadpisanie stawki taker dla konkretnej giełdy (np. niższy tier VIP na Binance lub Bybit). |
 

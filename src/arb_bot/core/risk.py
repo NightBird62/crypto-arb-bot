@@ -35,6 +35,7 @@ class RiskManager:
         trade_size_usdt: Decimal | str = Decimal("50.0"),
         max_trade_size_usdt: Decimal | str | None = None,
         window_ms: int = 60_000,
+        enforce_wallet_transfer_checks: bool = True,
     ) -> None:
         if max_trades_per_min < 0:
             raise ValueError("max_trades_per_min must be non-negative.")
@@ -50,7 +51,13 @@ class RiskManager:
             else self._trade_size_usdt
         )
         self._window_ms = window_ms
+        self._enforce_wallet_transfer_checks = bool(enforce_wallet_transfer_checks)
         self._trade_timestamps: deque[int] = deque()
+
+    @property
+    def enforce_wallet_transfer_checks(self) -> bool:
+        """Whether wallet deposit/withdrawal checks block signal execution."""
+        return self._enforce_wallet_transfer_checks
 
     @property
     def trade_size_usdt(self) -> Decimal:
@@ -71,6 +78,35 @@ class RiskManager:
     def reset(self) -> None:
         """Clear the sliding-window rate-limit history."""
         self._trade_timestamps.clear()
+
+    def update_parameters(
+        self,
+        *,
+        min_spread_pct: Decimal | str | None = None,
+        max_trades_per_min: int | None = None,
+        trade_size_usdt: Decimal | str | None = None,
+        max_trade_size_usdt: Decimal | str | None = None,
+        enforce_wallet_transfer_checks: bool | None = None,
+    ) -> None:
+        """Dynamically update risk parameters during live configuration reload."""
+        if max_trades_per_min is not None:
+            if max_trades_per_min < 0:
+                raise ValueError("max_trades_per_min must be non-negative.")
+            self._max_trades_per_min = max_trades_per_min
+        if min_spread_pct is not None:
+            self._min_spread_pct = _to_strict_decimal(min_spread_pct, "min_spread_pct")
+        if trade_size_usdt is not None:
+            parsed_size = _to_strict_decimal(trade_size_usdt, "trade_size_usdt")
+            self._trade_size_usdt = parsed_size
+            if max_trade_size_usdt is None:
+                self._max_trade_size_usdt = parsed_size
+        if max_trade_size_usdt is not None:
+            self._max_trade_size_usdt = _to_strict_decimal(
+                max_trade_size_usdt,
+                "max_trade_size_usdt",
+            )
+        if enforce_wallet_transfer_checks is not None:
+            self._enforce_wallet_transfer_checks = bool(enforce_wallet_transfer_checks)
 
     def record_trade(self, timestamp_ms: int | None = None) -> None:
         """Record a successful trade timestamp in the sliding rate-limit window."""

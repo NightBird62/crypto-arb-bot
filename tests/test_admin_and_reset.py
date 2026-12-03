@@ -189,3 +189,79 @@ def test_admin_cli_profits_and_reset_commands(
     out_after = capsys.readouterr().out
     assert "Total trades      : 0" in out_after
     assert "Net PnL (USDT)    : 0" in out_after
+
+
+def test_admin_cli_inspect_pair_reads_redis_and_formats_decimal_spreads(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from arb_bot.core.exchange_rules import CoinTransferRules
+
+    now_ms = int(time.time() * 1000)
+    sample_events = [
+        (
+            Quote(
+                exchange="binance",
+                symbol="RUNE/USDT",
+                bid_price=Decimal("1.9900"),
+                bid_volume=Decimal("100"),
+                ask_price=Decimal("2.0000"),
+                ask_volume=Decimal("100"),
+                timestamp_ms=now_ms - 120,
+            ),
+            None,
+        ),
+        (
+            Quote(
+                exchange="bybit",
+                symbol="RUNE/USDT",
+                bid_price=Decimal("2.0100"),
+                bid_volume=Decimal("100"),
+                ask_price=Decimal("2.0200"),
+                ask_volume=Decimal("100"),
+                timestamp_ms=now_ms - 80,
+            ),
+            None,
+        ),
+    ]
+    sample_wallets = [
+        CoinTransferRules(
+            exchange="binance",
+            asset="RUNE",
+            deposit_enabled=True,
+            withdraw_enabled=False,
+            withdraw_status_known=True,
+            updated_at_ms=now_ms - 5000,
+        ),
+        CoinTransferRules(
+            exchange="bybit",
+            asset="RUNE",
+            deposit_enabled=True,
+            withdraw_enabled=True,
+            withdraw_status_known=False,
+            updated_at_ms=now_ms - 5000,
+        ),
+    ]
+
+    monkeypatch.setattr(
+        "arb_bot.services.admin.RedisBus.fetch_latest_market_events",
+        AsyncMock(return_value=(sample_events, "1-0")),
+    )
+    monkeypatch.setattr(
+        "arb_bot.services.admin.RedisBus.fetch_wallet_statuses",
+        AsyncMock(return_value=sample_wallets),
+    )
+    monkeypatch.setattr(
+        "arb_bot.services.admin.RedisBus.close",
+        AsyncMock(),
+    )
+
+    assert admin_main(["inspect-pair", "rune/usdt"]) == 0
+    out = capsys.readouterr().out
+    assert "Live Market & Wallet Inspector: RUNE/USDT" in out
+    assert "binance->bybit" in out
+    assert "bybit->binance" in out
+    assert "0.5000%" in out  # (2.01 - 2.00) / 2.00 = 0.5000% gross
+    assert "0.3000%" in out  # 0.5000% - 0.2000% fees = 0.3000% net
+    assert "Zawieszone" in out
+    assert "PublicExchangeRestClient" in out

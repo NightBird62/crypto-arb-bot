@@ -126,6 +126,27 @@ class TradeCooldownTracker:
         self._last_success_by_pair.clear()
         self._last_failure_by_route.clear()
 
+    def update_intervals(
+        self,
+        *,
+        pair_cooldown_ms: int | None = None,
+        same_quote_cooldown_ms: int | None = None,
+        failure_cooldown_ms: int | None = None,
+    ) -> None:
+        """Dynamically update cooldown intervals during live configuration reload."""
+        if pair_cooldown_ms is not None:
+            if pair_cooldown_ms < 0:
+                raise ValueError("pair_cooldown_ms must be non-negative.")
+            self._pair_cooldown_ms = pair_cooldown_ms
+        if same_quote_cooldown_ms is not None:
+            if same_quote_cooldown_ms < 0:
+                raise ValueError("same_quote_cooldown_ms must be non-negative.")
+            self._same_quote_cooldown_ms = same_quote_cooldown_ms
+        if failure_cooldown_ms is not None:
+            if failure_cooldown_ms < 0:
+                raise ValueError("failure_cooldown_ms must be non-negative.")
+            self._failure_cooldown_ms = failure_cooldown_ms
+
 
 def _parse_config_decimal(value: Any, field_name: str) -> Decimal:
     """Parse configuration monetary/spread fields into Decimal without float drift."""
@@ -152,6 +173,69 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"Invalid configuration format in {path}")
     return data
+
+
+def _format_spread_summary(
+    market_state: MarketState,
+    strategy: ArbitrageStrategy,
+    pairs: list[str],
+    exchanges: list[str],
+    *,
+    rules_registry: ExchangeRulesRegistry | None = None,
+    enforce_transfers: bool = False,
+    require_known_wallets: bool = False,
+) -> str:
+    """Build a concise per-pair best net spread summary using exact Decimal math."""
+    if len(exchanges) < 2:
+        return "no-exchanges"
+    parts: list[str] = []
+    for pair in pairs:
+        pair_quotes = market_state.get_pair_quotes(pair)
+        if len(pair_quotes) < 2:
+            have = ",".join(sorted(pair_quotes.keys())) or "none"
+            parts.append(f"{pair}:waiting({have})")
+            continue
+        best_net_pct: Decimal | None = None
+        best_route = ""
+        best_buy_ex = ""
+        best_sell_ex = ""
+        for buy_ex in exchanges:
+            bq = pair_quotes.get(buy_ex)
+            if bq is None or bq.ask_price <= Decimal("0"):
+                continue
+            for sell_ex in exchanges:
+                if sell_ex == buy_ex:
+                    continue
+                sq = pair_quotes.get(sell_ex)
+                if sq is None or sq.bid_price <= Decimal("0"):
+                    continue
+                net_pct = (
+                    strategy.calculate_net_spread(
+                        ask_a=bq.ask_price,
+                        bid_b=sq.bid_price,
+                        taker_fee_a=strategy.get_taker_fee(buy_ex),
+                        taker_fee_b=strategy.get_taker_fee(sell_ex),
+                    )
+                    * Decimal("100")
+                )
+                if best_net_pct is None or net_pct > best_net_pct:
+                    best_net_pct = net_pct
+                    best_route = f"{buy_ex}->{sell_ex}"
+                    best_buy_ex = buy_ex
+                    best_sell_ex = sell_ex
+        if best_net_pct is not None:
+            blocked_tag = ""
+            if enforce_transfers and rules_registry is not None and best_buy_ex and best_sell_ex:
+                ok_xfer, _ = rules_registry.is_pair_transferable(
+                    pair=pair,
+                    buy_exchange=best_buy_ex,
+                    sell_exchange=best_sell_ex,
+                    require_known_wallets=require_known_wallets,
+                )
+                if not ok_xfer:
+                    blocked_tag = "[BLOCKED]"
+            parts.append(f"{pair}:{best_route}={best_net_pct:.4f}%{blocked_tag}")
+    return " | ".join(parts) if parts else "empty"
 
 
 def _build_simulation_components(
@@ -204,26 +288,9 @@ def _build_simulation_components(
     return latency_model, fill_model, True
 
 
-def _build_rules_registry(config: dict[str, Any]) -> ExchangeRulesRegistry | None:
-    """Build ExchangeRulesRegistry from `simulation` config when realism features are active."""
-    sim_cfg: dict[str, Any] = dict(config.get("simulation", {}))
-    enabled = bool(sim_cfg.get("enabled", False))
-    use_exchange_rules = bool(sim_cfg.get("enforce_exchange_rules", enabled))
-    if not use_exchange_rules:
-        return None
-
-    registry = ExchangeRulesRegistry(
-        assume_withdraw_matches_deposit_when_unknown=bool(
-            sim_cfg.get("assume_withdraw_matches_deposit_when_unknown", True)
-        ),
-        default_exchange_withdraw_processing_ms=int(
-            sim_cfg.get("withdraw_processing_ms", 90_000)
-        ),
-        block_on_suspended_transfers=bool(
-            sim_cfg.get("block_on_suspended_transfers", True)
-        ),
-    )
-
+def _parse_wallet_overrides(sim_cfg: dict[str, Any]) -> list[CoinTransferRules]:
+    """Parse static wallet deposit/withdrawal overrides from `simulation.wallet_overrides`."""
+    parsed: list[CoinTransferRules] = []
     overrides = sim_cfg.get("wallet_overrides")
     if isinstance(overrides, dict):
         for ex_name, assets_map in overrides.items():
@@ -232,7 +299,7 @@ def _build_rules_registry(config: dict[str, Any]) -> ExchangeRulesRegistry | Non
             for asset_name, flags in assets_map.items():
                 if not isinstance(flags, dict):
                     continue
-                registry.set_wallet_override(
+                parsed.append(
                     CoinTransferRules(
                         exchange=str(ex_name).lower(),
                         asset=str(asset_name).upper(),
@@ -241,6 +308,50 @@ def _build_rules_registry(config: dict[str, Any]) -> ExchangeRulesRegistry | Non
                         withdraw_status_known=True,
                     )
                 )
+    return parsed
+
+
+def _resolve_transfer_flags(config: dict[str, Any]) -> tuple[bool, bool, bool]:
+    """Resolve `(enforce_wallet_transfer_checks, effective_require_open, effective_block_suspended)`."""
+    mode = str(config.get("mode", "shadow")).lower()
+    risk_cfg = dict(config.get("risk", {}))
+    sim_cfg = dict(config.get("simulation", {}))
+
+    require_open_transfers = bool(sim_cfg.get("require_open_transfers", True))
+    if "enforce_wallet_transfer_checks" in risk_cfg:
+        enforce_wallet_transfer_checks = bool(risk_cfg["enforce_wallet_transfer_checks"])
+    else:
+        enforce_wallet_transfer_checks = require_open_transfers
+    if mode != "shadow":
+        enforce_wallet_transfer_checks = True
+
+    effective_require_open = require_open_transfers and enforce_wallet_transfer_checks
+    effective_block_suspended = (
+        bool(sim_cfg.get("block_on_suspended_transfers", True))
+        and enforce_wallet_transfer_checks
+    )
+    return enforce_wallet_transfer_checks, effective_require_open, effective_block_suspended
+
+
+def _build_rules_registry(config: dict[str, Any]) -> ExchangeRulesRegistry | None:
+    """Build ExchangeRulesRegistry from `simulation` config when realism features are active."""
+    sim_cfg: dict[str, Any] = dict(config.get("simulation", {}))
+    enabled = bool(sim_cfg.get("enabled", False))
+    use_exchange_rules = bool(sim_cfg.get("enforce_exchange_rules", enabled))
+    if not use_exchange_rules:
+        return None
+
+    _, _, effective_block_suspended = _resolve_transfer_flags(config)
+    registry = ExchangeRulesRegistry(
+        assume_withdraw_matches_deposit_when_unknown=bool(
+            sim_cfg.get("assume_withdraw_matches_deposit_when_unknown", True)
+        ),
+        default_exchange_withdraw_processing_ms=int(
+            sim_cfg.get("withdraw_processing_ms", 90_000)
+        ),
+        block_on_suspended_transfers=effective_block_suspended,
+    )
+    registry.replace_wallet_overrides(_parse_wallet_overrides(sim_cfg))
     return registry
 
 
@@ -357,9 +468,11 @@ async def _finalize_execution_result(
         if cooldown_tracker is not None:
             cooldown_tracker.record_failure(original_signal, result.timestamp_ms)
         logger.warning(
-            "Paper trade failed & recorded | id={} | pair={} | error={}",
+            "Paper trade failed & recorded | id={} | pair={} | route={}->{} | error={}",
             result.signal_id,
             original_signal.pair,
+            result.buy_exchange,
+            result.sell_exchange,
             result.error_message,
         )
     return result
@@ -377,6 +490,7 @@ async def process_quote(
     orderbook: OrderBookSnapshot | None = None,
     rules_registry: ExchangeRulesRegistry | None = None,
     require_open_transfers: bool = False,
+    require_known_wallets: bool = False,
 ) -> ExecutionResult | None:
     """Execute or schedule the processing pipeline for a single incoming market quote."""
     market_state.update_quote(quote)
@@ -394,11 +508,15 @@ async def process_quote(
     if cooldown_tracker is not None and cooldown_tracker.is_in_cooldown(trade_signal, now_ms):
         return None
 
-    if require_open_transfers and rules_registry is not None:
+    enforce_transfers = require_open_transfers and getattr(
+        risk_manager, "enforce_wallet_transfer_checks", True
+    )
+    if enforce_transfers and rules_registry is not None:
         transferable, block_reason = rules_registry.is_pair_transferable(
             pair=trade_signal.pair,
             buy_exchange=trade_signal.buy_exchange,
             sell_exchange=trade_signal.sell_exchange,
+            require_known_wallets=require_known_wallets,
         )
         if not transferable:
             if cooldown_tracker is not None:
@@ -467,6 +585,7 @@ async def process_quote(
 async def run_engine(
     config: dict[str, Any],
     *,
+    config_path: str | Path | None = None,
     redis_bus: MessageBus | None = None,
     executor: ExecutionEngine | None = None,
     repository: TradeRepository | None = None,
@@ -525,7 +644,11 @@ async def run_engine(
         sim_cfg.get("abort_if_unprofitable_on_arrival", False)
     )
     unwind_one_leg = bool(sim_cfg.get("unwind_one_leg", False))
-    require_open_transfers = bool(sim_cfg.get("require_open_transfers", False))
+    (
+        enforce_wallet_transfer_checks,
+        effective_require_open_transfers,
+        _,
+    ) = _resolve_transfer_flags(config)
     order_type = str(sim_cfg.get("order_type", "market")).strip().lower()
     ioc_slippage_bps = _parse_config_decimal(
         sim_cfg.get("ioc_slippage_bps", "0"),
@@ -560,6 +683,14 @@ async def run_engine(
         redis_bus
         if redis_bus is not None
         else RedisBus(redis_url=redis_url, stream=stream_name)
+    )
+    fetch_latencies_fn = getattr(bus, "fetch_exchange_latencies", None)
+    fetch_rules_fn = getattr(bus, "fetch_exchange_rules", None)
+    fetch_wallets_fn = getattr(bus, "fetch_wallet_statuses", None)
+    expect_live_wallet_metadata = (
+        simulation_enabled
+        and bool(sim_cfg.get("rest_metadata_sync", True))
+        and callable(fetch_wallets_fn)
     )
 
     owns_repo = repository is None
@@ -598,7 +729,8 @@ async def run_engine(
             order_type=order_type,
             ioc_slippage_bps=ioc_slippage_bps,
             fee_currency_mode=fee_currency_mode,
-            require_open_transfers=require_open_transfers,
+            require_open_transfers=effective_require_open_transfers,
+            require_known_wallets=expect_live_wallet_metadata,
         )
     )
 
@@ -615,6 +747,7 @@ async def run_engine(
         min_spread_pct=min_spread_pct,
         max_trades_per_min=max_trades_per_min,
         trade_size_usdt=trade_size_usdt,
+        enforce_wallet_transfer_checks=enforce_wallet_transfer_checks,
     )
     cooldown_tracker = TradeCooldownTracker(
         pair_cooldown_ms=pair_cooldown_ms,
@@ -646,8 +779,129 @@ async def run_engine(
             cumulative_net_pnl_usdt,
         )
 
+    resolved_config_path: Path | None = (
+        Path(config_path)
+        if config_path is not None
+        else (
+            Path(os.environ.get("CONFIG_PATH", "config/config.yaml"))
+            if stop_event is None
+            else None
+        )
+    )
+    pending_config_reload = False
+
+    def _apply_reloaded_config(reloaded: dict[str, Any]) -> None:
+        nonlocal min_spread_pct, max_quote_age_ms, max_trades_per_min, trade_size_usdt
+        nonlocal telemetry_sync_interval_ms, abort_if_unprofitable_on_arrival
+        nonlocal enforce_wallet_transfer_checks, effective_require_open_transfers
+        nonlocal expect_live_wallet_metadata
+
+        new_mode = str(reloaded.get("mode", "shadow")).lower()
+        if new_mode != "shadow":
+            logger.error("Rejected config reload: unsupported mode '{}'", new_mode)
+            return
+
+        r_cfg = dict(reloaded.get("risk", {}))
+        p_cfg = dict(reloaded.get("paper", {}))
+        s_cfg = dict(reloaded.get("simulation", {}))
+        f_cfg = dict(reloaded.get("fees", {}))
+
+        min_spread_pct = _parse_config_decimal(
+            r_cfg.get("min_spread_pct", "0.05"),
+            "risk.min_spread_pct",
+        )
+        max_quote_age_ms = int(r_cfg.get("max_quote_age_ms", 2000))
+        max_trades_per_min = int(r_cfg.get("max_trades_per_min", 10))
+        trade_size_usdt = _parse_config_decimal(
+            r_cfg.get("default_trade_size_usdt", "50.0"),
+            "risk.default_trade_size_usdt",
+        )
+        telemetry_sync_interval_ms = int(s_cfg.get("telemetry_sync_interval_ms", 5000))
+        abort_if_unprofitable_on_arrival = bool(
+            s_cfg.get("abort_if_unprofitable_on_arrival", False)
+        )
+        new_default_fee = _parse_config_decimal(
+            f_cfg.get("default_taker_fee", "0.001"),
+            "fees.default_taker_fee",
+        )
+        new_ex_fees: dict[str, Decimal] = {
+            str(ex).lower(): _parse_config_decimal(val, f"fees.exchanges.{ex}")
+            for ex, val in dict(f_cfg.get("exchanges", {})).items()
+        }
+
+        (
+            enforce_wallet_transfer_checks,
+            effective_require_open_transfers,
+            new_block_suspended,
+        ) = _resolve_transfer_flags(reloaded)
+        expect_live_wallet_metadata = (
+            simulation_enabled
+            and bool(s_cfg.get("rest_metadata_sync", True))
+            and callable(fetch_wallets_fn)
+        )
+
+        risk_manager.update_parameters(
+            min_spread_pct=min_spread_pct,
+            max_trades_per_min=max_trades_per_min,
+            trade_size_usdt=trade_size_usdt,
+            enforce_wallet_transfer_checks=enforce_wallet_transfer_checks,
+        )
+        update_strat_fn = getattr(strategy, "update_parameters", None)
+        if callable(update_strat_fn):
+            update_strat_fn(
+                min_spread_pct=min_spread_pct,
+                max_quote_age_ms=max_quote_age_ms,
+                trade_size_usdt=trade_size_usdt,
+                default_taker_fee=new_default_fee,
+                taker_fees=new_ex_fees,
+            )
+        cooldown_tracker.update_intervals(
+            pair_cooldown_ms=int(r_cfg.get("pair_cooldown_ms", 0)),
+            same_quote_cooldown_ms=int(r_cfg.get("same_quote_cooldown_ms", 0)),
+            failure_cooldown_ms=int(r_cfg.get("failure_cooldown_ms", 0)),
+        )
+        if rules_registry is not None:
+            rules_registry.set_block_on_suspended_transfers(new_block_suspended)
+            rules_registry.replace_wallet_overrides(_parse_wallet_overrides(s_cfg))
+
+        update_exec_fn = getattr(exec_engine, "update_parameters", None)
+        if callable(update_exec_fn):
+            update_exec_fn(
+                trade_size_usdt=trade_size_usdt,
+                default_taker_fee=new_default_fee,
+                taker_fees=new_ex_fees,
+                auto_rebalance=bool(p_cfg.get("auto_rebalance", False)),
+                rebalance_delay_ms=int(p_cfg.get("rebalance_delay_ms", 0)),
+                rebalance_fee_pct=_parse_config_decimal(
+                    p_cfg.get("rebalance_fee_pct", "0"),
+                    "paper.rebalance_fee_pct",
+                ),
+                unwind_one_leg=bool(s_cfg.get("unwind_one_leg", False)),
+                order_type=str(s_cfg.get("order_type", "market")).strip().lower(),
+                ioc_slippage_bps=_parse_config_decimal(
+                    s_cfg.get("ioc_slippage_bps", "0"),
+                    "simulation.ioc_slippage_bps",
+                ),
+                fee_currency_mode=str(
+                    s_cfg.get("fee_currency_mode", "quote_always")
+                ).strip().lower(),
+                require_open_transfers=effective_require_open_transfers,
+                require_known_wallets=expect_live_wallet_metadata,
+            )
+
+        logger.info(
+            "Reloaded configuration from {} | min_spread_pct={}% | trade_size_usdt={} | "
+            "max_trades_per_min={} | enforce_wallet_transfer_checks={} | require_open_transfers={}",
+            resolved_config_path,
+            min_spread_pct,
+            trade_size_usdt,
+            max_trades_per_min,
+            enforce_wallet_transfer_checks,
+            effective_require_open_transfers,
+        )
+
     def _handle_in_memory_reset() -> None:
-        nonlocal cumulative_net_pnl_usdt
+        nonlocal cumulative_net_pnl_usdt, pending_config_reload
         market_state.clear()
         risk_manager.reset()
         cooldown_tracker.reset()
@@ -661,6 +915,8 @@ async def run_engine(
         if callable(reset_balances_fn):
             reset_balances_fn()
         cumulative_net_pnl_usdt = Decimal("0")
+        if resolved_config_path is not None:
+            pending_config_reload = True
         logger.info(
             "Engine in-memory state and profit counter reset via SIGHUP (cumulative_net_pnl_usdt=0)"
         )
@@ -746,9 +1002,6 @@ async def run_engine(
         return subscribe_fn(), False
 
     last_telemetry_sync_ms = 0
-    fetch_latencies_fn = getattr(bus, "fetch_exchange_latencies", None)
-    fetch_rules_fn = getattr(bus, "fetch_exchange_rules", None)
-    fetch_wallets_fn = getattr(bus, "fetch_wallet_statuses", None)
     process_transfers_fn = getattr(exec_engine, "process_pending_transfers", None)
     pop_rebalance_fees_fn = getattr(exec_engine, "pop_settled_rebalance_fees", None)
     save_rebalance_fee_fn = getattr(repo, "save_rebalance_fee", None)
@@ -825,9 +1078,27 @@ async def run_engine(
             except Exception as exc:
                 logger.debug("Redis wallet status sync skipped: {}", exc)
 
-    async def _settle_single_order(settled: SettledArbitrageOrder) -> ExecutionResult:
+    async def _settle_single_order(settled: SettledArbitrageOrder) -> ExecutionResult | None:
         nonlocal cumulative_net_pnl_usdt
         eff_signal = settled.effective_signal
+        if effective_require_open_transfers and rules_registry is not None:
+            transferable, block_reason = rules_registry.is_pair_transferable(
+                pair=eff_signal.pair,
+                buy_exchange=eff_signal.buy_exchange,
+                sell_exchange=eff_signal.sell_exchange,
+                require_known_wallets=expect_live_wallet_metadata,
+            )
+            if not transferable:
+                cooldown_tracker.record_failure(settled.original_signal, settled.settled_at_ms)
+                logger.warning(
+                    "In-flight TradeSignal aborted (wallet transfers suspended) | id={} | pair={} | route={}->{} | reason={}",
+                    settled.order_id,
+                    eff_signal.pair,
+                    eff_signal.buy_exchange,
+                    eff_signal.sell_exchange,
+                    block_reason,
+                )
+                return None
         if abort_if_unprofitable_on_arrival and eff_signal.buy_price > Decimal("0"):
             net_spread = strategy.calculate_net_spread(
                 ask_a=eff_signal.buy_price,
@@ -905,43 +1176,92 @@ async def run_engine(
         for settled in settled_orders:
             await _settle_single_order(settled)
 
+    def _all_wallets_and_rules_synced() -> bool:
+        if rules_registry is None:
+            return True
+        if not rules_registry.list_symbol_rules():
+            return False
+        expected_assets = {"USDT"} | {
+            p.split("/", 1)[0].strip().upper()
+            for p in pairs
+            if "/" in p
+        }
+        return all(
+            rules_registry.get_wallet_rules(ex, asset) is not None
+            for ex in exchanges
+            for asset in expected_assets
+        )
+
+    async def _process_pending_config_reload() -> None:
+        nonlocal pending_config_reload
+        if not pending_config_reload:
+            return
+        pending_config_reload = False
+        if resolved_config_path is None:
+            return
+        try:
+            exists = await asyncio.to_thread(resolved_config_path.exists)
+            if not exists:
+                return
+            reloaded = await asyncio.to_thread(load_config, resolved_config_path)
+            _apply_reloaded_config(reloaded)
+        except Exception as exc:
+            logger.error("Failed to reload configuration from {}: {}", resolved_config_path, exc)
+
     async def _quote_loop() -> None:
         nonlocal in_flight_trade, cumulative_net_pnl_usdt
+        last_spread_summary_ms = 0
         await _sync_latency_telemetry(int(time.time() * 1000), force=True)
         if (
             rules_registry is not None
             and callable(fetch_rules_fn)
             and callable(fetch_wallets_fn)
-            and (not rules_registry.list_symbol_rules() or not rules_registry.list_wallet_rules())
+            and not _all_wallets_and_rules_synced()
         ):
-            for _ in range(6):
+            for _ in range(20):
                 if shutdown_event.is_set():
                     break
                 await asyncio.sleep(0.5)
                 await _sync_latency_telemetry(int(time.time() * 1000), force=True)
-                if rules_registry.list_symbol_rules() and rules_registry.list_wallet_rules():
+                if _all_wallets_and_rules_synced():
                     break
         quote_iter, is_market_events = _open_market_subscription()
         next_quote_task: asyncio.Task[Any] | None = None
         try:
             while not shutdown_event.is_set():
+                await _process_pending_config_reload()
                 now_ms = int(time.time() * 1000)
                 await _settle_due_orders(now_ms)
                 await _sync_latency_telemetry(now_ms)
+                if now_ms - last_spread_summary_ms >= 15_000:
+                    last_spread_summary_ms = now_ms
+                    logger.info(
+                        "Spread evaluation | min_net={}% | {}",
+                        min_spread_pct,
+                        _format_spread_summary(
+                            market_state,
+                            strategy,
+                            pairs,
+                            exchanges,
+                            rules_registry=rules_registry,
+                            enforce_transfers=effective_require_open_transfers,
+                            require_known_wallets=expect_live_wallet_metadata,
+                        ),
+                    )
 
                 if next_quote_task is None:
                     next_quote_task = asyncio.create_task(anext(quote_iter))
 
                 deadline_ms = scheduler.next_deadline_ms() if scheduler is not None else None
-                if deadline_ms is not None:
-                    timeout_s = max(0.0, (deadline_ms - int(time.time() * 1000)) / 1000.0)
-                    done, _ = await asyncio.wait({next_quote_task}, timeout=timeout_s)
-                    if not done:
-                        continue
-                else:
-                    await next_quote_task
-
                 try:
+                    if deadline_ms is not None:
+                        timeout_s = max(0.0, (deadline_ms - int(time.time() * 1000)) / 1000.0)
+                        done, _ = await asyncio.wait({next_quote_task}, timeout=timeout_s)
+                        if not done:
+                            continue
+                    else:
+                        await next_quote_task
+
                     event = next_quote_task.result()
                 except StopAsyncIteration:
                     next_quote_task = None
@@ -955,6 +1275,7 @@ async def run_engine(
                 else:
                     quote, orderbook = event, None
 
+                await _process_pending_config_reload()
                 in_flight_trade = asyncio.create_task(
                     process_quote(
                         quote=quote,
@@ -967,7 +1288,8 @@ async def run_engine(
                         scheduler=scheduler,
                         orderbook=orderbook,
                         rules_registry=rules_registry,
-                        require_open_transfers=require_open_transfers,
+                        require_open_transfers=effective_require_open_transfers,
+                        require_known_wallets=expect_live_wallet_metadata,
                     )
                 )
                 await asyncio.shield(in_flight_trade)
@@ -1003,12 +1325,13 @@ async def run_engine(
 
     logger.info(
         "Engine started (Shadow Mode) | exchanges={} | pairs={} | min_spread_pct={}% | "
-        "trade_size_usdt={} | max_trades_per_min={} | stream={} | db={}",
+        "trade_size_usdt={} | max_trades_per_min={} | enforce_wallet_transfer_checks={} | stream={} | db={}",
         exchanges,
         pairs,
         min_spread_pct,
         trade_size_usdt,
         max_trades_per_min,
+        enforce_wallet_transfer_checks,
         stream_name,
         db_path,
     )
@@ -1047,7 +1370,7 @@ def main() -> None:
     config_path = os.environ.get("CONFIG_PATH", "config/config.yaml")
     config = load_config(config_path)
     try:
-        asyncio.run(run_engine(config))
+        asyncio.run(run_engine(config, config_path=config_path))
     except KeyboardInterrupt:
         logger.info("Engine interrupted via keyboard")
 

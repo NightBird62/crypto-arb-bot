@@ -24,6 +24,8 @@ from arb_bot.core.exchange_rules import (
     SymbolTradingRules,
 )
 
+from arb_bot.core.models import Quote
+
 ZERO = Decimal("0")
 
 
@@ -61,6 +63,8 @@ class PublicExchangeRestClient:
     )
     BYBIT_INSTRUMENTS_URL = "https://api.bybit.com/v5/market/instruments-info"
     BYBIT_TIME_URL = "https://api.bybit.com/v5/market/time"
+    BINANCE_BOOK_TICKER_URL = "https://api.binance.com/api/v3/ticker/bookTicker"
+    BYBIT_ORDERBOOK_URL = "https://api.bybit.com/v5/market/orderbook"
     BYBIT_DEPOSIT_ALLOWED_URL = "https://api.bybit.com/v5/asset/deposit/query-allowed-list"
 
     def __init__(
@@ -283,10 +287,25 @@ class PublicExchangeRestClient:
         updated_at_ms: int,
     ) -> CoinTransferRules | None:
         """Parse Bybit public `/v5/asset/deposit/query-allowed-list` into `CoinTransferRules`."""
-        result = payload.get("result", {})
-        cfg_list = result.get("configList", []) if isinstance(result, dict) else []
-        if not cfg_list:
+        result = payload.get("result")
+        if not isinstance(result, dict):
             return None
+        cfg_list = result.get("configList")
+        if not isinstance(cfg_list, list):
+            return None
+        if not cfg_list:
+            ret_code = payload.get("retCode")
+            if ret_code is not None and int(ret_code) != 0:
+                return None
+            return CoinTransferRules(
+                exchange="bybit",
+                asset=asset.strip().upper(),
+                deposit_enabled=False,
+                withdraw_enabled=False,
+                networks=(),
+                withdraw_status_known=False,
+                updated_at_ms=updated_at_ms,
+            )
 
         networks: list[CoinNetworkInfo] = []
         for item in cfg_list:
@@ -412,3 +431,63 @@ class PublicExchangeRestClient:
             statuses.extend(item for item in bybit_coins if item is not None)
 
         return statuses
+
+    async def fetch_live_bbo_quotes(
+        self,
+        exchanges: Sequence[str],
+        pair: str,
+    ) -> dict[str, Quote]:
+        """Fetch live public REST top-of-book Quotes for `pair` across `exchanges`."""
+        ex_sym = _to_exchange_symbol(pair)
+        norm_pair = pair.upper()
+        ex_set = {ex.lower() for ex in exchanges}
+        quotes: dict[str, Quote] = {}
+
+        async def _fetch_binance() -> None:
+            url = f"{self.BINANCE_BOOK_TICKER_URL}?symbol={ex_sym}"
+            try:
+                payload, _ = await self._get_json_timed(url)
+                now_ms = time.time_ns() // 1_000_000
+                quotes["binance"] = Quote(
+                    exchange="binance",
+                    symbol=norm_pair,
+                    bid_price=Decimal(str(payload["bidPrice"])),
+                    bid_volume=Decimal(str(payload["bidQty"])),
+                    ask_price=Decimal(str(payload["askPrice"])),
+                    ask_volume=Decimal(str(payload["askQty"])),
+                    timestamp_ms=now_ms,
+                )
+            except Exception as exc:
+                logger.debug("Failed to fetch Binance bookTicker for {}: {}", norm_pair, exc)
+
+        async def _fetch_bybit() -> None:
+            url = f"{self.BYBIT_ORDERBOOK_URL}?category=spot&symbol={ex_sym}&limit=1"
+            try:
+                payload, _ = await self._get_json_timed(url)
+                now_ms = time.time_ns() // 1_000_000
+                result = payload.get("result", {})
+                bids = result.get("b", []) if isinstance(result, dict) else []
+                asks = result.get("a", []) if isinstance(result, dict) else []
+                if bids and asks:
+                    ts_raw = result.get("ts") or payload.get("time")
+                    ts_ms = int(ts_raw) if ts_raw is not None else now_ms
+                    quotes["bybit"] = Quote(
+                        exchange="bybit",
+                        symbol=norm_pair,
+                        bid_price=Decimal(str(bids[0][0])),
+                        bid_volume=Decimal(str(bids[0][1])),
+                        ask_price=Decimal(str(asks[0][0])),
+                        ask_volume=Decimal(str(asks[0][1])),
+                        timestamp_ms=ts_ms,
+                    )
+            except Exception as exc:
+                logger.debug("Failed to fetch Bybit orderbook for {}: {}", norm_pair, exc)
+
+        tasks = []
+        if "binance" in ex_set:
+            tasks.append(_fetch_binance())
+        if "bybit" in ex_set:
+            tasks.append(_fetch_bybit())
+        if tasks:
+            await asyncio.gather(*tasks)
+        return quotes

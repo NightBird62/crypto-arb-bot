@@ -1,6 +1,7 @@
 """Risk management and market data filtration tests (Phase 3)."""
 
 from decimal import Decimal
+from pathlib import Path
 import time
 
 import pytest
@@ -230,3 +231,108 @@ def test_risk_manager_respects_configured_negative_test_threshold(
         trade_size_usdt=Decimal("50.0"),
     )
     assert prod_risk.validate(negative_in_range) is False
+
+
+async def test_process_quote_respects_enforce_wallet_transfer_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bypass suspended-transfer block only when enforce_wallet_transfer_checks is False."""
+    from arb_bot.adapters.execution.paper_executor import PaperExecutor
+    from arb_bot.adapters.storage.sqlite_repo import SqliteRepository
+    from arb_bot.core.exchange_rules import CoinTransferRules, ExchangeRulesRegistry
+    from arb_bot.services.engine import process_quote
+
+    fixed_now_s = 1_730_000_400.0
+    monkeypatch.setattr(time, "time", lambda: fixed_now_s)
+    now_ms = 1_730_000_400_000
+
+    rules_registry = ExchangeRulesRegistry(block_on_suspended_transfers=True)
+    rules_registry.update_wallet_rules(
+        CoinTransferRules(
+            exchange="binance",
+            asset="RUNE",
+            deposit_enabled=True,
+            withdraw_enabled=False,
+            withdraw_status_known=True,
+            updated_at_ms=now_ms,
+        )
+    )
+    rules_registry.update_wallet_rules(
+        CoinTransferRules(
+            exchange="bybit",
+            asset="RUNE",
+            deposit_enabled=True,
+            withdraw_enabled=True,
+            withdraw_status_known=False,
+            updated_at_ms=now_ms,
+        )
+    )
+
+    state = MarketState()
+    state.update_quote(
+        _make_quote(
+            exchange="binance",
+            symbol="RUNE/USDT",
+            bid="1.99",
+            ask="2.00",
+            timestamp_ms=now_ms,
+        )
+    )
+    bybit_quote = _make_quote(
+        exchange="bybit",
+        symbol="RUNE/USDT",
+        bid="2.02",
+        ask="2.03",
+        timestamp_ms=now_ms,
+    )
+
+    strategy = ArbitrageStrategy(
+        min_spread_pct=Decimal("0.05"),
+        max_quote_age_ms=2000,
+        trade_size_usdt=Decimal("25.0"),
+        default_taker_fee=Decimal("0.001"),
+    )
+    executor = PaperExecutor(
+        trade_size_usdt=Decimal("25.0"),
+        initial_usdt_balance=Decimal("1000"),
+        initial_crypto_balance=Decimal("100"),
+        default_taker_fee=Decimal("0.001"),
+        pairs=["RUNE/USDT"],
+    )
+
+    async with SqliteRepository(db_path=tmp_path / "transfer_test.db") as repo:
+        strict_risk = RiskManager(
+            min_spread_pct=Decimal("0.05"),
+            trade_size_usdt=Decimal("25.0"),
+            enforce_wallet_transfer_checks=True,
+        )
+        blocked = await process_quote(
+            quote=bybit_quote,
+            market_state=state,
+            strategy=strategy,
+            risk_manager=strict_risk,
+            executor=executor,
+            repository=repo,
+            rules_registry=rules_registry,
+            require_open_transfers=True,
+        )
+        assert blocked is None
+
+        bypass_risk = RiskManager(
+            min_spread_pct=Decimal("0.05"),
+            trade_size_usdt=Decimal("25.0"),
+            enforce_wallet_transfer_checks=False,
+        )
+        allowed = await process_quote(
+            quote=bybit_quote,
+            market_state=state,
+            strategy=strategy,
+            risk_manager=bypass_risk,
+            executor=executor,
+            repository=repo,
+            rules_registry=rules_registry,
+            require_open_transfers=True,
+        )
+        assert allowed is not None
+        assert allowed.success is True

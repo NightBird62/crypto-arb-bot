@@ -8,7 +8,7 @@ from typing import Any
 from loguru import logger
 
 from arb_bot.core.market_state import MarketState
-from arb_bot.core.models import TradeSignal
+from arb_bot.core.models import OrderBookLevel, TradeSignal
 
 HUNDRED = Decimal("100")
 ZERO = Decimal("0")
@@ -62,11 +62,81 @@ class ArbitrageStrategy:
                     raise ValueError(f"Taker fee for {ex} must be non-negative.")
                 self._taker_fees[ex.lower()] = parsed_fee
 
-        self._exchanges: tuple[str, ...] = tuple(exchanges)
+        self._exchanges: tuple[str, ...] = tuple(
+            dict.fromkeys(ex.lower() for ex in exchanges)
+        )
+        if len(self._exchanges) < 2:
+            raise ValueError("ArbitrageStrategy requires at least two distinct exchanges.")
 
     def get_taker_fee(self, exchange: str) -> Decimal:
         """Return configured taker fee fraction (e.g. 0.001 for 0.1%) for an exchange."""
         return self._taker_fees.get(exchange.lower(), self._default_taker_fee)
+
+    def update_parameters(
+        self,
+        *,
+        min_spread_pct: Decimal | str | None = None,
+        max_quote_age_ms: int | None = None,
+        trade_size_usdt: Decimal | str | None = None,
+        default_taker_fee: Decimal | str | None = None,
+        taker_fees: Mapping[str, Decimal | str] | None = None,
+    ) -> None:
+        """Dynamically update strategy parameters during live configuration reload."""
+        if max_quote_age_ms is not None:
+            if max_quote_age_ms < 0:
+                raise ValueError("max_quote_age_ms must be non-negative.")
+            self._max_quote_age_ms = max_quote_age_ms
+        if min_spread_pct is not None:
+            self._min_spread_pct = _to_strict_decimal(min_spread_pct, "min_spread_pct")
+        if trade_size_usdt is not None:
+            parsed_size = _to_strict_decimal(trade_size_usdt, "trade_size_usdt")
+            if parsed_size <= ZERO:
+                raise ValueError("trade_size_usdt must be positive.")
+            self._trade_size_usdt = parsed_size
+        if default_taker_fee is not None:
+            parsed_fee = _to_strict_decimal(default_taker_fee, "default_taker_fee")
+            if parsed_fee < ZERO:
+                raise ValueError("default_taker_fee must be non-negative.")
+            self._default_taker_fee = parsed_fee
+        if taker_fees is not None:
+            updated_fees: dict[str, Decimal] = {}
+            for ex, fee in taker_fees.items():
+                parsed_ex_fee = _to_strict_decimal(fee, f"taker_fees[{ex}]")
+                if parsed_ex_fee < ZERO:
+                    raise ValueError(f"Taker fee for {ex} must be non-negative.")
+                updated_fees[ex.lower()] = parsed_ex_fee
+            self._taker_fees = updated_fees
+
+    @staticmethod
+    def _walk_l2_levels(
+        levels: Sequence[OrderBookLevel],
+        target_volume: Decimal,
+        *,
+        descending: bool,
+    ) -> tuple[Decimal, Decimal] | None:
+        """Walk L2 `(price, volume)` levels up to `target_volume`; return `(vwap, worst_price)` or None."""
+        if target_volume <= ZERO:
+            return None
+        ordered = sorted(
+            (lvl for lvl in levels if lvl[0] > ZERO and lvl[1] > ZERO),
+            key=lambda lvl: lvl[0],
+            reverse=descending,
+        )
+        remaining = target_volume
+        notional_sum = ZERO
+        filled = ZERO
+        worst_price = ZERO
+        for price, volume in ordered:
+            if remaining <= ZERO:
+                break
+            slice_vol = min(remaining, volume)
+            notional_sum += slice_vol * price
+            filled += slice_vol
+            worst_price = price
+            remaining -= slice_vol
+        if remaining > ZERO or filled <= ZERO:
+            return None
+        return notional_sum / filled, worst_price
 
     @staticmethod
     def calculate_gross_spread(ask_a: Decimal, bid_b: Decimal) -> Decimal:
@@ -89,9 +159,10 @@ class ArbitrageStrategy:
 
     def evaluate(self, market_state: MarketState, pair: str) -> TradeSignal | None:
         """Evaluate all directional exchange pairs for `pair` and emit best TradeSignal."""
-        pair_quotes = market_state.get_pair_quotes(pair)
-        if len(pair_quotes) < 2:
+        raw_quotes = market_state.get_pair_quotes(pair)
+        if len(raw_quotes) < 2:
             return None
+        pair_quotes = {ex.lower(): quote for ex, quote in raw_quotes.items()}
 
         best_signal: TradeSignal | None = None
 
@@ -137,9 +208,59 @@ class ArbitrageStrategy:
                 fee_buy = self.get_taker_fee(buy_exchange)
                 fee_sell = self.get_taker_fee(sell_exchange)
 
+                now_eval_ms = int(time.time() * 1000)
+                target_vol = self._trade_size_usdt / buy_quote.ask_price
+
+                eff_ask_vwap = buy_quote.ask_price
+                worst_ask_px = buy_quote.ask_price
+                buy_book = market_state.get_orderbook(pair, buy_exchange)
+                if (
+                    buy_book is not None
+                    and (now_eval_ms - buy_book.timestamp_ms) <= self._max_quote_age_ms
+                ):
+                    walked_buy = self._walk_l2_levels(
+                        buy_book.asks,
+                        target_vol,
+                        descending=False,
+                    )
+                    if walked_buy is None:
+                        logger.debug(
+                            "Skipping route {}->{} on {} due to insufficient L2 ask depth for vol={}",
+                            buy_exchange,
+                            sell_exchange,
+                            pair,
+                            target_vol,
+                        )
+                        continue
+                    eff_ask_vwap, worst_ask_px = walked_buy
+                    target_vol = self._trade_size_usdt / eff_ask_vwap
+
+                eff_bid_vwap = sell_quote.bid_price
+                worst_bid_px = sell_quote.bid_price
+                sell_book = market_state.get_orderbook(pair, sell_exchange)
+                if (
+                    sell_book is not None
+                    and (now_eval_ms - sell_book.timestamp_ms) <= self._max_quote_age_ms
+                ):
+                    walked_sell = self._walk_l2_levels(
+                        sell_book.bids,
+                        target_vol,
+                        descending=True,
+                    )
+                    if walked_sell is None:
+                        logger.debug(
+                            "Skipping route {}->{} on {} due to insufficient L2 bid depth for vol={}",
+                            buy_exchange,
+                            sell_exchange,
+                            pair,
+                            target_vol,
+                        )
+                        continue
+                    eff_bid_vwap, worst_bid_px = walked_sell
+
                 net_spread = self.calculate_net_spread(
-                    ask_a=buy_quote.ask_price,
-                    bid_b=sell_quote.bid_price,
+                    ask_a=eff_ask_vwap,
+                    bid_b=eff_bid_vwap,
                     taker_fee_a=fee_buy,
                     taker_fee_b=fee_sell,
                 )
@@ -148,21 +269,34 @@ class ArbitrageStrategy:
                 if spread_net_pct < self._min_spread_pct:
                     continue
 
+                if worst_ask_px != eff_ask_vwap or worst_bid_px != eff_bid_vwap:
+                    marginal_net_pct = (
+                        self.calculate_net_spread(
+                            ask_a=worst_ask_px,
+                            bid_b=worst_bid_px,
+                            taker_fee_a=fee_buy,
+                            taker_fee_b=fee_sell,
+                        )
+                        * HUNDRED
+                    )
+                    if marginal_net_pct < self._min_spread_pct:
+                        continue
+
                 estimated_profit_usdt = self._trade_size_usdt * net_spread
                 candidate = TradeSignal(
                     pair=pair,
                     buy_exchange=buy_exchange,
                     sell_exchange=sell_exchange,
-                    buy_price=buy_quote.ask_price,
-                    sell_price=sell_quote.bid_price,
+                    buy_price=worst_ask_px,
+                    sell_price=worst_bid_px,
                     spread_net_pct=spread_net_pct,
                     estimated_profit_usdt=estimated_profit_usdt,
-                    timestamp_ms=int(time.time() * 1000),
+                    timestamp_ms=now_eval_ms,
                 )
 
                 if (
                     best_signal is None
-                    or candidate.spread_net_pct > best_signal.spread_net_pct
+                    or candidate.estimated_profit_usdt > best_signal.estimated_profit_usdt
                 ):
                     best_signal = candidate
 
