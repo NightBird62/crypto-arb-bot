@@ -28,12 +28,13 @@ class BybitFeed(ExchangeFeed):
         self,
         pairs: list[str],
         ws_url: str = BASE_WS_URL,
-        ping_interval_s: int = 20,
-        ping_timeout_s: int = 10,
+        ping_interval_s: int = 10,
+        ping_timeout_s: int = 5,
         initial_backoff_s: int = 1,
         max_backoff_s: int = 60,
         topic_type: str = "orderbook.1",
-        quote_refresh_interval_ms: int = 500,
+        quote_refresh_interval_ms: int = 0,
+        max_ws_rtt_ms: int = 1500,
     ) -> None:
         if not pairs:
             raise ValueError("BybitFeed requires at least one trading pair.")
@@ -44,6 +45,8 @@ class BybitFeed(ExchangeFeed):
             )
         if quote_refresh_interval_ms < 0:
             raise ValueError("quote_refresh_interval_ms must be non-negative.")
+        if max_ws_rtt_ms <= 0:
+            raise ValueError("max_ws_rtt_ms must be positive.")
 
         self._pairs = pairs
         self._ws_url = ws_url
@@ -53,6 +56,7 @@ class BybitFeed(ExchangeFeed):
         self._max_backoff_s = max_backoff_s
         self._topic_type = topic_type
         self._quote_refresh_interval_ms = quote_refresh_interval_ms
+        self._max_ws_rtt_ms = max_ws_rtt_ms
 
         self._symbol_map: dict[str, str] = {
             pair.replace("/", "").upper(): pair for pair in pairs
@@ -66,15 +70,21 @@ class BybitFeed(ExchangeFeed):
         self._running = False
         self._book_state: dict[str, dict[str, tuple[Decimal, Decimal]]] = {}
         self._l2_books: dict[str, dict[str, dict[Decimal, Decimal]]] = {}
+        self._has_snapshot: set[str] = set()
+        self._last_seq_u: dict[str, int] = {}
         self._last_orderbooks: dict[str, OrderBookSnapshot] = {}
         self._last_emitted_ms: dict[str, int] = {}
         self._seen_symbols: set[str] = set()
         self._last_rx_monotonic_ms: int = 0
         self._last_ping_sent_mono_ms: int | None = None
+        self._awaiting_pong: bool = False
         self._last_rtt_ms: int | None = None
         self._last_feed_delay_ms: int | None = None
         self._latency_updated_ms: int = 0
         self._last_quote_had_server_ts: bool = False
+        self._healthy: bool = False
+        self._unhealthy_reason: str | None = None
+        self._force_reconnect_reason: str | None = None
 
     def get_latest_orderbook(self, symbol: str) -> OrderBookSnapshot | None:
         """Return latest L2 OrderBookSnapshot for `symbol`, if streaming orderbook.50."""
@@ -89,29 +99,66 @@ class BybitFeed(ExchangeFeed):
             return f"{normalized[:-4]}/USDT"
         return normalized
 
+    @property
+    def is_healthy(self) -> bool:
+        """Return True when the Bybit WebSocket stream is actively responsive."""
+        return self._healthy
+
+    def _mark_unhealthy(self, reason: str) -> None:
+        self._healthy = False
+        self._unhealthy_reason = reason
+        self._latency_updated_ms = time.time_ns() // 1_000_000
+
     def get_latency_metrics(self) -> dict[str, Any] | None:
-        """Return latest measured Bybit WebSocket RTT and feed latency telemetry."""
-        if self._last_rtt_ms is None and self._last_feed_delay_ms is None:
+        """Return latest measured Bybit WebSocket RTT, feed latency, and health telemetry."""
+        if (
+            self._last_rtt_ms is None
+            and self._last_feed_delay_ms is None
+            and self._unhealthy_reason is None
+            and not self._healthy
+        ):
             return None
+        updated_ms = self._latency_updated_ms or (time.time_ns() // 1_000_000)
         return {
             "exchange": "bybit",
             "network_rtt_ms": self._last_rtt_ms,
             "feed_delay_ms": self._last_feed_delay_ms,
-            "updated_at_ms": self._latency_updated_ms,
+            "healthy": self._healthy,
+            "unhealthy_reason": self._unhealthy_reason,
+            "updated_at_ms": updated_ms,
         }
 
     async def _ping_loop(self, ws: ClientConnection) -> None:
-        """Send application-level ping every 20 seconds to keep the Bybit stream alive."""
+        """Send periodic application-level ping and enforce strict pong deadline."""
         ping_payload = json.dumps({"op": "ping"})
-        delay_s = min(2, self._ping_interval_s)
+        delay_s = min(1, self._ping_interval_s)
         while self._running:
             await asyncio.sleep(delay_s)
             delay_s = self._ping_interval_s
             if not self._running:
                 break
+            self._awaiting_pong = True
             self._last_ping_sent_mono_ms = time.monotonic_ns() // 1_000_000
             await ws.send(ping_payload)
             logger.debug("Sent Bybit WebSocket ping")
+
+            deadline_mono_ms = self._last_ping_sent_mono_ms + (self._ping_timeout_s * 1000)
+            while self._running and self._awaiting_pong:
+                now_mono_ms = time.monotonic_ns() // 1_000_000
+                if now_mono_ms >= deadline_mono_ms:
+                    reason = f"ws_pong_timeout(>{self._ping_timeout_s}s)"
+                    self._mark_unhealthy(reason)
+                    self._force_reconnect_reason = reason
+                    logger.warning(
+                        "Bybit WebSocket pong timed out ({}); forcing reconnect",
+                        reason,
+                    )
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+                    return
+                await asyncio.sleep(0.1)
 
     @staticmethod
     def _apply_orderbook_levels(
@@ -216,11 +263,22 @@ class BybitFeed(ExchangeFeed):
                 logger.info("Bybit subscription confirmed: {}", payload.get("ret_msg", "ok"))
             return None
         if op in {"ping", "pong"} or payload.get("ret_msg") == "pong":
+            self._awaiting_pong = False
             if self._last_ping_sent_mono_ms is not None:
-                rtt = (time.monotonic_ns() // 1_000_000) - self._last_ping_sent_mono_ms
-                if 0 <= rtt <= 30_000:
-                    self._last_rtt_ms = rtt
-                    self._latency_updated_ms = time.time_ns() // 1_000_000
+                rtt = max(0, (time.monotonic_ns() // 1_000_000) - self._last_ping_sent_mono_ms)
+                self._last_rtt_ms = rtt
+                self._latency_updated_ms = time.time_ns() // 1_000_000
+                if rtt > self._max_ws_rtt_ms:
+                    reason = f"ws_rtt_exceeded({rtt}ms>{self._max_ws_rtt_ms}ms)"
+                    self._mark_unhealthy(reason)
+                    self._force_reconnect_reason = reason
+                    logger.warning(
+                        "Bybit WebSocket RTT circuit breaker tripped ({}); scheduling reconnect",
+                        reason,
+                    )
+                else:
+                    self._healthy = True
+                    self._unhealthy_reason = None
                     logger.debug("Measured Bybit WebSocket RTT: {}ms", rtt)
             return None
 
@@ -236,16 +294,38 @@ class BybitFeed(ExchangeFeed):
         raw_symbol = str(raw_symbol_val).upper()
         symbol = self.map_symbol(raw_symbol)
         state = self._book_state.setdefault(raw_symbol, {})
+        msg_type = str(payload.get("type", "")).lower()
+        seq_u_raw = data.get("u")
+        seq_u = int(seq_u_raw) if seq_u_raw is not None else None
 
         if topic.startswith("orderbook.50."):
-            msg_type = str(payload.get("type", "")).lower()
             l2_book = self._l2_books.setdefault(raw_symbol, {"bids": {}, "asks": {}})
-            if msg_type == "snapshot":
+            is_reset_snapshot = msg_type == "snapshot" or seq_u == 1
+            if is_reset_snapshot:
                 l2_book["bids"].clear()
                 l2_book["asks"].clear()
+                self._has_snapshot.add(raw_symbol)
+                if seq_u is not None:
+                    self._last_seq_u[raw_symbol] = seq_u
+            else:
+                if raw_symbol not in self._has_snapshot:
+                    logger.debug("Ignoring Bybit L2 delta before initial snapshot for {}", symbol)
+                    return None
+                if seq_u is not None:
+                    prev_u = self._last_seq_u.get(raw_symbol)
+                    if prev_u is not None and seq_u <= prev_u:
+                        logger.debug(
+                            "Ignoring non-monotonic Bybit L2 delta | symbol={} | u={} <= prev_u={}",
+                            symbol,
+                            seq_u,
+                            prev_u,
+                        )
+                        return None
+                    self._last_seq_u[raw_symbol] = seq_u
+
             bid_updated = self._apply_l2_levels(l2_book, "bids", data.get("b") or [])
             ask_updated = self._apply_l2_levels(l2_book, "asks", data.get("a") or [])
-            if not (bid_updated or ask_updated) and msg_type != "snapshot":
+            if not (bid_updated or ask_updated) and not is_reset_snapshot:
                 return None
             if not l2_book["bids"] or not l2_book["asks"]:
                 return None
@@ -259,6 +339,24 @@ class BybitFeed(ExchangeFeed):
                 l2_book["asks"].items(),
                 key=lambda lvl: lvl[0],
             )[:50]
+            if sorted_bids[0][0] >= sorted_asks[0][0]:
+                reason = (
+                    f"crossed_l2_book({symbol}:{sorted_bids[0][0]}>={sorted_asks[0][0]})"
+                )
+                logger.warning(
+                    "Crossed Bybit L2 orderbook detected ({}); invalidating book and reconnecting",
+                    reason,
+                )
+                l2_book["bids"].clear()
+                l2_book["asks"].clear()
+                state.clear()
+                self._has_snapshot.discard(raw_symbol)
+                self._last_seq_u.pop(raw_symbol, None)
+                self._last_orderbooks.pop(symbol, None)
+                self._mark_unhealthy(reason)
+                self._force_reconnect_reason = reason
+                return None
+
             state["bid"] = sorted_bids[0]
             state["ask"] = sorted_asks[0]
 
@@ -289,6 +387,20 @@ class BybitFeed(ExchangeFeed):
         if topic.startswith("tickers."):
             updated = self._apply_ticker_snapshot(state, data)
         elif topic.startswith("orderbook.1."):
+            is_reset_snapshot = msg_type == "snapshot" or seq_u == 1
+            if is_reset_snapshot:
+                state.clear()
+                self._has_snapshot.add(raw_symbol)
+                if seq_u is not None:
+                    self._last_seq_u[raw_symbol] = seq_u
+            else:
+                if raw_symbol not in self._has_snapshot:
+                    return None
+                if seq_u is not None:
+                    prev_u = self._last_seq_u.get(raw_symbol)
+                    if prev_u is not None and seq_u <= prev_u:
+                        return None
+                    self._last_seq_u[raw_symbol] = seq_u
             bid_updated = self._apply_orderbook_levels(state, "bid", data.get("b") or [])
             ask_updated = self._apply_orderbook_levels(state, "ask", data.get("a") or [])
             updated = bid_updated or ask_updated
@@ -300,6 +412,17 @@ class BybitFeed(ExchangeFeed):
 
         bid_price, bid_volume = state["bid"]
         ask_price, ask_volume = state["ask"]
+        if bid_price <= ZERO or ask_price <= ZERO or bid_price >= ask_price:
+            logger.warning(
+                "Crossed/invalid Bybit BBO rejected | symbol={} | bid={} | ask={}",
+                symbol,
+                bid_price,
+                ask_price,
+            )
+            state.clear()
+            self._has_snapshot.discard(raw_symbol)
+            self._last_seq_u.pop(raw_symbol, None)
+            return None
         has_server_ts = "ts" in payload and payload["ts"] is not None
         self._last_quote_had_server_ts = has_server_ts
         timestamp_ms = (
@@ -319,8 +442,11 @@ class BybitFeed(ExchangeFeed):
         )
 
     def _build_refresh_quotes(self, now_mono_ms: int) -> list[Quote]:
-        """Re-emit standing BBO quotes for quiet pairs while the WebSocket is alive."""
-        if self._quote_refresh_interval_ms <= 0:
+        """Re-emit standing BBO quotes only when explicitly configured and feed is healthy."""
+        if self._quote_refresh_interval_ms <= 0 or not self._healthy:
+            return []
+        liveness_limit_ms = (self._ping_interval_s + self._ping_timeout_s) * 1000
+        if (now_mono_ms - self._last_rx_monotonic_ms) > liveness_limit_ms:
             return []
 
         refreshed: list[Quote] = []
@@ -361,15 +487,22 @@ class BybitFeed(ExchangeFeed):
 
         self._book_state.clear()
         self._l2_books.clear()
+        self._has_snapshot.clear()
+        self._last_seq_u.clear()
         self._last_orderbooks.clear()
         self._last_emitted_ms.clear()
         self._seen_symbols.clear()
+        self._awaiting_pong = False
+        self._force_reconnect_reason = None
         self._ws = await websockets.connect(
             self._ws_url,
             ping_interval=None,
             ping_timeout=None,
         )
         self._last_rx_monotonic_ms = time.monotonic_ns() // 1_000_000
+        self._healthy = True
+        self._unhealthy_reason = None
+        self._latency_updated_ms = time.time_ns() // 1_000_000
         logger.info("Connected to Bybit WebSocket: {}", self._ws_url)
 
         for idx in range(0, len(self._topics), 10):
@@ -429,11 +562,18 @@ class BybitFeed(ExchangeFeed):
                 last_refresh_check_ms = time.monotonic_ns() // 1_000_000
 
                 while self._running:
+                    if self._force_reconnect_reason is not None:
+                        reason = self._force_reconnect_reason
+                        self._force_reconnect_reason = None
+                        raise TimeoutError(f"Bybit WebSocket circuit breaker ({reason}); reconnecting")
+
                     if self._ping_task is not None and self._ping_task.done():
                         exc = self._ping_task.exception()
                         if exc is not None:
                             raise OSError(f"Bybit ping task failed: {exc}") from exc
-                        raise OSError("Bybit ping task exited unexpectedly")
+                        raise OSError(
+                            f"Bybit ping task exited ({self._unhealthy_reason or 'closed'})"
+                        )
 
                     try:
                         raw_message = await asyncio.wait_for(
@@ -444,6 +584,7 @@ class BybitFeed(ExchangeFeed):
                         now_mono_ms = time.monotonic_ns() // 1_000_000
                         silence_ms = now_mono_ms - self._last_rx_monotonic_ms
                         if silence_ms > liveness_timeout_ms:
+                            self._mark_unhealthy(f"ws_silent({silence_ms}ms)")
                             raise TimeoutError(
                                 f"Bybit WebSocket silent for {silence_ms}ms; reconnecting"
                             )
@@ -465,13 +606,26 @@ class BybitFeed(ExchangeFeed):
                         )
                         continue
 
+                    if self._force_reconnect_reason is not None:
+                        reason = self._force_reconnect_reason
+                        self._force_reconnect_reason = None
+                        raise TimeoutError(f"Bybit WebSocket circuit breaker ({reason}); reconnecting")
+
                     if quote is not None:
                         local_ts_ms = time.time_ns() // 1_000_000
                         if self._last_quote_had_server_ts:
                             feed_delay = local_ts_ms - quote.timestamp_ms
-                            if 0 <= feed_delay <= 10_000:
+                            if 0 <= feed_delay <= 60_000:
                                 self._last_feed_delay_ms = feed_delay
                                 self._latency_updated_ms = local_ts_ms
+                                if feed_delay > self._max_ws_rtt_ms:
+                                    reason = f"feed_delay_exceeded({feed_delay}ms>{self._max_ws_rtt_ms}ms)"
+                                    self._mark_unhealthy(reason)
+                                    raise TimeoutError(
+                                        f"Bybit feed lag {feed_delay}ms exceeded max {self._max_ws_rtt_ms}ms"
+                                    )
+                        if not self._healthy:
+                            continue
                         live_quote = quote.model_copy(update={"timestamp_ms": local_ts_ms})
                         if live_quote.symbol in self._last_orderbooks:
                             self._last_orderbooks[live_quote.symbol] = self._last_orderbooks[
@@ -497,17 +651,22 @@ class BybitFeed(ExchangeFeed):
                             yield refresh_quote
 
             except asyncio.CancelledError:
+                self._mark_unhealthy("cancelled")
                 logger.info("BybitFeed stream cancelled")
                 raise
             except (WebSocketException, OSError, TimeoutError) as exc:
                 if not self._running:
                     break
+                if self._healthy:
+                    self._mark_unhealthy(f"disconnected({type(exc).__name__})")
                 logger.warning(
                     "Bybit WebSocket error: {}. Reconnecting in {}s...",
                     exc,
                     backoff_s,
                 )
             finally:
+                if not self._running:
+                    self._mark_unhealthy("stopped")
                 await self._cleanup_connection()
 
             if self._running:

@@ -35,6 +35,9 @@ def build_feeds(config: dict[str, Any]) -> list[ExchangeFeed]:
     exchanges: list[str] = [str(ex).lower() for ex in config.get("exchanges", [])]
     sim_cfg = dict(config.get("simulation", {}))
     use_l2 = bool(sim_cfg.get("use_l2_orderbook", False))
+    quote_refresh_interval_ms = max(0, int(sim_cfg.get("quote_refresh_interval_ms", 0)))
+    max_ws_rtt_ms = max(100, int(sim_cfg.get("max_ws_rtt_ms", 1500)))
+    binance_depth_update_ms = int(sim_cfg.get("binance_depth_update_ms", 100))
 
     feeds: list[ExchangeFeed] = []
     for exchange in exchanges:
@@ -43,6 +46,9 @@ def build_feeds(config: dict[str, Any]) -> list[ExchangeFeed]:
                 BinanceFeed(
                     pairs=pairs,
                     stream_type="depth20" if use_l2 else "bookTicker",
+                    depth_update_ms=binance_depth_update_ms,
+                    quote_refresh_interval_ms=quote_refresh_interval_ms,
+                    max_ws_rtt_ms=max_ws_rtt_ms,
                 )
             )
         elif exchange == "bybit":
@@ -50,6 +56,8 @@ def build_feeds(config: dict[str, Any]) -> list[ExchangeFeed]:
                 BybitFeed(
                     pairs=pairs,
                     topic_type="orderbook.50" if use_l2 else "orderbook.1",
+                    quote_refresh_interval_ms=quote_refresh_interval_ms,
+                    max_ws_rtt_ms=max_ws_rtt_ms,
                 )
             )
         else:
@@ -60,12 +68,55 @@ def build_feeds(config: dict[str, Any]) -> list[ExchangeFeed]:
     return feeds
 
 
+async def _publish_feed_telemetry_once(
+    feed: ExchangeFeed,
+    bus: RedisBus,
+    shared_rest_rtts: dict[str, int] | None = None,
+) -> None:
+    """Publish current WebSocket health and RTT metrics for `feed` to Redis."""
+    get_latency_fn = getattr(feed, "get_latency_metrics", None)
+    if not callable(get_latency_fn):
+        return
+    metrics = get_latency_fn()
+    if not isinstance(metrics, dict) or not metrics.get("exchange"):
+        return
+    ex_key = str(metrics["exchange"]).lower()
+    payload = dict(metrics)
+    if shared_rest_rtts is not None and ex_key in shared_rest_rtts:
+        payload["rest_rtt_ms"] = shared_rest_rtts[ex_key]
+    try:
+        await bus.publish_exchange_latency(ex_key, payload)
+    except Exception as exc:
+        logger.debug("Latency telemetry publish skipped for {}: {}", type(feed).__name__, exc)
+
+
+async def _feed_telemetry_heartbeat(
+    feeds: list[ExchangeFeed],
+    bus: RedisBus,
+    stop_event: asyncio.Event,
+    *,
+    interval_s: float = 1.0,
+    shared_rest_rtts: dict[str, int] | None = None,
+) -> None:
+    """Continuously publish feed health/RTT telemetry even when a stream is silent/reconnecting."""
+    try:
+        while not stop_event.is_set():
+            for feed in feeds:
+                await _publish_feed_telemetry_once(feed, bus, shared_rest_rtts=shared_rest_rtts)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval_s)
+            except TimeoutError:
+                continue
+    except asyncio.CancelledError:
+        raise
+
+
 async def _pump_feed(
     feed: ExchangeFeed,
     bus: RedisBus,
     stop_event: asyncio.Event,
     *,
-    latency_publish_interval_ms: int = 5000,
+    latency_publish_interval_ms: int = 1000,
     shared_rest_rtts: dict[str, int] | None = None,
 ) -> None:
     """Stream quotes (and L2 orderbooks when available) and publish them to RedisBus."""
@@ -90,26 +141,18 @@ async def _pump_feed(
             if callable(get_latency_fn):
                 now_mono_ms = time.monotonic_ns() // 1_000_000
                 if now_mono_ms - last_latency_pub_ms >= latency_publish_interval_ms:
-                    metrics = get_latency_fn()
-                    if isinstance(metrics, dict) and metrics.get("exchange"):
-                        ex_key = str(metrics["exchange"]).lower()
-                        payload = dict(metrics)
-                        if shared_rest_rtts is not None and ex_key in shared_rest_rtts:
-                            payload["rest_rtt_ms"] = shared_rest_rtts[ex_key]
-                        try:
-                            await bus.publish_exchange_latency(ex_key, payload)
-                            last_latency_pub_ms = now_mono_ms
-                        except Exception as exc:
-                            logger.debug(
-                                "Latency telemetry publish skipped for {}: {}",
-                                feed_name,
-                                exc,
-                            )
+                    await _publish_feed_telemetry_once(
+                        feed,
+                        bus,
+                        shared_rest_rtts=shared_rest_rtts,
+                    )
+                    last_latency_pub_ms = now_mono_ms
     except asyncio.CancelledError:
         logger.info("Feed pump cancelled for {}", feed_name)
         raise
     finally:
         await feed.disconnect()
+        await _publish_feed_telemetry_once(feed, bus, shared_rest_rtts=shared_rest_rtts)
         logger.info("Stopped feed pump for {}", feed_name)
 
 
@@ -166,7 +209,8 @@ async def _rest_metadata_loop(
                     if shared_rest_rtts is not None:
                         shared_rest_rtts[ex] = rtt_ms
                     merged = dict(existing_lat.get(ex, {}))
-                    merged.update({"exchange": ex, "rest_rtt_ms": rtt_ms, "updated_at_ms": now_ms})
+                    merged.setdefault("updated_at_ms", 0)
+                    merged.update({"exchange": ex, "rest_rtt_ms": rtt_ms, "rest_updated_at_ms": now_ms})
                     await bus.publish_exchange_latency(ex, merged)
             elif (now_mono_s - last_rtt_probe_s) >= probe_interval_s:
                 last_rtt_probe_s = now_mono_s
@@ -179,7 +223,8 @@ async def _rest_metadata_loop(
                     if shared_rest_rtts is not None:
                         shared_rest_rtts[ex] = rtt_ms
                     merged = dict(existing_lat.get(ex, {}))
-                    merged.update({"exchange": ex, "rest_rtt_ms": rtt_ms, "updated_at_ms": now_ms})
+                    merged.setdefault("updated_at_ms", 0)
+                    merged.update({"exchange": ex, "rest_rtt_ms": rtt_ms, "rest_updated_at_ms": now_ms})
                     await bus.publish_exchange_latency(ex, merged)
 
             try:
@@ -251,6 +296,17 @@ async def run_ingestor(
                 )
                 for feed in feeds
             ]
+            pump_tasks.append(
+                tg.create_task(
+                    _feed_telemetry_heartbeat(
+                        feeds,
+                        bus,
+                        stop_event,
+                        shared_rest_rtts=shared_rest_rtts,
+                    ),
+                    name="feed-telemetry-heartbeat",
+                )
+            )
             if rest_metadata_enabled:
                 pump_tasks.append(
                     tg.create_task(

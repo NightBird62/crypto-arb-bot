@@ -9,7 +9,7 @@ from arb_bot.core.models import OrderBookLevel, OrderBookSnapshot, Quote
 ZERO = Decimal("0")
 ONE = Decimal("1")
 TEN_THOUSAND = Decimal("10000")
-PRICE_QUANTIZE = Decimal("0.00000001")
+PRICE_QUANTIZE = Decimal("0.000000000001")
 VOLUME_QUANTIZE = Decimal("0.00000001")
 
 

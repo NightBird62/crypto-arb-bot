@@ -48,6 +48,8 @@ class ExchangeLatencySnapshot:
     updated_at_ms: int
     rest_rtt_ms: int | None = None
     has_measured_rest_rtt: bool = False
+    feed_healthy: bool = True
+    unhealthy_reason: str | None = None
 
     @property
     def expected_order_latency_ms(self) -> int:
@@ -68,8 +70,22 @@ class LatencyModel(ABC):
         feed_delay_ms: int | None = None,
         rest_rtt_ms: int | None = None,
         timestamp_ms: int | None = None,
+        rest_timestamp_ms: int | None = None,
+        healthy: bool | None = None,
+        unhealthy_reason: str | None = None,
     ) -> None:
         """Ingest a live latency measurement for `exchange`."""
+
+    def is_exchange_ready(
+        self,
+        exchange: str,
+        *,
+        now_ms: int | None = None,
+        require_live_telemetry: bool = False,
+        max_rtt_ms: int | None = None,
+    ) -> tuple[bool, str | None]:
+        """Return `(ready, reason)` indicating whether `exchange` feed/network is healthy."""
+        return True, None
 
     @abstractmethod
     def sample_leg_latency_ms(
@@ -104,6 +120,9 @@ class ZeroLatencyModel(LatencyModel):
         feed_delay_ms: int | None = None,
         rest_rtt_ms: int | None = None,
         timestamp_ms: int | None = None,
+        rest_timestamp_ms: int | None = None,
+        healthy: bool | None = None,
+        unhealthy_reason: str | None = None,
     ) -> None:
         return None
 
@@ -176,6 +195,9 @@ class SyntheticLatencyModel(LatencyModel):
         feed_delay_ms: int | None = None,
         rest_rtt_ms: int | None = None,
         timestamp_ms: int | None = None,
+        rest_timestamp_ms: int | None = None,
+        healthy: bool | None = None,
+        unhealthy_reason: str | None = None,
     ) -> None:
         return None
 
@@ -224,6 +246,9 @@ class _ExchangeTelemetryState:
     rest_rtt_ewma: Decimal | None = None
     rest_rtt_updated_ms: int = 0
     rest_rtt_samples: deque[int] | None = None
+    ws_healthy: bool | None = None
+    ws_unhealthy_reason: str | None = None
+    ws_health_updated_ms: int = 0
     sample_count: int = 0
 
     def __post_init__(self) -> None:
@@ -275,12 +300,21 @@ class HybridLatencyModel(LatencyModel):
         feed_delay_ms: int | None = None,
         rest_rtt_ms: int | None = None,
         timestamp_ms: int | None = None,
+        rest_timestamp_ms: int | None = None,
+        healthy: bool | None = None,
+        unhealthy_reason: str | None = None,
     ) -> None:
         ex_key = exchange.lower()
         ts_ms = timestamp_ms if timestamp_ms is not None else int(time.time() * 1000)
+        rest_ts_ms = rest_timestamp_ms if rest_timestamp_ms is not None else ts_ms
         state = self._telemetry.setdefault(ex_key, _ExchangeTelemetryState())
 
-        if network_rtt_ms is not None and network_rtt_ms >= 0:
+        if healthy is not None and ts_ms > 0:
+            state.ws_healthy = bool(healthy)
+            state.ws_unhealthy_reason = None if healthy else unhealthy_reason
+            state.ws_health_updated_ms = ts_ms
+
+        if network_rtt_ms is not None and network_rtt_ms >= 0 and ts_ms > 0:
             val = Decimal(network_rtt_ms)
             state.rtt_ewma = (
                 val
@@ -292,7 +326,7 @@ class HybridLatencyModel(LatencyModel):
                 state.rtt_samples.append(network_rtt_ms)
             state.sample_count += 1
 
-        if feed_delay_ms is not None and feed_delay_ms >= 0:
+        if feed_delay_ms is not None and feed_delay_ms >= 0 and ts_ms > 0:
             val = Decimal(feed_delay_ms)
             state.feed_ewma = (
                 val
@@ -302,14 +336,14 @@ class HybridLatencyModel(LatencyModel):
             state.feed_updated_ms = ts_ms
             state.sample_count += 1
 
-        if rest_rtt_ms is not None and rest_rtt_ms >= 0:
+        if rest_rtt_ms is not None and rest_rtt_ms >= 0 and rest_ts_ms > 0:
             val = Decimal(rest_rtt_ms)
             state.rest_rtt_ewma = (
                 val
                 if state.rest_rtt_ewma is None
                 else (self._ewma_alpha * val) + (self._one_minus_alpha * state.rest_rtt_ewma)
             )
-            state.rest_rtt_updated_ms = ts_ms
+            state.rest_rtt_updated_ms = rest_ts_ms
             if state.rest_rtt_samples is not None:
                 state.rest_rtt_samples.append(rest_rtt_ms)
             state.sample_count += 1
@@ -373,6 +407,12 @@ class HybridLatencyModel(LatencyModel):
                 state.rest_rtt_updated_ms,
             )
 
+        feed_healthy = True
+        unhealthy_reason: str | None = None
+        if state is not None and state.ws_healthy is False:
+            feed_healthy = False
+            unhealthy_reason = state.ws_unhealthy_reason or "feed_unhealthy"
+
         return ExchangeLatencySnapshot(
             exchange=ex_key,
             network_rtt_ms=network_rtt_ms,
@@ -385,7 +425,50 @@ class HybridLatencyModel(LatencyModel):
             updated_at_ms=updated_at_ms,
             rest_rtt_ms=rest_rtt_ms,
             has_measured_rest_rtt=has_rest_rtt,
+            feed_healthy=feed_healthy,
+            unhealthy_reason=unhealthy_reason,
         )
+
+    def is_exchange_ready(
+        self,
+        exchange: str,
+        *,
+        now_ms: int | None = None,
+        require_live_telemetry: bool = False,
+        max_rtt_ms: int | None = None,
+    ) -> tuple[bool, str | None]:
+        """Verify WebSocket feed health, telemetry freshness, and RTT ceiling."""
+        ex_key = exchange.lower()
+        ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        state = self._telemetry.get(ex_key)
+        snap = self.get_snapshot(ex_key, now_ms=ts_ms)
+
+        if not snap.feed_healthy:
+            return False, f"{ex_key} WebSocket unhealthy ({snap.unhealthy_reason or 'degraded'})"
+
+        if require_live_telemetry:
+            has_fresh_ws_health = (
+                state is not None
+                and state.ws_healthy is True
+                and state.ws_health_updated_ms > 0
+                and (ts_ms - state.ws_health_updated_ms) <= self._telemetry_ttl_ms
+            )
+            if not (has_fresh_ws_health or snap.has_measured_rtt):
+                return False, f"{ex_key} WebSocket telemetry missing or stale"
+
+        if max_rtt_ms is not None and max_rtt_ms > 0:
+            if snap.has_measured_rtt and snap.network_rtt_ms > max_rtt_ms:
+                return (
+                    False,
+                    f"{ex_key} WebSocket RTT {snap.network_rtt_ms}ms exceeds limit {max_rtt_ms}ms",
+                )
+            if snap.has_measured_rest_rtt and snap.rest_rtt_ms is not None and snap.rest_rtt_ms > max_rtt_ms:
+                return (
+                    False,
+                    f"{ex_key} REST RTT {snap.rest_rtt_ms}ms exceeds limit {max_rtt_ms}ms",
+                )
+
+        return True, None
 
     def sample_leg_latency_ms(
         self,

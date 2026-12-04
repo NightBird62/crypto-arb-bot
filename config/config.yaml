@@ -9,13 +9,31 @@ exchanges:
   - "bybit"
 
 pairs:
+  # Pary bazowe / istniejące
   - "SOL/USDT"
   - "LINK/USDT"
   - "ARB/USDT"
   - "RUNE/USDT"
   - "ZEN/USDT"
   - "UNI/USDT"
+  # Płynne / L1 / L2
+  - "BNB/USDT"
+  - "TRX/USDT"
+  - "APT/USDT"
+  - "DOT/USDT"
+  - "ATOM/USDT"
+  - "SEI/USDT"
+  - "STX/USDT"
+  # DeFi / AI & Compute / Alty
+  - "AAVE/USDT"
+  - "PENDLE/USDT"
   - "RENDER/USDT"
+  - "GALA/USDT"
+  - "JASMY/USDT"
+  # Dynamiczne memecoiny (PEPE/USDT zamiast POPCAT/USDT niedostępnego na Binance Spot)
+  - "FLOKI/USDT"
+  - "BONK/USDT"
+  - "PEPE/USDT"
 
 risk:
   min_spread_pct: "0.05"
@@ -51,23 +69,26 @@ simulation:
   require_open_transfers: true
   assume_withdraw_matches_deposit_when_unknown: true
   withdraw_processing_ms: 90000
-  telemetry_sync_interval_ms: 5000
-  telemetry_ttl_ms: 60000
+  quote_refresh_interval_ms: 0
+  max_ws_rtt_ms: 1500
+  require_healthy_feeds: true
+  telemetry_sync_interval_ms: 1000
+  telemetry_ttl_ms: 20000
   book_level_step_bps: "10"
   partial_fill_only: true
   max_depth_multiplier: "3"
   abort_if_unprofitable_on_arrival: false
   exchanges:
     binance:
-      base_network_rtt_ms: 80
-      base_feed_delay_ms: 25
+      base_network_rtt_ms: 280
+      base_feed_delay_ms: 60
       order_processing_ms: 45
-      fallback_jitter_ms: 30
+      fallback_jitter_ms: 40
       rest_max_orders: 50
       rest_window_ms: 10000
     bybit:
-      base_network_rtt_ms: 100
-      base_feed_delay_ms: 30
+      base_network_rtt_ms: 280
+      base_feed_delay_ms: 60
       order_processing_ms: 60
       fallback_jitter_ms: 40
       rest_max_orders: 100

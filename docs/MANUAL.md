@@ -64,20 +64,20 @@ Przepływ danych dzieli się na pięć wyraźnie odseparowanych etapów:
 
 1. **Ingestor (`src/arb_bot/services/ingestor.py`)**
    - Nawiązuje trwałe, asynchroniczne połączenia WebSocket do publicznych strumieni rynkowych:
-     - `BinanceFeed` (`wss://stream.binance.com:9443/ws`) — strumień `@bookTicker` (najlepszy bid/ask w czasie rzeczywistym).
-     - `BybitFeed` (`wss://stream.bybit.com/v5/public/spot`) — temat `orderbook.1.<SYMBOL>` z aplikacyjnym mechanizmem `ping`/`pong` co 20 sekund, kontrolą ciszy na gnieździe oraz utrzymaniem lokalnego stanu L1.
-   - Oba konektory posiadają automatyczny reconnect z **exponential backoff** (od `1 s` do `60 s`), normalizują symbole giełdowe (np. `SOLUSDT` → `SOL/USDT`), stemplują kwotowania lokalnym czasem odbioru (eliminując rozjazd NTP), odświeżają stojące BBO co `500 ms` przy aktywnym połączeniu i tworzą niemutowalne obiekty `Quote`.
+     - `BinanceFeed` (`wss://stream.binance.com:9443/ws`) — strumień L2 `@depth20@100ms` (gdy `simulation.use_l2_orderbook: true`) lub `@bookTicker`.
+     - `BybitFeed` (`wss://stream.bybit.com/v5/public/spot`) — temat `orderbook.50.<SYMBOL>` (L2) lub `orderbook.1.<SYMBOL>` z aplikacyjnym mechanizmem `ping`/`pong` co 10 s, twardym timeoutem odpowiedzi `pong` (5 s), walidacją początkowego `snapshot` oraz monotonicznej sekwencji `u`.
+   - Oba konektory odrzucają skrzyżowane/zablokowane arkusze (`best_bid >= best_ask`), posiadają **aktywny circuit breaker WebSocket** (automatyczne zerwanie i czysty reconnect przy przekroczeniu `simulation.max_ws_rtt_ms`, timeoucie pinga lub ciszy na gnieździe), stemplują odebrane ramki lokalnym czasem odbioru **bez sztucznego odświeżania stojących kwotowań** (`quote_refresh_interval_ms: 0` domyślnie) oraz co 1 s publikują heartbeat zdrowia feedu (`healthy`, `network_rtt_ms`, `rest_rtt_ms`) do Redisa.
 2. **Szyna zdarzeń (`src/arb_bot/adapters/bus/redis_bus.py`)**
-   - `RedisBus` publikuje znormalizowane kwotowania do strumienia Redis Streams `market:quotes` poleceniem `XADD` z przybliżonym limitem długości (`maxlen=10000`, `approximate=True`), co chroni pamięć RAM przed niekontrolowanym rozrostem bufora.
-   - Przy starcie `engine` pobiera najnowsze kwotowania per `(symbol, exchange)` przez `fetch_latest_quotes()` (`XREVRANGE`), zasila nimi `MarketState` i wznawia `XREAD` od ostatniego ID strumienia (`count=100`, `block=1000 ms`).
+   - `RedisBus` publikuje znormalizowane kwotowania (wraz ze zrzutem L2 `OrderBookSnapshot`) do strumienia Redis Streams `market:quotes` poleceniem `XADD` z przybliżonym limitem długości (`maxlen=10000`, `approximate=True`), a telemetrię zdrowia/RTT oraz reguły giełdowe i statusy portfeli utrzymuje w dedykowanych hashach Redisa.
+   - Przy starcie `engine` pobiera najnowsze zdarzenia rynkowe per `(symbol, exchange)` przez `fetch_latest_market_events()` (`XREVRANGE`), zasila nimi `MarketState` i wznawia `XREAD` od ostatniego ID strumienia (`count=100`, `block=1000 ms`).
 3. **Silnik decyzyjny (`src/arb_bot/services/engine.py`)**
-   - **`MarketState` (`core/market_state.py`)**: przechowuje najnowsze kwotowania w strukturze `symbol -> exchange -> Quote` i weryfikuje ich świeżość względem zegara systemowego (`is_quote_fresh`).
-   - **`ArbitrageStrategy` (`core/strategy.py`)**: dla każdej pary ocenia oba kierunki (`binance -> bybit` oraz `bybit -> binance`), wyznaczając:
+   - **`MarketState` (`core/market_state.py`)**: przechowuje najnowsze kwotowania i arkusze L2 w strukturze `symbol -> exchange -> Quote / OrderBookSnapshot`, weryfikuje ich rzeczywistą świeżość względem zegara systemowego (`is_quote_fresh`) oraz lokalnie konsumuje przehandlowany wolumen (`consume_liquidity`) natychmiast po wirtualnej egzekucji.
+   - **`ArbitrageStrategy` (`core/strategy.py`)**: dla każdej pary ocenia oba kierunki (`binance -> bybit` oraz `bybit -> binance`) z uwzględnieniem głębokości L2 (VWAP oraz cena krańcowa `worst_price`), wyznaczając:
      - spread brutto: `(bid_B - ask_A) / ask_A`,
      - spread netto: `gross_spread - (taker_fee_A + taker_fee_B)`,
      - procentowy spread netto: `net_spread * 100`.
      Jeśli wynik przekracza `min_spread_pct`, emitowany jest najlepszy `TradeSignal`.
-   - **`RiskManager` (`core/risk.py`)**: końcowa bramka bezpieczeństwa sprawdzająca próg `min_spread_pct` (dla konfiguracji dodatnich dodatkowo wymuszająca `spread_net_pct > 0` oraz `estimated_profit_usdt > 0`), dodatnie ceny, limit nominalny pozycji (`trade_size_usdt`) oraz **rate limiter** w przesuwnym oknie 60 sekund (`max_trades_per_min`).
+   - **Bramki zdrowia, cooldownu i ryzyka (`HybridLatencyModel`, `TradeCooldownTracker`, `RiskManager`)**: przed wpuszczeniem sygnału oraz ponownie w chwili dotarcia zlecenia (`ExecutionScheduler`) silnik weryfikuje aktywne zdrowie WebSocketu i pułap RTT obu giełd (`require_healthy_feeds`), brak niezmienionej stojącej ceny na którejkolwiek nodze w oknie `same_quote_cooldown_ms`, status transferów portfelowych oraz limity `RiskManager` (`min_spread_pct`, `trade_size_usdt`, okno 60 s `max_trades_per_min`).
 4. **Egzekucja (`src/arb_bot/adapters/execution/paper_executor.py`)**
    - `PaperExecutor` symuluje atomowy zakup na `buy_exchange` i sprzedaż na `sell_exchange` na wirtualnych portfelach utrzymywanych wyłącznie w pamięci RAM (domyślnie `1000 USDT` oraz `1000` jednostek każdego aktywa bazowego na każdą giełdę).
    - Wylicza wolumen `trade_size_usdt / buy_price` z kwantyzacją do `0.00000001` (`ROUND_DOWN`), nalicza prowizje taker po obu stronach i aktualizuje salda wirtualne.
@@ -204,6 +204,7 @@ Najważniejsze zdarzenia w logach `engine`:
 - `Bootstrapped MarketState with ... fresh quotes from Redis` — zasilenie stanu rynku najnowszymi kwotowaniami przy starcie.
 - `Engine started (Shadow Mode) | ...` — potwierdzenie aktywnej konfiguracji po starcie.
 - `TradeSignal detected | pair=... | route=... | spread_net_pct=...%` — wykrycie okazji przez `ArbitrageStrategy`.
+- `TradeSignal blocked (exchange feed unhealthy/stale)` / `In-flight TradeSignal aborted (...)` — zadziałanie circuit breakera zdrowia WebSocketu, limitu RTT lub odrzucenie przeterminowanego kwotowania w momencie dotarcia zlecenia.
 - `Signal rejected (...)` — odrzucenie sygnału przez `RiskManager` (np. przekroczony rate limit lub zbyt niski spread).
 - `Paper trade executed & saved | id=... | net_pnl_usdt=...` oraz `Cumulative net profit | total_net_pnl_usdt=...` — pomyślna wirtualna egzekucja, zapis do SQLite i aktualizacja licznika zysku.
 
@@ -481,8 +482,35 @@ risk:
   min_spread_pct: "0.05"          # Minimalny spread NETTO w % (po prowizjach obu stron)
   max_quote_age_ms: 2000          # Maksymalny wiek kwotowania w ms względem zegara hosta
   max_trades_per_min: 10          # Limit transakcji w przesuwnym oknie 60 sekund
-  default_trade_size_usdt: "50.0" # Nominalna wartość pojedynczej transakcji w USDT
-  enforce_wallet_transfer_checks: true  # Blokuje handel na parach z zawieszonymi wpłatami/wypłatami (ustaw false w trybie shadow, aby je symulować)
+  default_trade_size_usdt: "25.0" # Nominalna wartość pojedynczej transakcji w USDT
+  pair_cooldown_ms: 5000          # Minimalny odstęp między transakcjami na tej samej parze
+  same_quote_cooldown_ms: 30000   # Blokada powtórzeń na tej samej trasie, gdy cena kupna LUB sprzedaży stoi w miejscu
+  failure_cooldown_ms: 30000      # Cooldown trasy po nieudanej próbie egzekucji / blokadzie feedu
+  enforce_wallet_transfer_checks: true  # Blokuje handel na parach z zawieszonymi wpłatami/wypłatami
+
+# Parametry realizmu rynkowego i circuit breakera symulacji
+simulation:
+  enabled: true
+  use_l2_orderbook: true          # Subskrypcja L2 (@depth20@100ms / orderbook.50) i wycena po głębokości księgi
+  quote_refresh_interval_ms: 0    # 0 = zakaz sztucznego odświeżania timestampów stojących kwotowań
+  max_ws_rtt_ms: 1500             # Pułap RTT (ms) wyzwalający circuit breaker WebSocket i blokadę giełdy
+  require_healthy_feeds: true     # Wymaga świeżej, zdrowej telemetrii WS dla obu giełd przed egzekucją
+  telemetry_sync_interval_ms: 1000
+  telemetry_ttl_ms: 20000
+  order_type: "limit_ioc"
+  ioc_slippage_bps: "5"
+  unwind_one_leg: true
+  exchanges:
+    binance:
+      base_network_rtt_ms: 280
+      base_feed_delay_ms: 60
+      order_processing_ms: 45
+      fallback_jitter_ms: 40
+    bybit:
+      base_network_rtt_ms: 280
+      base_feed_delay_ms: 60
+      order_processing_ms: 60
+      fallback_jitter_ms: 40
 
 # Opcjonalna sekcja prowizji taker (ułamki dziesiętne: "0.001" = 0.1% = 10 bps)
 # Jeśli pominięta, silnik używa domyślnie default_taker_fee: "0.001" dla każdej giełdy.
@@ -512,6 +540,10 @@ Szczegółowy opis kluczowych parametrów:
 | `risk.max_trades_per_min` | `int` | `10` | Twardy limit liczby przepuszczonych transakcji w przesuwnym oknie 60 000 ms (`RiskManager`). Chroni przed nadmiernym obrotem przy gwałtownej zmienności. |
 | `risk.default_trade_size_usdt` | `str` (`Decimal`) | `"50.0"` | Wielkość pojedynczego zlecenia w USDT. `PaperExecutor` wylicza z niej wolumen aktywa bazowego (`trade_size_usdt / buy_price`). |
 | `risk.enforce_wallet_transfer_checks` | `bool` | `true` | Określa, czy sygnały mają być blokowane przy zawieszonych wpłatach/wypłatach (`TradeSignal blocked (wallet transfers suspended)`). W trybie `shadow` ustawienie `false` umożliwia symulację na parach z zablokowanymi transferami (np. `RUNE/USDT`); poza trybem `shadow` kontrola jest zawsze wymuszana. |
+| `risk.same_quote_cooldown_ms` | `int` | `30000` | Blokuje powtórne uderzenie tej samej trasy, jeśli cena `buy_price` **lub** `sell_price` nie zmieniła się od poprzedniej udanej transakcji (zapobiega wielokrotnemu handlowaniu przeciwko tej samej stojącej ofercie w Shadow Mode). |
+| `simulation.quote_refresh_interval_ms` | `int` | `0` | Interwał sztucznego odświeżania stojących BBO. W trybie produkcyjnym musi wynosić `0`, aby `max_quote_age_ms` odrzucał zamrożone/opóźnione strumienie. |
+| `simulation.max_ws_rtt_ms` | `int` | `1500` | Maksymalne dopuszczalne RTT (w ms) dla WebSocketu i REST. Przekroczenie progu wyzwala reconnect w `ingestorze` oraz blokadę giełdy w `engine`. |
+| `simulation.require_healthy_feeds` | `bool` | `true` | Wymusza fail-closed w `HybridLatencyModel`: brak świeżej telemetrii zdrowia WS (starszej niż `telemetry_ttl_ms`) lub flaga `healthy=false` blokuje nowe sygnały i przerywa zlecenia in-flight. |
 | `fees.default_taker_fee` | `str` (`Decimal`) | `"0.001"` | Domyślna stawka prowizji taker jako ułamek (`"0.001"` = `0.1%`). Wykorzystywana zarówno w kalkulacji spreadu netto (`ArbitrageStrategy`), jak i w rozliczeniu portfela (`PaperExecutor`). |
 | `fees.exchanges.<name>` | `str` (`Decimal`) | *(brak — fallback do `default_taker_fee`)* | Nadpisanie stawki taker dla konkretnej giełdy (np. niższy tier VIP na Binance lub Bybit). |
 
@@ -650,10 +682,14 @@ Zależności projektu zarządzane są wyłącznie przez **`uv`** (`uv sync`, `uv
 uv run pytest -v
 ```
 
-Zestaw testów (40 testów) weryfikuje:
+Zestaw testów (75 testów) weryfikuje:
 - kontrakty modeli i portów (`tests/test_core_contracts.py`),
 - logikę ingestora, konektorów WebSocket i bootstrapu Redisa (`tests/test_phase2a_ingestor.py`),
 - integrację silnika, `MarketState`, `RiskManager` i `SqliteRepository` (`tests/test_phase2b_engine.py`),
+- dwukierunkowy arbitraż i asymetryczne prowizje (`tests/test_bidirectional_arbitrage.py`),
+- symulację opóźnień, głębokości L2, poślizgu, częściowych wykonań i rebalansingu (`tests/test_realistic_simulation.py`),
+- reguły giełdowe, blokadę zawieszonych portfeli, circuit breaker zdrowia feedu, spójność L2 i konsumpcję płynności (`tests/test_realistic_market.py`),
+- kompatybilność rozszerzonej listy par i precyzję sub-centową (`tests/test_subcent_and_pairs.py`),
 - raportowanie zysków na żądanie i pełny reset programu (`tests/test_admin_and_reset.py`),
 - arytmetykę `Decimal` z precyzją ≥ 8 miejsc po przecinku (`tests/test_math.py`),
 - progi ryzyka, świeżość kwotowań i rate limiter (`tests/test_risk.py`),

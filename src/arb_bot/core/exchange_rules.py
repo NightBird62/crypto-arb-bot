@@ -10,7 +10,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 ZERO = Decimal("0")
 ONE = Decimal("1")
 DEFAULT_STEP_SIZE = Decimal("0.00000001")
-DEFAULT_TICK_SIZE = Decimal("0.00000001")
+DEFAULT_TICK_SIZE = Decimal("0.000000000001")
 
 # Canonical chain mapping across exchanges (e.g. Binance <-> Bybit network names)
 _NETWORK_ALIASES: dict[str, str] = {
@@ -42,6 +42,8 @@ _NETWORK_ALIASES: dict[str, str] = {
     "NEAR": "NEAR",
     "BNB": "BEP2",
     "BEP2": "BEP2",
+    "STATEMINT": "DOTAH",
+    "DOTAH": "DOTAH",
 }
 
 # Approximate block time in milliseconds per canonical network for realistic transfer delays
@@ -59,6 +61,7 @@ _NETWORK_BLOCK_MS: dict[str, int] = {
     "NEAR": 1200,
     "RUNE": 6000,
     "ETH": 12000,
+    "DOTAH": 6000,
 }
 
 

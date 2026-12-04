@@ -32,6 +32,11 @@ class BinanceFeed(ExchangeFeed):
         max_backoff_s: int = 60,
         stream_type: str = "bookTicker",
         depth_update_ms: int = 100,
+        quote_refresh_interval_ms: int = 0,
+        max_ws_rtt_ms: int = 1500,
+        rtt_probe_interval_s: int = 5,
+        rtt_probe_timeout_s: int = 5,
+        liveness_timeout_ms: int = 5000,
     ) -> None:
         if not pairs:
             raise ValueError("BinanceFeed requires at least one trading pair.")
@@ -40,6 +45,10 @@ class BinanceFeed(ExchangeFeed):
                 f"Unsupported Binance stream_type '{stream_type}'; "
                 f"expected one of {sorted(SUPPORTED_STREAM_TYPES)}."
             )
+        if quote_refresh_interval_ms < 0:
+            raise ValueError("quote_refresh_interval_ms must be non-negative.")
+        if max_ws_rtt_ms <= 0:
+            raise ValueError("max_ws_rtt_ms must be positive.")
 
         self._pairs = pairs
         self._ws_base_url = ws_base_url.rstrip("/")
@@ -64,16 +73,22 @@ class BinanceFeed(ExchangeFeed):
         self._ws: ClientConnection | None = None
         self._ping_task: asyncio.Task[None] | None = None
         self._running = False
-        self._quote_refresh_interval_ms = 500
-        self._rtt_probe_interval_s = 15
+        self._quote_refresh_interval_ms = quote_refresh_interval_ms
+        self._max_ws_rtt_ms = max_ws_rtt_ms
+        self._rtt_probe_interval_s = rtt_probe_interval_s
+        self._rtt_probe_timeout_s = rtt_probe_timeout_s
+        self._liveness_timeout_ms = liveness_timeout_ms
         self._last_quotes: dict[str, Quote] = {}
         self._last_orderbooks: dict[str, OrderBookSnapshot] = {}
         self._last_emitted_ms: dict[str, int] = {}
         self._seen_symbols: set[str] = set()
+        self._last_rx_monotonic_ms: int = 0
         self._last_rtt_ms: int | None = None
         self._last_feed_delay_ms: int | None = None
         self._latency_updated_ms: int = 0
         self._last_quote_had_server_ts: bool = False
+        self._healthy: bool = False
+        self._unhealthy_reason: str | None = None
 
     def build_ws_url(self) -> str:
         """Build WebSocket URL for bookTicker or combined L2 depth20 streams."""
@@ -146,6 +161,19 @@ class BinanceFeed(ExchangeFeed):
             if not bids or not asks:
                 return None
 
+            best_bid_price, best_bid_vol = bids[0]
+            best_ask_price, best_ask_vol = asks[0]
+            if best_bid_price >= best_ask_price:
+                logger.warning(
+                    "Crossed/locked Binance L2 orderbook rejected | symbol={} | bid={} >= ask={}",
+                    symbol,
+                    best_bid_price,
+                    best_ask_price,
+                )
+                self._last_orderbooks.pop(symbol, None)
+                self._last_quotes.pop(symbol, None)
+                return None
+
             has_server_ts = "E" in payload and payload["E"] is not None
             self._last_quote_had_server_ts = has_server_ts
             timestamp_ms = (
@@ -160,8 +188,6 @@ class BinanceFeed(ExchangeFeed):
                 asks=asks,
                 timestamp_ms=timestamp_ms,
             )
-            best_bid_price, best_bid_vol = bids[0]
-            best_ask_price, best_ask_vol = asks[0]
             return Quote(
                 exchange="binance",
                 symbol=symbol,
@@ -177,6 +203,20 @@ class BinanceFeed(ExchangeFeed):
             return None
 
         symbol = self.map_symbol(str(payload["s"]))
+        bid_price = Decimal(str(payload["b"]))
+        bid_volume = Decimal(str(payload["B"]))
+        ask_price = Decimal(str(payload["a"]))
+        ask_volume = Decimal(str(payload["A"]))
+        if bid_price <= ZERO or ask_price <= ZERO or bid_price >= ask_price:
+            logger.warning(
+                "Invalid/crossed Binance BBO rejected | symbol={} | bid={} | ask={}",
+                symbol,
+                bid_price,
+                ask_price,
+            )
+            self._last_quotes.pop(symbol, None)
+            return None
+
         has_server_ts = "E" in payload and payload["E"] is not None
         self._last_quote_had_server_ts = has_server_ts
         timestamp_ms = (
@@ -188,16 +228,28 @@ class BinanceFeed(ExchangeFeed):
         return Quote(
             exchange="binance",
             symbol=symbol,
-            bid_price=Decimal(str(payload["b"])),
-            bid_volume=Decimal(str(payload["B"])),
-            ask_price=Decimal(str(payload["a"])),
-            ask_volume=Decimal(str(payload["A"])),
+            bid_price=bid_price,
+            bid_volume=bid_volume,
+            ask_price=ask_price,
+            ask_volume=ask_volume,
             timestamp_ms=timestamp_ms,
         )
 
+    @property
+    def is_healthy(self) -> bool:
+        """Return True when the Binance WebSocket stream is actively responsive."""
+        return self._healthy
+
+    def _mark_unhealthy(self, reason: str) -> None:
+        self._healthy = False
+        self._unhealthy_reason = reason
+        self._latency_updated_ms = time.time_ns() // 1_000_000
+
     def _build_refresh_quotes(self, now_mono_ms: int) -> list[Quote]:
-        """Re-emit standing BBO quotes for quiet pairs while the WebSocket is alive."""
-        if self._quote_refresh_interval_ms <= 0:
+        """Re-emit standing BBO quotes only when explicitly configured and feed is healthy."""
+        if self._quote_refresh_interval_ms <= 0 or not self._healthy:
+            return []
+        if (now_mono_ms - self._last_rx_monotonic_ms) > self._liveness_timeout_ms:
             return []
 
         refreshed: list[Quote] = []
@@ -215,22 +267,30 @@ class BinanceFeed(ExchangeFeed):
         return refreshed
 
     def get_latency_metrics(self) -> dict[str, Any] | None:
-        """Return latest measured WebSocket RTT / feed latency telemetry for Binance."""
-        if self._last_rtt_ms is None and self._last_feed_delay_ms is None:
+        """Return latest measured WebSocket RTT / feed latency and health telemetry for Binance."""
+        if (
+            self._last_rtt_ms is None
+            and self._last_feed_delay_ms is None
+            and self._unhealthy_reason is None
+            and not self._healthy
+        ):
             return None
+        updated_ms = self._latency_updated_ms or (time.time_ns() // 1_000_000)
         return {
             "exchange": "binance",
             "network_rtt_ms": self._last_rtt_ms,
             "feed_delay_ms": self._last_feed_delay_ms,
-            "updated_at_ms": self._latency_updated_ms,
+            "healthy": self._healthy,
+            "unhealthy_reason": self._unhealthy_reason,
+            "updated_at_ms": updated_ms,
         }
 
     async def _rtt_probe_loop(self, ws: ClientConnection) -> None:
-        """Measure real Binance WebSocket RTT using control ping/pong frames."""
+        """Measure real Binance WebSocket RTT and trip circuit breaker on stall/high RTT."""
         ping_fn = getattr(ws, "ping", None)
         if not callable(ping_fn):
             return
-        delay_s = 2
+        delay_s = 1
         while self._running:
             await asyncio.sleep(delay_s)
             delay_s = self._rtt_probe_interval_s
@@ -240,19 +300,47 @@ class BinanceFeed(ExchangeFeed):
                 sent_mono_ms = time.monotonic_ns() // 1_000_000
                 pong_waiter = await ping_fn()
                 if pong_waiter is not None:
-                    await asyncio.wait_for(pong_waiter, timeout=10)
+                    await asyncio.wait_for(pong_waiter, timeout=self._rtt_probe_timeout_s)
                     rtt = (time.monotonic_ns() // 1_000_000) - sent_mono_ms
-                    if 0 <= rtt <= 30_000:
-                        self._last_rtt_ms = rtt
-                        self._latency_updated_ms = time.time_ns() // 1_000_000
-                        logger.debug("Measured Binance WebSocket RTT: {}ms", rtt)
+                    self._last_rtt_ms = max(0, rtt)
+                    self._latency_updated_ms = time.time_ns() // 1_000_000
+                    if rtt > self._max_ws_rtt_ms:
+                        reason = f"ws_rtt_exceeded({rtt}ms>{self._max_ws_rtt_ms}ms)"
+                        self._mark_unhealthy(reason)
+                        logger.warning(
+                            "Binance WebSocket RTT circuit breaker tripped ({}); forcing reconnect",
+                            reason,
+                        )
+                        await ws.close()
+                        return
+                    self._healthy = True
+                    self._unhealthy_reason = None
+                    logger.debug("Measured Binance WebSocket RTT: {}ms", rtt)
             except asyncio.CancelledError:
                 raise
+            except TimeoutError:
+                reason = f"ws_ping_timeout(>{self._rtt_probe_timeout_s}s)"
+                self._mark_unhealthy(reason)
+                logger.warning(
+                    "Binance WebSocket ping timed out ({}); forcing reconnect",
+                    reason,
+                )
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+                return
             except Exception as exc:
-                logger.debug("Binance RTT probe skipped: {}", exc)
+                self._mark_unhealthy(f"ws_probe_error({type(exc).__name__})")
+                logger.warning("Binance WebSocket RTT probe failed ({}); forcing reconnect", exc)
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+                return
 
     async def connect(self) -> None:
-        """Establish connection to Binance bookTicker WebSocket."""
+        """Establish connection to Binance bookTicker/depth20 WebSocket."""
         if self._ws is not None:
             return
 
@@ -261,7 +349,11 @@ class BinanceFeed(ExchangeFeed):
         self._last_emitted_ms.clear()
         self._seen_symbols.clear()
         url = self.build_ws_url()
-        self._ws = await websockets.connect(url, ping_interval=20, ping_timeout=20)
+        self._ws = await websockets.connect(url, ping_interval=None, ping_timeout=None)
+        self._last_rx_monotonic_ms = time.monotonic_ns() // 1_000_000
+        self._healthy = True
+        self._unhealthy_reason = None
+        self._latency_updated_ms = time.time_ns() // 1_000_000
         logger.info("Connected to Binance WebSocket: {}", url)
 
         if self._stream_type != "depth20" and len(self._streams) > 1:
@@ -328,6 +420,15 @@ class BinanceFeed(ExchangeFeed):
                 last_refresh_check_ms = time.monotonic_ns() // 1_000_000
 
                 while self._running:
+                    if self._ping_task is not None and self._ping_task.done():
+                        exc = self._ping_task.exception()
+                        if exc is not None:
+                            raise OSError(f"Binance RTT probe failed: {exc}") from exc
+                        if not self._healthy:
+                            raise TimeoutError(
+                                f"Binance WebSocket unhealthy ({self._unhealthy_reason}); reconnecting"
+                            )
+
                     try:
                         raw_message = await asyncio.wait_for(
                             self._ws.recv(),
@@ -335,12 +436,19 @@ class BinanceFeed(ExchangeFeed):
                         )
                     except TimeoutError:
                         now_mono_ms = time.monotonic_ns() // 1_000_000
+                        silence_ms = now_mono_ms - self._last_rx_monotonic_ms
+                        if silence_ms > self._liveness_timeout_ms:
+                            self._mark_unhealthy(f"ws_silent({silence_ms}ms)")
+                            raise TimeoutError(
+                                f"Binance WebSocket silent for {silence_ms}ms; reconnecting"
+                            )
                         last_refresh_check_ms = now_mono_ms
                         for refresh_quote in self._build_refresh_quotes(now_mono_ms):
                             yield refresh_quote
                         continue
 
                     now_mono_ms = time.monotonic_ns() // 1_000_000
+                    self._last_rx_monotonic_ms = now_mono_ms
                     try:
                         quote = self.parse_message(raw_message)
                     except Exception as exc:
@@ -354,9 +462,17 @@ class BinanceFeed(ExchangeFeed):
                         local_ts_ms = time.time_ns() // 1_000_000
                         if self._last_quote_had_server_ts:
                             feed_delay = local_ts_ms - quote.timestamp_ms
-                            if 0 <= feed_delay <= 10_000:
+                            if 0 <= feed_delay <= 60_000:
                                 self._last_feed_delay_ms = feed_delay
                                 self._latency_updated_ms = local_ts_ms
+                                if feed_delay > self._max_ws_rtt_ms:
+                                    reason = f"feed_delay_exceeded({feed_delay}ms>{self._max_ws_rtt_ms}ms)"
+                                    self._mark_unhealthy(reason)
+                                    raise TimeoutError(
+                                        f"Binance feed lag {feed_delay}ms exceeded max {self._max_ws_rtt_ms}ms"
+                                    )
+                        if not self._healthy:
+                            continue
                         live_quote = quote.model_copy(update={"timestamp_ms": local_ts_ms})
                         if live_quote.symbol in self._last_orderbooks:
                             self._last_orderbooks[live_quote.symbol] = self._last_orderbooks[
@@ -383,17 +499,22 @@ class BinanceFeed(ExchangeFeed):
                             yield refresh_quote
 
             except asyncio.CancelledError:
+                self._mark_unhealthy("cancelled")
                 logger.info("BinanceFeed stream cancelled")
                 raise
             except (WebSocketException, OSError, TimeoutError) as exc:
                 if not self._running:
                     break
+                if self._healthy:
+                    self._mark_unhealthy(f"disconnected({type(exc).__name__})")
                 logger.warning(
                     "Binance WebSocket error: {}. Reconnecting in {}s...",
                     exc,
                     backoff_s,
                 )
             finally:
+                if not self._running:
+                    self._mark_unhealthy("stopped")
                 await self._cleanup_connection()
 
             if self._running:

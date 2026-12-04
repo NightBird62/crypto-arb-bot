@@ -86,15 +86,17 @@ class TradeCooldownTracker:
         if self._pair_cooldown_ms > 0 and elapsed_ms < self._pair_cooldown_ms:
             return True
 
-        same_route_and_prices = (
+        same_route_and_standing_leg = (
             last_ok.buy_exchange == signal.buy_exchange
             and last_ok.sell_exchange == signal.sell_exchange
-            and last_ok.buy_price == signal.buy_price
-            and last_ok.sell_price == signal.sell_price
+            and (
+                last_ok.buy_price == signal.buy_price
+                or last_ok.sell_price == signal.sell_price
+            )
         )
         if (
             self._same_quote_cooldown_ms > 0
-            and same_route_and_prices
+            and same_route_and_standing_leg
             and elapsed_ms < self._same_quote_cooldown_ms
         ):
             return True
@@ -435,16 +437,30 @@ async def _finalize_execution_result(
     risk_manager: RiskManager,
     repository: TradeRepository,
     cooldown_tracker: TradeCooldownTracker | None,
+    market_state: MarketState | None = None,
     buy_latency_ms: int | None = None,
     sell_latency_ms: int | None = None,
 ) -> ExecutionResult:
-    """Persist ExecutionResult and update RiskManager/cooldown state."""
+    """Persist ExecutionResult and update RiskManager/cooldown/book state."""
     await repository.save_trade(result)
 
     if result.success:
         risk_manager.record_trade(result.timestamp_ms)
         if cooldown_tracker is not None:
             cooldown_tracker.record_success(original_signal, result.timestamp_ms)
+        if market_state is not None and result.volume > Decimal("0"):
+            market_state.consume_liquidity(
+                result.buy_exchange,
+                original_signal.pair,
+                "buy",
+                result.volume,
+            )
+            market_state.consume_liquidity(
+                result.sell_exchange,
+                original_signal.pair,
+                "sell",
+                result.volume,
+            )
         latency_tag = (
             f" | lat_ms={buy_latency_ms}/{sell_latency_ms}"
             if buy_latency_ms is not None and sell_latency_ms is not None
@@ -478,6 +494,29 @@ async def _finalize_execution_result(
     return result
 
 
+def _check_route_feeds_ready(
+    signal: TradeSignal,
+    *,
+    latency_model: LatencyModel | None,
+    require_live_telemetry: bool,
+    max_ws_rtt_ms: int | None,
+    now_ms: int,
+) -> tuple[bool, str | None]:
+    """Verify both buy and sell exchange feeds are healthy and within RTT limits."""
+    if latency_model is None:
+        return True, None
+    for ex in (signal.buy_exchange, signal.sell_exchange):
+        ready, reason = latency_model.is_exchange_ready(
+            ex,
+            now_ms=now_ms,
+            require_live_telemetry=require_live_telemetry,
+            max_rtt_ms=max_ws_rtt_ms,
+        )
+        if not ready:
+            return False, reason
+    return True, None
+
+
 async def process_quote(
     quote: Quote,
     market_state: MarketState,
@@ -491,6 +530,9 @@ async def process_quote(
     rules_registry: ExchangeRulesRegistry | None = None,
     require_open_transfers: bool = False,
     require_known_wallets: bool = False,
+    latency_model: LatencyModel | None = None,
+    require_live_feed_health: bool = False,
+    max_ws_rtt_ms: int | None = None,
 ) -> ExecutionResult | None:
     """Execute or schedule the processing pipeline for a single incoming market quote."""
     market_state.update_quote(quote)
@@ -506,6 +548,25 @@ async def process_quote(
         return None
 
     if cooldown_tracker is not None and cooldown_tracker.is_in_cooldown(trade_signal, now_ms):
+        return None
+
+    feeds_ok, feed_reason = _check_route_feeds_ready(
+        trade_signal,
+        latency_model=latency_model,
+        require_live_telemetry=require_live_feed_health,
+        max_ws_rtt_ms=max_ws_rtt_ms,
+        now_ms=now_ms,
+    )
+    if not feeds_ok:
+        if cooldown_tracker is not None:
+            cooldown_tracker.record_failure(trade_signal, now_ms)
+        logger.warning(
+            "TradeSignal blocked (exchange feed unhealthy/stale) | pair={} | route={}->{} | reason={}",
+            trade_signal.pair,
+            trade_signal.buy_exchange,
+            trade_signal.sell_exchange,
+            feed_reason,
+        )
         return None
 
     enforce_transfers = require_open_transfers and getattr(
@@ -579,6 +640,7 @@ async def process_quote(
         risk_manager=risk_manager,
         repository=repository,
         cooldown_tracker=cooldown_tracker,
+        market_state=market_state,
     )
 
 
@@ -639,7 +701,8 @@ async def run_engine(
     )
 
     sim_cfg: dict[str, Any] = dict(config.get("simulation", {}))
-    telemetry_sync_interval_ms = int(sim_cfg.get("telemetry_sync_interval_ms", 5000))
+    telemetry_sync_interval_ms = int(sim_cfg.get("telemetry_sync_interval_ms", 1000))
+    max_ws_rtt_ms = max(100, int(sim_cfg.get("max_ws_rtt_ms", 1500)))
     abort_if_unprofitable_on_arrival = bool(
         sim_cfg.get("abort_if_unprofitable_on_arrival", False)
     )
@@ -691,6 +754,11 @@ async def run_engine(
         simulation_enabled
         and bool(sim_cfg.get("rest_metadata_sync", True))
         and callable(fetch_wallets_fn)
+    )
+    expect_live_feed_health = (
+        simulation_enabled
+        and bool(sim_cfg.get("require_healthy_feeds", True))
+        and callable(fetch_latencies_fn)
     )
 
     owns_repo = repository is None
@@ -792,9 +860,9 @@ async def run_engine(
 
     def _apply_reloaded_config(reloaded: dict[str, Any]) -> None:
         nonlocal min_spread_pct, max_quote_age_ms, max_trades_per_min, trade_size_usdt
-        nonlocal telemetry_sync_interval_ms, abort_if_unprofitable_on_arrival
+        nonlocal telemetry_sync_interval_ms, max_ws_rtt_ms, abort_if_unprofitable_on_arrival
         nonlocal enforce_wallet_transfer_checks, effective_require_open_transfers
-        nonlocal expect_live_wallet_metadata
+        nonlocal expect_live_wallet_metadata, expect_live_feed_health
 
         new_mode = str(reloaded.get("mode", "shadow")).lower()
         if new_mode != "shadow":
@@ -816,7 +884,8 @@ async def run_engine(
             r_cfg.get("default_trade_size_usdt", "50.0"),
             "risk.default_trade_size_usdt",
         )
-        telemetry_sync_interval_ms = int(s_cfg.get("telemetry_sync_interval_ms", 5000))
+        telemetry_sync_interval_ms = int(s_cfg.get("telemetry_sync_interval_ms", 1000))
+        max_ws_rtt_ms = max(100, int(s_cfg.get("max_ws_rtt_ms", 1500)))
         abort_if_unprofitable_on_arrival = bool(
             s_cfg.get("abort_if_unprofitable_on_arrival", False)
         )
@@ -838,6 +907,11 @@ async def run_engine(
             simulation_enabled
             and bool(s_cfg.get("rest_metadata_sync", True))
             and callable(fetch_wallets_fn)
+        )
+        expect_live_feed_health = (
+            simulation_enabled
+            and bool(s_cfg.get("require_healthy_feeds", True))
+            and callable(fetch_latencies_fn)
         )
 
         risk_manager.update_parameters(
@@ -1052,12 +1126,24 @@ async def run_engine(
                     feed_raw = metrics.get("feed_delay_ms")
                     rest_rtt_raw = metrics.get("rest_rtt_ms")
                     updated_raw = metrics.get("updated_at_ms")
+                    rest_updated_raw = metrics.get("rest_updated_at_ms")
+                    healthy_raw = metrics.get("healthy")
+                    unhealthy_reason_raw = metrics.get("unhealthy_reason")
                     latency_model.record_measurement(
                         ex_name,
                         network_rtt_ms=int(rtt_raw) if rtt_raw is not None else None,
                         feed_delay_ms=int(feed_raw) if feed_raw is not None else None,
                         rest_rtt_ms=int(rest_rtt_raw) if rest_rtt_raw is not None else None,
                         timestamp_ms=int(updated_raw) if updated_raw is not None else now_ms,
+                        rest_timestamp_ms=(
+                            int(rest_updated_raw) if rest_updated_raw is not None else None
+                        ),
+                        healthy=bool(healthy_raw) if healthy_raw is not None else None,
+                        unhealthy_reason=(
+                            str(unhealthy_reason_raw)
+                            if unhealthy_reason_raw is not None
+                            else None
+                        ),
                     )
             except Exception as exc:
                 logger.debug("Redis latency telemetry sync skipped: {}", exc)
@@ -1081,6 +1167,43 @@ async def run_engine(
     async def _settle_single_order(settled: SettledArbitrageOrder) -> ExecutionResult | None:
         nonlocal cumulative_net_pnl_usdt
         eff_signal = settled.effective_signal
+
+        feeds_ok, feed_reason = _check_route_feeds_ready(
+            eff_signal,
+            latency_model=latency_model,
+            require_live_telemetry=expect_live_feed_health,
+            max_ws_rtt_ms=max_ws_rtt_ms,
+            now_ms=settled.settled_at_ms,
+        )
+        if not feeds_ok:
+            cooldown_tracker.record_failure(settled.original_signal, settled.settled_at_ms)
+            logger.warning(
+                "In-flight TradeSignal aborted (exchange feed unhealthy) | id={} | pair={} | route={}->{} | reason={}",
+                settled.order_id,
+                eff_signal.pair,
+                eff_signal.buy_exchange,
+                eff_signal.sell_exchange,
+                feed_reason,
+            )
+            return None
+
+        for leg_label, leg_quote in (("buy", settled.buy_quote), ("sell", settled.sell_quote)):
+            if leg_quote is None or (settled.settled_at_ms - leg_quote.timestamp_ms) > max_quote_age_ms:
+                age_info = (
+                    f"age_ms={settled.settled_at_ms - leg_quote.timestamp_ms}"
+                    if leg_quote is not None
+                    else "missing_quote"
+                )
+                cooldown_tracker.record_failure(settled.original_signal, settled.settled_at_ms)
+                logger.warning(
+                    "In-flight TradeSignal aborted (stale {} quote on arrival: {} > {}ms) | id={} | pair={}",
+                    leg_label,
+                    age_info,
+                    max_quote_age_ms,
+                    settled.order_id,
+                    eff_signal.pair,
+                )
+                return None
         if effective_require_open_transfers and rules_registry is not None:
             transferable, block_reason = rules_registry.is_pair_transferable(
                 pair=eff_signal.pair,
@@ -1150,6 +1273,7 @@ async def run_engine(
             risk_manager=risk_manager,
             repository=repo,
             cooldown_tracker=cooldown_tracker,
+            market_state=market_state,
             buy_latency_ms=settled.buy_latency_ms,
             sell_latency_ms=settled.sell_latency_ms,
         )
@@ -1290,6 +1414,9 @@ async def run_engine(
                         rules_registry=rules_registry,
                         require_open_transfers=effective_require_open_transfers,
                         require_known_wallets=expect_live_wallet_metadata,
+                        latency_model=latency_model,
+                        require_live_feed_health=expect_live_feed_health,
+                        max_ws_rtt_ms=max_ws_rtt_ms,
                     )
                 )
                 await asyncio.shield(in_flight_trade)

@@ -1,8 +1,11 @@
 """In-memory market state and quote freshness verification."""
 
+from decimal import Decimal
 import time
 
-from arb_bot.core.models import OrderBookSnapshot, Quote
+from arb_bot.core.models import OrderBookLevel, OrderBookSnapshot, Quote
+
+ZERO = Decimal("0")
 
 
 class MarketState:
@@ -44,6 +47,66 @@ class MarketState:
     def get_pair_quotes(self, symbol: str) -> dict[str, Quote]:
         """Retrieve all exchange quotes currently stored for a trading pair."""
         return dict(self._quotes.get(symbol, {}))
+
+    def consume_liquidity(
+        self,
+        exchange: str,
+        symbol: str,
+        side: str,
+        volume: Decimal,
+    ) -> None:
+        """Subtract simulated filled `volume` from local L2 orderbook and BBO quote."""
+        if volume <= ZERO or side not in {"buy", "sell"}:
+            return
+
+        book = self._orderbooks.get(symbol, {}).get(exchange)
+        new_top_price: Decimal | None = None
+        new_top_vol: Decimal | None = None
+
+        if book is not None:
+            raw_levels = book.asks if side == "buy" else book.bids
+            remaining = volume
+            updated_levels: list[OrderBookLevel] = []
+            for px, vol in raw_levels:
+                if remaining > ZERO:
+                    if vol <= remaining:
+                        remaining -= vol
+                        continue
+                    updated_levels.append((px, vol - remaining))
+                    remaining = ZERO
+                else:
+                    updated_levels.append((px, vol))
+
+            new_book = (
+                book.model_copy(update={"asks": updated_levels})
+                if side == "buy"
+                else book.model_copy(update={"bids": updated_levels})
+            )
+            self._orderbooks.setdefault(symbol, {})[exchange] = new_book
+            if updated_levels:
+                new_top_price, new_top_vol = updated_levels[0]
+            else:
+                new_top_price, new_top_vol = ZERO, ZERO
+
+        quote = self._quotes.get(symbol, {}).get(exchange)
+        if quote is not None:
+            if side == "buy":
+                if new_top_price is not None and new_top_vol is not None:
+                    updated_quote = quote.model_copy(
+                        update={"ask_price": new_top_price, "ask_volume": new_top_vol}
+                    )
+                else:
+                    rem_vol = max(ZERO, quote.ask_volume - volume)
+                    updated_quote = quote.model_copy(update={"ask_volume": rem_vol})
+            else:
+                if new_top_price is not None and new_top_vol is not None:
+                    updated_quote = quote.model_copy(
+                        update={"bid_price": new_top_price, "bid_volume": new_top_vol}
+                    )
+                else:
+                    rem_vol = max(ZERO, quote.bid_volume - volume)
+                    updated_quote = quote.model_copy(update={"bid_volume": rem_vol})
+            self._quotes.setdefault(symbol, {})[exchange] = updated_quote
 
     @staticmethod
     def is_quote_fresh(quote: Quote, max_age_ms: int) -> bool:

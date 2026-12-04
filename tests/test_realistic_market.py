@@ -757,3 +757,309 @@ async def test_sighup_reloads_config_and_blocks_suspended_pairs_without_db_spam(
     assert len(saved) == 1
     assert saved[0].signal_id.startswith("SOL/USDT:")
     assert saved[0].success is True
+
+
+def test_feeds_disable_fake_refresh_by_default_and_validate_orderbook_integrity() -> None:
+    import time
+    from arb_bot.adapters.exchanges.binance import BinanceFeed
+    from arb_bot.adapters.exchanges.bybit import BybitFeed
+    from arb_bot.services.ingestor import build_feeds, load_config
+
+    cfg = load_config("config/config.yaml")
+    feeds = build_feeds(cfg)
+    binance_feed = next(f for f in feeds if isinstance(f, BinanceFeed))
+    bybit_feed = next(f for f in feeds if isinstance(f, BybitFeed))
+    assert binance_feed._quote_refresh_interval_ms == 0
+    assert bybit_feed._quote_refresh_interval_ms == 0
+
+    # Crossed Binance depth20 & bookTicker rejected
+    crossed_l2 = json.dumps(
+        {
+            "stream": "zenusdt@depth20@100ms",
+            "data": {
+                "bids": [["3.901", "10.0"]],
+                "asks": [["3.880", "10.0"]],
+            },
+        }
+    )
+    assert binance_feed.parse_message(crossed_l2) is None
+    assert binance_feed.get_latest_orderbook("ZEN/USDT") is None
+
+    crossed_bbo = json.dumps(
+        {"s": "ZENUSDT", "b": "3.900", "B": "5", "a": "3.890", "A": "5"}
+    )
+    assert binance_feed.parse_message(crossed_bbo) is None
+
+    # Bybit L2: delta before snapshot ignored; non-monotonic u ignored; crossed book trips breaker
+    bybit_l2 = BybitFeed(pairs=["ZEN/USDT"], topic_type="orderbook.50", max_ws_rtt_ms=1000)
+    orphan_delta = json.dumps(
+        {
+            "topic": "orderbook.50.ZENUSDT",
+            "type": "delta",
+            "ts": 1_730_000_000_000,
+            "data": {"s": "ZENUSDT", "u": 10, "b": [["3.88", "5"]], "a": [["3.89", "5"]]},
+        }
+    )
+    assert bybit_l2.parse_message(orphan_delta) is None
+
+    valid_snap = json.dumps(
+        {
+            "topic": "orderbook.50.ZENUSDT",
+            "type": "snapshot",
+            "ts": 1_730_000_000_100,
+            "data": {"s": "ZENUSDT", "u": 10, "b": [["3.88", "5"]], "a": [["3.89", "5"]]},
+        }
+    )
+    assert bybit_l2.parse_message(valid_snap) is not None
+
+    stale_u_delta = json.dumps(
+        {
+            "topic": "orderbook.50.ZENUSDT",
+            "type": "delta",
+            "ts": 1_730_000_000_200,
+            "data": {"s": "ZENUSDT", "u": 10, "b": [["3.885", "5"]], "a": []},
+        }
+    )
+    assert bybit_l2.parse_message(stale_u_delta) is None
+
+    crossed_delta = json.dumps(
+        {
+            "topic": "orderbook.50.ZENUSDT",
+            "type": "delta",
+            "ts": 1_730_000_000_300,
+            "data": {"s": "ZENUSDT", "u": 11, "b": [["3.90", "5"]], "a": []},
+        }
+    )
+    assert bybit_l2.parse_message(crossed_delta) is None
+    assert bybit_l2.is_healthy is False
+    assert bybit_l2.get_latest_orderbook("ZEN/USDT") is None
+
+    # High pong RTT (> max_ws_rtt_ms) trips circuit breaker
+    bybit_l2._healthy = True
+    bybit_l2._last_ping_sent_mono_ms = (time.monotonic_ns() // 1_000_000) - 2500
+    assert bybit_l2.parse_message(json.dumps({"op": "pong", "ret_msg": "pong"})) is None
+    assert bybit_l2.is_healthy is False
+    metrics = bybit_l2.get_latency_metrics()
+    assert metrics is not None and metrics["healthy"] is False
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_liquidity_consumption_and_standing_leg_cooldown() -> None:
+    import time
+    from arb_bot.adapters.storage.sqlite_repo import SqliteRepository
+    from arb_bot.core.market_state import MarketState
+    from arb_bot.core.risk import RiskManager
+    from arb_bot.core.strategy import ArbitrageStrategy
+    from arb_bot.services.engine import TradeCooldownTracker, process_quote
+
+    now_ms = int(time.time() * 1000)
+    latency = HybridLatencyModel(
+        profiles={"binance": ExchangeLatencyProfile(base_network_rtt_ms=280)},
+        telemetry_ttl_ms=5000,
+        seed=7,
+    )
+
+    # 1. Missing WS telemetry fails closed when require_live_telemetry=True,
+    #    even if HTTP REST probe succeeded while WS is stalled!
+    latency.record_measurement(
+        "binance",
+        rest_rtt_ms=260,
+        timestamp_ms=0,
+        rest_timestamp_ms=now_ms,
+    )
+    ok_ws, reason_ws = latency.is_exchange_ready(
+        "binance",
+        now_ms=now_ms,
+        require_live_telemetry=True,
+        max_rtt_ms=1500,
+    )
+    assert ok_ws is False
+    assert "missing or stale" in (reason_ws or "")
+
+    # 2. High WS RTT (> 1500ms) or explicit healthy=False blocks route
+    latency.record_measurement(
+        "binance",
+        network_rtt_ms=5260,
+        timestamp_ms=now_ms,
+        healthy=True,
+    )
+    ok_rtt, reason_rtt = latency.is_exchange_ready(
+        "binance",
+        now_ms=now_ms,
+        require_live_telemetry=True,
+        max_rtt_ms=1500,
+    )
+    assert ok_rtt is False
+    assert "exceeds limit" in (reason_rtt or "")
+
+    latency.record_measurement(
+        "binance",
+        network_rtt_ms=280,
+        timestamp_ms=now_ms,
+        healthy=False,
+        unhealthy_reason="ws_ping_timeout",
+    )
+    ok_unhealthy, _ = latency.is_exchange_ready(
+        "binance",
+        now_ms=now_ms,
+        require_live_telemetry=True,
+        max_rtt_ms=1500,
+    )
+    assert ok_unhealthy is False
+
+    # 3. EWMA hysteresis keeps route blocked right after 5260ms spike; after clean reset
+    #    healthy telemetry allows first trade, depletes local L2 liquidity, and
+    #    standing-leg cooldown blocks farming frozen sell_price when only buy_price ticks!
+    latency.record_measurement("binance", network_rtt_ms=280, timestamp_ms=now_ms, healthy=True)
+    ok_hysteresis, _ = latency.is_exchange_ready(
+        "binance",
+        now_ms=now_ms,
+        require_live_telemetry=True,
+        max_rtt_ms=1500,
+    )
+    assert ok_hysteresis is False  # EWMA still > 1500ms immediately after 5260ms spike
+
+    latency.reset()
+    latency.record_measurement("binance", network_rtt_ms=280, timestamp_ms=now_ms, healthy=True)
+    latency.record_measurement("bybit", network_rtt_ms=260, timestamp_ms=now_ms, healthy=True)
+
+    state = MarketState()
+    strategy = ArbitrageStrategy(
+        min_spread_pct=Decimal("0.05"),
+        max_quote_age_ms=2000,
+        trade_size_usdt=Decimal("25.0"),
+        default_taker_fee=Decimal("0.001"),
+    )
+    risk = RiskManager(
+        min_spread_pct=Decimal("0.05"),
+        max_trades_per_min=10,
+        trade_size_usdt=Decimal("25.0"),
+    )
+    cooldown = TradeCooldownTracker(pair_cooldown_ms=1000, same_quote_cooldown_ms=30_000)
+    executor = PaperExecutor(
+        trade_size_usdt=Decimal("25.0"),
+        initial_usdt_balance=Decimal("1000"),
+        initial_crypto_value_usdt=Decimal("250"),
+        fill_model=RealOrderBookFillModel(),
+    )
+
+    bybit_book = OrderBookSnapshot(
+        exchange="bybit",
+        symbol="ZEN/USDT",
+        bids=[(Decimal("3.870"), Decimal("20"))],
+        asks=[(Decimal("3.876"), Decimal("20"))],
+        timestamp_ms=now_ms,
+    )
+    binance_book = OrderBookSnapshot(
+        exchange="binance",
+        symbol="ZEN/USDT",
+        bids=[(Decimal("3.901"), Decimal("6.50")), (Decimal("3.875"), Decimal("50"))],
+        asks=[(Decimal("3.905"), Decimal("20"))],
+        timestamp_ms=now_ms,
+    )
+
+    async with SqliteRepository(db_path=":memory:") as repo:
+        await process_quote(
+            Quote(
+                exchange="bybit",
+                symbol="ZEN/USDT",
+                bid_price=Decimal("3.870"),
+                bid_volume=Decimal("20"),
+                ask_price=Decimal("3.876"),
+                ask_volume=Decimal("20"),
+                timestamp_ms=now_ms,
+            ),
+            state,
+            strategy,
+            risk,
+            executor,
+            repo,
+            cooldown_tracker=cooldown,
+            orderbook=bybit_book,
+            latency_model=latency,
+            require_live_feed_health=True,
+            max_ws_rtt_ms=1500,
+        )
+        res1 = await process_quote(
+            Quote(
+                exchange="binance",
+                symbol="ZEN/USDT",
+                bid_price=Decimal("3.901"),
+                bid_volume=Decimal("6.50"),
+                ask_price=Decimal("3.905"),
+                ask_volume=Decimal("20"),
+                timestamp_ms=now_ms,
+            ),
+            state,
+            strategy,
+            risk,
+            executor,
+            repo,
+            cooldown_tracker=cooldown,
+            orderbook=binance_book,
+            latency_model=latency,
+            require_live_feed_health=True,
+            max_ws_rtt_ms=1500,
+        )
+        assert res1 is not None and res1.success is True
+
+        # Local Binance bid liquidity @ 3.901 was consumed from 6.50 down to ~0.05 ZEN!
+        updated_bin_book = state.get_orderbook("ZEN/USDT", "binance")
+        assert updated_bin_book is not None
+        assert updated_bin_book.bids[0][1] < Decimal("0.10")
+
+        # Even if Binance book were re-emitted unchanged at 3.901 while Bybit ticked to 3.873,
+        # standing-leg cooldown blocks repeating the same 3.901 sell leg within 30s!
+        state.update_orderbook(binance_book.model_copy(update={"timestamp_ms": now_ms + 1500}))
+        state.update_quote(
+            Quote(
+                exchange="binance",
+                symbol="ZEN/USDT",
+                bid_price=Decimal("3.901"),
+                bid_volume=Decimal("20"),
+                ask_price=Decimal("3.905"),
+                ask_volume=Decimal("20"),
+                timestamp_ms=now_ms + 1500,
+            )
+        )
+        bybit_ticked = Quote(
+            exchange="bybit",
+            symbol="ZEN/USDT",
+            bid_price=Decimal("3.868"),
+            bid_volume=Decimal("20"),
+            ask_price=Decimal("3.873"),
+            ask_volume=Decimal("20"),
+            timestamp_ms=now_ms + 1500,
+        )
+        assert cooldown.is_in_cooldown(
+            TradeSignal(
+                pair="ZEN/USDT",
+                buy_exchange="bybit",
+                sell_exchange="binance",
+                buy_price=Decimal("3.873"),
+                sell_price=Decimal("3.901"),
+                spread_net_pct=Decimal("0.52"),
+                estimated_profit_usdt=Decimal("0.13"),
+                timestamp_ms=now_ms + 1500,
+            ),
+            now_ms=now_ms + 1500,
+        ) is True
+        res2 = await process_quote(
+            bybit_ticked,
+            state,
+            strategy,
+            risk,
+            executor,
+            repo,
+            cooldown_tracker=cooldown,
+            orderbook=bybit_book.model_copy(
+                update={
+                    "asks": [(Decimal("3.873"), Decimal("20"))],
+                    "timestamp_ms": now_ms + 1500,
+                }
+            ),
+            latency_model=latency,
+            require_live_feed_health=True,
+            max_ws_rtt_ms=1500,
+        )
+        assert res2 is None
