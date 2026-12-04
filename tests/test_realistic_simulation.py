@@ -306,6 +306,7 @@ async def test_run_engine_with_realistic_simulation_flushes_pending_orders(tmp_p
     config = load_config("config/config.yaml")
     db_file = tmp_path / "sim_engine.db"
     config["storage"] = {"db_path": str(db_file)}
+    config["risk"]["min_spread_pct"] = "0.05"
     config["simulation"]["exchanges"]["binance"]["base_network_rtt_ms"] = 20
     config["simulation"]["exchanges"]["binance"]["order_processing_ms"] = 10
     config["simulation"]["exchanges"]["binance"]["fallback_jitter_ms"] = 0

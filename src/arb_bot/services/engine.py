@@ -669,6 +669,12 @@ async def run_engine(
         "risk.min_spread_pct",
     )
     max_quote_age_ms = int(risk_cfg.get("max_quote_age_ms", 2000))
+    max_quote_skew_raw = risk_cfg.get("max_quote_skew_ms")
+    max_quote_skew_ms = int(max_quote_skew_raw) if max_quote_skew_raw is not None else None
+    min_depth_multiplier = _parse_config_decimal(
+        risk_cfg.get("min_depth_multiplier", "1"),
+        "risk.min_depth_multiplier",
+    )
     max_trades_per_min = int(risk_cfg.get("max_trades_per_min", 10))
     trade_size_usdt = _parse_config_decimal(
         risk_cfg.get("default_trade_size_usdt", "50.0"),
@@ -810,6 +816,8 @@ async def run_engine(
         default_taker_fee=default_taker_fee,
         taker_fees=exchange_fees,
         exchanges=exchanges,
+        max_quote_skew_ms=max_quote_skew_ms,
+        min_depth_multiplier=min_depth_multiplier,
     )
     risk_manager = RiskManager(
         min_spread_pct=min_spread_pct,
@@ -879,6 +887,12 @@ async def run_engine(
             "risk.min_spread_pct",
         )
         max_quote_age_ms = int(r_cfg.get("max_quote_age_ms", 2000))
+        new_skew_raw = r_cfg.get("max_quote_skew_ms")
+        new_max_quote_skew_ms = int(new_skew_raw) if new_skew_raw is not None else None
+        new_min_depth_multiplier = _parse_config_decimal(
+            r_cfg.get("min_depth_multiplier", "1"),
+            "risk.min_depth_multiplier",
+        )
         max_trades_per_min = int(r_cfg.get("max_trades_per_min", 10))
         trade_size_usdt = _parse_config_decimal(
             r_cfg.get("default_trade_size_usdt", "50.0"),
@@ -928,6 +942,8 @@ async def run_engine(
                 trade_size_usdt=trade_size_usdt,
                 default_taker_fee=new_default_fee,
                 taker_fees=new_ex_fees,
+                max_quote_skew_ms=new_max_quote_skew_ms,
+                min_depth_multiplier=new_min_depth_multiplier,
             )
         cooldown_tracker.update_intervals(
             pair_cooldown_ms=int(r_cfg.get("pair_cooldown_ms", 0)),

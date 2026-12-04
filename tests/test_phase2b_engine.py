@@ -269,6 +269,7 @@ async def test_engine_pipeline_and_graceful_shutdown(tmp_path: Path) -> None:
     config = load_config("config/config.yaml")
     db_file = tmp_path / "engine_trades.db"
     config["storage"] = {"db_path": str(db_file)}
+    config["risk"]["min_spread_pct"] = "0.05"
 
     bus = InMemoryBus()
     executor = PaperExecutor(trade_size_usdt=Decimal("50.0"))

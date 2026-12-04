@@ -38,14 +38,23 @@ class ArbitrageStrategy:
         default_taker_fee: Decimal | str = Decimal("0.001"),
         taker_fees: Mapping[str, Decimal | str] | None = None,
         exchanges: Sequence[str] = ("binance", "bybit"),
+        max_quote_skew_ms: int | None = None,
+        min_depth_multiplier: Decimal | str = Decimal("1"),
     ) -> None:
         if len(exchanges) < 2:
             raise ValueError("ArbitrageStrategy requires at least two exchanges.")
         if max_quote_age_ms < 0:
             raise ValueError("max_quote_age_ms must be non-negative.")
+        if max_quote_skew_ms is not None and max_quote_skew_ms < 0:
+            raise ValueError("max_quote_skew_ms must be non-negative.")
 
         self._min_spread_pct = _to_strict_decimal(min_spread_pct, "min_spread_pct")
         self._max_quote_age_ms = max_quote_age_ms
+        self._max_quote_skew_ms = max_quote_skew_ms
+        self._min_depth_multiplier = _to_strict_decimal(
+            min_depth_multiplier,
+            "min_depth_multiplier",
+        )
         self._trade_size_usdt = _to_strict_decimal(trade_size_usdt, "trade_size_usdt")
         self._default_taker_fee = _to_strict_decimal(default_taker_fee, "default_taker_fee")
 
@@ -53,6 +62,8 @@ class ArbitrageStrategy:
             raise ValueError("trade_size_usdt must be positive.")
         if self._default_taker_fee < ZERO:
             raise ValueError("default_taker_fee must be non-negative.")
+        if self._min_depth_multiplier < Decimal("1"):
+            raise ValueError("min_depth_multiplier must be at least 1.")
 
         self._taker_fees: dict[str, Decimal] = {}
         if taker_fees is not None:
@@ -80,12 +91,23 @@ class ArbitrageStrategy:
         trade_size_usdt: Decimal | str | None = None,
         default_taker_fee: Decimal | str | None = None,
         taker_fees: Mapping[str, Decimal | str] | None = None,
+        max_quote_skew_ms: int | None = None,
+        min_depth_multiplier: Decimal | str | None = None,
     ) -> None:
         """Dynamically update strategy parameters during live configuration reload."""
         if max_quote_age_ms is not None:
             if max_quote_age_ms < 0:
                 raise ValueError("max_quote_age_ms must be non-negative.")
             self._max_quote_age_ms = max_quote_age_ms
+        if max_quote_skew_ms is not None:
+            if max_quote_skew_ms < 0:
+                raise ValueError("max_quote_skew_ms must be non-negative.")
+            self._max_quote_skew_ms = max_quote_skew_ms
+        if min_depth_multiplier is not None:
+            parsed_mult = _to_strict_decimal(min_depth_multiplier, "min_depth_multiplier")
+            if parsed_mult < Decimal("1"):
+                raise ValueError("min_depth_multiplier must be at least 1.")
+            self._min_depth_multiplier = parsed_mult
         if min_spread_pct is not None:
             self._min_spread_pct = _to_strict_decimal(min_spread_pct, "min_spread_pct")
         if trade_size_usdt is not None:
@@ -205,11 +227,25 @@ class ArbitrageStrategy:
                 if sell_quote.bid_price <= ZERO or sell_quote.bid_volume <= ZERO:
                     continue
 
+                if self._max_quote_skew_ms is not None:
+                    skew_ms = abs(buy_quote.timestamp_ms - sell_quote.timestamp_ms)
+                    if skew_ms > self._max_quote_skew_ms:
+                        logger.debug(
+                            "Skipping route {}->{} on {} due to quote timestamp skew ({}ms > {}ms)",
+                            buy_exchange,
+                            sell_exchange,
+                            pair,
+                            skew_ms,
+                            self._max_quote_skew_ms,
+                        )
+                        continue
+
                 fee_buy = self.get_taker_fee(buy_exchange)
                 fee_sell = self.get_taker_fee(sell_exchange)
 
                 now_eval_ms = int(time.time() * 1000)
                 target_vol = self._trade_size_usdt / buy_quote.ask_price
+                required_depth_vol = target_vol * self._min_depth_multiplier
 
                 eff_ask_vwap = buy_quote.ask_price
                 worst_ask_px = buy_quote.ask_price
@@ -233,7 +269,25 @@ class ArbitrageStrategy:
                         )
                         continue
                     eff_ask_vwap, worst_ask_px = walked_buy
+                    if self._min_depth_multiplier > Decimal("1"):
+                        cushion_buy = self._walk_l2_levels(
+                            buy_book.asks,
+                            required_depth_vol,
+                            descending=False,
+                        )
+                        if cushion_buy is None:
+                            logger.debug(
+                                "Skipping route {}->{} on {} due to thin L2 ask cushion (need {}x vol={})",
+                                buy_exchange,
+                                sell_exchange,
+                                pair,
+                                self._min_depth_multiplier,
+                                required_depth_vol,
+                            )
+                            continue
+                        _, worst_ask_px = cushion_buy
                     target_vol = self._trade_size_usdt / eff_ask_vwap
+                    required_depth_vol = target_vol * self._min_depth_multiplier
 
                 eff_bid_vwap = sell_quote.bid_price
                 worst_bid_px = sell_quote.bid_price
@@ -257,6 +311,23 @@ class ArbitrageStrategy:
                         )
                         continue
                     eff_bid_vwap, worst_bid_px = walked_sell
+                    if self._min_depth_multiplier > Decimal("1"):
+                        cushion_sell = self._walk_l2_levels(
+                            sell_book.bids,
+                            required_depth_vol,
+                            descending=True,
+                        )
+                        if cushion_sell is None:
+                            logger.debug(
+                                "Skipping route {}->{} on {} due to thin L2 bid cushion (need {}x vol={})",
+                                buy_exchange,
+                                sell_exchange,
+                                pair,
+                                self._min_depth_multiplier,
+                                required_depth_vol,
+                            )
+                            continue
+                        _, worst_bid_px = cushion_sell
 
                 net_spread = self.calculate_net_spread(
                     ask_a=eff_ask_vwap,

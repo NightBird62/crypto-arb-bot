@@ -336,3 +336,93 @@ async def test_process_quote_respects_enforce_wallet_transfer_checks(
         )
         assert allowed is not None
         assert allowed.success is True
+
+
+def test_strategy_rejects_excessive_inter_exchange_quote_skew(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject phantom spreads when one exchange quote lags behind the other beyond max_quote_skew_ms."""
+    fixed_now_s = 1_730_000_500.0
+    monkeypatch.setattr(time, "time", lambda: fixed_now_s)
+    now_ms = 1_730_000_500_000
+
+    state = MarketState()
+    # Both quotes are within max_quote_age_ms=2000, but 900ms apart (> max_quote_skew_ms=500)
+    state.update_quote(_make_quote("binance", "SOL/USDT", "99.90", "100.00", now_ms - 1000))
+    state.update_quote(_make_quote("bybit", "SOL/USDT", "100.50", "100.60", now_ms - 100))
+
+    strategy = ArbitrageStrategy(
+        min_spread_pct=Decimal("0.20"),
+        max_quote_age_ms=2000,
+        max_quote_skew_ms=500,
+        trade_size_usdt=Decimal("25.0"),
+        default_taker_fee=Decimal("0.001"),
+    )
+    assert strategy.evaluate(state, "SOL/USDT") is None
+
+    # Refresh binance quote within 200ms skew -> signal is accepted
+    state.update_quote(_make_quote("binance", "SOL/USDT", "99.90", "100.00", now_ms - 300))
+    signal = strategy.evaluate(state, "SOL/USDT")
+    assert signal is not None
+    assert signal.buy_exchange == "binance"
+    assert signal.sell_exchange == "bybit"
+
+
+def test_strategy_enforces_min_depth_multiplier_l2_cushion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Require L2 book depth to cover min_depth_multiplier * target_vol at profitable prices."""
+    from arb_bot.core.models import OrderBookSnapshot
+
+    fixed_now_s = 1_730_000_600.0
+    monkeypatch.setattr(time, "time", lambda: fixed_now_s)
+    now_ms = 1_730_000_600_000
+
+    state = MarketState()
+    # Trade size = 25 USDT @ 100.00 => target_vol = 0.25 SOL; 2x cushion => 0.50 SOL
+    state.update_quote(_make_quote("binance", "SOL/USDT", "99.95", "100.00", now_ms))
+    state.update_quote(_make_quote("bybit", "SOL/USDT", "100.50", "100.55", now_ms))
+
+    # Thin L2 book: only 0.30 SOL available (enough for 1x, NOT enough for 2x)
+    state.update_orderbook(
+        OrderBookSnapshot(
+            exchange="binance",
+            symbol="SOL/USDT",
+            bids=((Decimal("99.95"), Decimal("10")),),
+            asks=((Decimal("100.00"), Decimal("0.30")),),
+            timestamp_ms=now_ms,
+        )
+    )
+    state.update_orderbook(
+        OrderBookSnapshot(
+            exchange="bybit",
+            symbol="SOL/USDT",
+            bids=((Decimal("100.50"), Decimal("10")),),
+            asks=((Decimal("100.55"), Decimal("10")),),
+            timestamp_ms=now_ms,
+        )
+    )
+
+    strategy = ArbitrageStrategy(
+        min_spread_pct=Decimal("0.20"),
+        max_quote_age_ms=2000,
+        min_depth_multiplier=Decimal("2.0"),
+        trade_size_usdt=Decimal("25.0"),
+        default_taker_fee=Decimal("0.001"),
+    )
+    assert strategy.evaluate(state, "SOL/USDT") is None
+
+    # Sufficient L2 cushion (0.60 SOL >= 0.50 SOL) -> signal is accepted
+    state.update_orderbook(
+        OrderBookSnapshot(
+            exchange="binance",
+            symbol="SOL/USDT",
+            bids=((Decimal("99.95"), Decimal("10")),),
+            asks=((Decimal("100.00"), Decimal("0.60")),),
+            timestamp_ms=now_ms,
+        )
+    )
+    signal = strategy.evaluate(state, "SOL/USDT")
+    assert signal is not None
+    assert signal.buy_exchange == "binance"
+    assert signal.sell_exchange == "bybit"

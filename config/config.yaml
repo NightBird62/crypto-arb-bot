@@ -36,8 +36,10 @@ pairs:
   - "PEPE/USDT"
 
 risk:
-  min_spread_pct: "0.05"
+  min_spread_pct: "0.20"
   max_quote_age_ms: 2000
+  max_quote_skew_ms: 500
+  min_depth_multiplier: "2.0"
   max_trades_per_min: 10
   default_trade_size_usdt: "25.0"
   pair_cooldown_ms: 5000
@@ -63,7 +65,7 @@ simulation:
   rest_rtt_probe_interval_s: 15
   rest_simulation_enabled: true
   order_type: "limit_ioc"
-  ioc_slippage_bps: "5"
+  ioc_slippage_bps: "10"
   fee_currency_mode: "base_on_buy"
   block_on_suspended_transfers: true
   require_open_transfers: true
