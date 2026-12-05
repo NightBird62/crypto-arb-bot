@@ -72,8 +72,20 @@ def format_profit_report(summary: ProfitSummary) -> str:
         f"(successful={summary.successful_trades}, failed={summary.failed_trades})",
         f"Gross PnL (USDT)  : {summary.total_gross_pnl_usdt}",
         f"Total fees (USDT) : {summary.total_fees_usdt}",
+        f"Realized Arb PnL  : {summary.realized_arb_pnl_usdt} USDT",
+        f"Rebalance Fees    : {summary.rebalance_fees_usdt} USDT",
         f"Net PnL (USDT)    : {summary.total_net_pnl_usdt}",
     ]
+    if summary.latest_snapshot is not None:
+        snap = summary.latest_snapshot
+        lines.append(f"Unrealized MTM PnL: {snap.unrealized_inventory_pnl_usdt} USDT")
+        lines.append(
+            f"Net Total Equity  : {snap.total_equity_usdt} USDT "
+            f"(Initial: {snap.initial_equity_usdt} USDT)"
+        )
+    else:
+        lines.append("Unrealized MTM PnL: n/a (no MTM snapshot recorded)")
+        lines.append("Net Total Equity  : n/a")
     if summary.pnl_by_pair:
         lines.append("Net PnL by pair   :")
         for pair in sorted(summary.pnl_by_pair):

@@ -285,6 +285,96 @@ class DepthAwareSlippageFillModel(OrderBookFillModel):
 class RealOrderBookFillModel(OrderBookFillModel):
     """Walks live L2 OrderBookSnapshot levels with strict BBO-only fallback (no synthetic depth)."""
 
+    def __init__(
+        self,
+        *,
+        top_of_book_liquidity_ratio: Decimal = ONE,
+        min_top_of_book_liquidity_ratio: Decimal = Decimal("0.10"),
+        queue_haircut_rate_scale: Decimal = ZERO,
+    ) -> None:
+        self._top_of_book_liquidity_ratio = self._validate_ratio(
+            top_of_book_liquidity_ratio,
+            "top_of_book_liquidity_ratio",
+        )
+        self._min_top_of_book_liquidity_ratio = self._validate_ratio(
+            min(min_top_of_book_liquidity_ratio, self._top_of_book_liquidity_ratio),
+            "min_top_of_book_liquidity_ratio",
+        )
+        self._queue_haircut_rate_scale = self._validate_non_negative(
+            queue_haircut_rate_scale,
+            "queue_haircut_rate_scale",
+        )
+
+    @staticmethod
+    def _validate_ratio(ratio: Decimal, field_name: str = "top_of_book_liquidity_ratio") -> Decimal:
+        if isinstance(ratio, (float, bool)) or not isinstance(ratio, Decimal):
+            raise ValueError(f"{field_name} must be a Decimal.")
+        if ratio <= ZERO or ratio > ONE:
+            raise ValueError(f"{field_name} must be in (0, 1].")
+        return ratio
+
+    @staticmethod
+    def _validate_non_negative(value: Decimal, field_name: str) -> Decimal:
+        if isinstance(value, (float, bool)) or not isinstance(value, Decimal):
+            raise ValueError(f"{field_name} must be a Decimal.")
+        if value < ZERO:
+            raise ValueError(f"{field_name} must be non-negative.")
+        return value
+
+    @property
+    def top_of_book_liquidity_ratio(self) -> Decimal:
+        """Baseline fraction of level-0 top-of-book liquidity available after queue haircut."""
+        return self._top_of_book_liquidity_ratio
+
+    @property
+    def min_top_of_book_liquidity_ratio(self) -> Decimal:
+        """Lower bound for level-0 liquidity ratio under extreme L2 update-rate bursts."""
+        return self._min_top_of_book_liquidity_ratio
+
+    @property
+    def queue_haircut_rate_scale(self) -> Decimal:
+        """Reduction in level-0 liquidity ratio per L2 update/sec."""
+        return self._queue_haircut_rate_scale
+
+    def effective_top_of_book_ratio(self, update_rate: Decimal | None = None) -> Decimal:
+        """Compute effective level-0 liquidity ratio scaled dynamically by L2 update rate."""
+        if (
+            update_rate is None
+            or update_rate <= ZERO
+            or self._queue_haircut_rate_scale <= ZERO
+        ):
+            return self._top_of_book_liquidity_ratio
+        reduced = self._top_of_book_liquidity_ratio - (
+            self._queue_haircut_rate_scale * update_rate
+        )
+        return max(self._min_top_of_book_liquidity_ratio, min(ONE, reduced))
+
+    def update_parameters(
+        self,
+        *,
+        top_of_book_liquidity_ratio: Decimal | None = None,
+        min_top_of_book_liquidity_ratio: Decimal | None = None,
+        queue_haircut_rate_scale: Decimal | None = None,
+    ) -> None:
+        """Dynamically update fill-model parameters during live configuration reload."""
+        if top_of_book_liquidity_ratio is not None:
+            self._top_of_book_liquidity_ratio = self._validate_ratio(
+                top_of_book_liquidity_ratio,
+                "top_of_book_liquidity_ratio",
+            )
+        if min_top_of_book_liquidity_ratio is not None:
+            self._min_top_of_book_liquidity_ratio = self._validate_ratio(
+                min(min_top_of_book_liquidity_ratio, self._top_of_book_liquidity_ratio),
+                "min_top_of_book_liquidity_ratio",
+            )
+        elif self._min_top_of_book_liquidity_ratio > self._top_of_book_liquidity_ratio:
+            self._min_top_of_book_liquidity_ratio = self._top_of_book_liquidity_ratio
+        if queue_haircut_rate_scale is not None:
+            self._queue_haircut_rate_scale = self._validate_non_negative(
+                queue_haircut_rate_scale,
+                "queue_haircut_rate_scale",
+            )
+
     def simulate_fill_from_book(
         self,
         side: str,
@@ -292,6 +382,7 @@ class RealOrderBookFillModel(OrderBookFillModel):
         target_base_volume: Decimal,
         *,
         limit_price: Decimal | None = None,
+        update_rate: Decimal | None = None,
     ) -> FillSimulation:
         """Simulate filling `target_base_volume` across real L2 book levels."""
         if side not in {"buy", "sell"}:
@@ -321,6 +412,16 @@ class RealOrderBookFillModel(OrderBookFillModel):
                 fully_filled=False,
                 reason=f"Empty L2 {side} book for {orderbook.exchange} {orderbook.symbol}.",
             )
+
+        # Apply volatility-linked queue-competition haircut to level 0 before walking liquidity
+        eff_ratio = self.effective_top_of_book_ratio(update_rate)
+        if eff_ratio < ONE:
+            best_px, best_vol = ordered_levels[0]
+            haircut_vol = (best_vol * eff_ratio).quantize(
+                VOLUME_QUANTIZE,
+                rounding=ROUND_DOWN,
+            )
+            ordered_levels[0] = (best_px, haircut_vol)
 
         if limit_price is not None and limit_price > ZERO:
             eligible_levels = [
@@ -360,6 +461,7 @@ class RealOrderBookFillModel(OrderBookFillModel):
         target_base_volume: Decimal,
         *,
         limit_price: Decimal | None = None,
+        update_rate: Decimal | None = None,
     ) -> FillSimulation:
         """Fallback when only BBO Quote is available: strictly cap at real top-of-book volume."""
         if side not in {"buy", "sell"}:
@@ -375,7 +477,16 @@ class RealOrderBookFillModel(OrderBookFillModel):
             )
 
         top_price = quote.ask_price if side == "buy" else quote.bid_price
-        top_volume = quote.ask_volume if side == "buy" else quote.bid_volume
+        raw_top_volume = quote.ask_volume if side == "buy" else quote.bid_volume
+        eff_ratio = self.effective_top_of_book_ratio(update_rate)
+        top_volume = (
+            (raw_top_volume * eff_ratio).quantize(
+                VOLUME_QUANTIZE,
+                rounding=ROUND_DOWN,
+            )
+            if eff_ratio < ONE
+            else raw_top_volume
+        )
         if top_price <= ZERO or top_volume <= ZERO:
             return FillSimulation(
                 filled_volume=ZERO,

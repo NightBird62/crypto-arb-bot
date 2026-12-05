@@ -15,9 +15,13 @@ import yaml
 
 from arb_bot.adapters.bus.redis_bus import RedisBus
 from arb_bot.adapters.execution.paper_executor import PaperExecutor
-from arb_bot.adapters.storage.sqlite_repo import SqliteRepository
+from arb_bot.adapters.storage.sqlite_repo import PortfolioSnapshot, SqliteRepository
 from arb_bot.core.exchange_rules import CoinTransferRules, ExchangeRulesRegistry
-from arb_bot.core.execution_pipeline import ExecutionScheduler, SettledArbitrageOrder
+from arb_bot.core.execution_pipeline import (
+    ExecutionScheduler,
+    SettledArbitrageOrder,
+    SettledUnwindOrder,
+)
 from arb_bot.core.interfaces import ExecutionEngine, MessageBus, TradeRepository
 from arb_bot.core.latency import (
     ExchangeLatencyProfile,
@@ -240,6 +244,30 @@ def _format_spread_summary(
     return " | ".join(parts) if parts else "empty"
 
 
+def _parse_latency_profiles(sim_cfg: dict[str, Any]) -> dict[str, ExchangeLatencyProfile]:
+    """Parse per-exchange latency profiles from `simulation.exchanges` config."""
+    profiles: dict[str, ExchangeLatencyProfile] = {}
+    for ex_name, raw_prof in dict(sim_cfg.get("exchanges", {})).items():
+        prof_cfg = dict(raw_prof) if isinstance(raw_prof, dict) else {}
+        base_proc_raw = prof_cfg.get("base_order_processing_ms")
+        base_order_processing_ms = (
+            _parse_config_decimal(
+                base_proc_raw,
+                f"simulation.exchanges.{ex_name}.base_order_processing_ms",
+            )
+            if base_proc_raw is not None
+            else None
+        )
+        profiles[str(ex_name).lower()] = ExchangeLatencyProfile(
+            base_network_rtt_ms=int(prof_cfg.get("base_network_rtt_ms", 50)),
+            base_feed_delay_ms=int(prof_cfg.get("base_feed_delay_ms", 15)),
+            order_processing_ms=int(prof_cfg.get("order_processing_ms", 25)),
+            fallback_jitter_ms=int(prof_cfg.get("fallback_jitter_ms", 16)),
+            base_order_processing_ms=base_order_processing_ms,
+        )
+    return profiles
+
+
 def _build_simulation_components(
     config: dict[str, Any],
 ) -> tuple[LatencyModel | None, OrderBookFillModel, bool]:
@@ -250,6 +278,26 @@ def _build_simulation_components(
         return None, InstantTopOfBookFillModel(), False
 
     telemetry_ttl_ms = int(sim_cfg.get("telemetry_ttl_ms", 60_000))
+    latency_mode = str(sim_cfg.get("latency_mode", "live")).strip().lower()
+    min_live_rtt_samples = max(1, int(sim_cfg.get("min_live_rtt_samples", 5)))
+    rtt_window_size = max(1, int(sim_cfg.get("rtt_window_size", 25)))
+    _ = max(1, int(sim_cfg.get("clock_offset_window_size", 9)))
+    load_processing_scale_ms = _parse_config_decimal(
+        sim_cfg.get("load_processing_scale_ms", "0"),
+        "simulation.load_processing_scale_ms",
+    )
+    top_of_book_liquidity_ratio = _parse_config_decimal(
+        sim_cfg.get("top_of_book_liquidity_ratio", "1"),
+        "simulation.top_of_book_liquidity_ratio",
+    )
+    min_top_of_book_liquidity_ratio = _parse_config_decimal(
+        sim_cfg.get("min_top_of_book_liquidity_ratio", "0.10"),
+        "simulation.min_top_of_book_liquidity_ratio",
+    )
+    queue_haircut_rate_scale = _parse_config_decimal(
+        sim_cfg.get("queue_haircut_rate_scale", "0"),
+        "simulation.queue_haircut_rate_scale",
+    )
     level_step_bps = _parse_config_decimal(
         sim_cfg.get("book_level_step_bps", "2"),
         "simulation.book_level_step_bps",
@@ -262,24 +310,24 @@ def _build_simulation_components(
     seed_raw = sim_cfg.get("seed")
     seed = int(seed_raw) if seed_raw is not None else None
 
-    profiles: dict[str, ExchangeLatencyProfile] = {}
-    for ex_name, raw_prof in dict(sim_cfg.get("exchanges", {})).items():
-        prof_cfg = dict(raw_prof) if isinstance(raw_prof, dict) else {}
-        profiles[str(ex_name).lower()] = ExchangeLatencyProfile(
-            base_network_rtt_ms=int(prof_cfg.get("base_network_rtt_ms", 50)),
-            base_feed_delay_ms=int(prof_cfg.get("base_feed_delay_ms", 15)),
-            order_processing_ms=int(prof_cfg.get("order_processing_ms", 25)),
-            fallback_jitter_ms=int(prof_cfg.get("fallback_jitter_ms", 16)),
-        )
+    profiles = _parse_latency_profiles(sim_cfg)
 
     latency_model = HybridLatencyModel(
         profiles=profiles,
         telemetry_ttl_ms=telemetry_ttl_ms,
         seed=seed,
+        latency_mode=latency_mode,
+        min_live_rtt_samples=min_live_rtt_samples,
+        rtt_window_size=rtt_window_size,
+        load_processing_scale_ms=load_processing_scale_ms,
     )
     use_l2_orderbook = bool(sim_cfg.get("use_l2_orderbook", True))
     fill_model: OrderBookFillModel = (
-        RealOrderBookFillModel()
+        RealOrderBookFillModel(
+            top_of_book_liquidity_ratio=top_of_book_liquidity_ratio,
+            min_top_of_book_liquidity_ratio=min_top_of_book_liquidity_ratio,
+            queue_haircut_rate_scale=queue_haircut_rate_scale,
+        )
         if use_l2_orderbook
         else DepthAwareSlippageFillModel(
             level_step_bps=level_step_bps,
@@ -335,6 +383,30 @@ def _resolve_transfer_flags(config: dict[str, Any]) -> tuple[bool, bool, bool]:
     return enforce_wallet_transfer_checks, effective_require_open, effective_block_suspended
 
 
+def _parse_withdrawal_fee_overrides(
+    sim_cfg: dict[str, Any],
+) -> dict[tuple[str, str, str], Decimal]:
+    """Parse flat withdrawal fee overrides (`exchange -> asset -> network -> fee_str`)."""
+    parsed: dict[tuple[str, str, str], Decimal] = {}
+    raw_overrides = sim_cfg.get("withdrawal_fee_overrides")
+    if not isinstance(raw_overrides, dict):
+        return parsed
+    for ex_name, assets_map in raw_overrides.items():
+        if not isinstance(assets_map, dict):
+            continue
+        for asset_name, nets_map in assets_map.items():
+            if not isinstance(nets_map, dict):
+                continue
+            for net_name, fee_val in nets_map.items():
+                parsed[(str(ex_name).lower(), str(asset_name).upper(), str(net_name).upper())] = (
+                    _parse_config_decimal(
+                        fee_val,
+                        f"simulation.withdrawal_fee_overrides.{ex_name}.{asset_name}.{net_name}",
+                    )
+                )
+    return parsed
+
+
 def _build_rules_registry(config: dict[str, Any]) -> ExchangeRulesRegistry | None:
     """Build ExchangeRulesRegistry from `simulation` config when realism features are active."""
     sim_cfg: dict[str, Any] = dict(config.get("simulation", {}))
@@ -354,6 +426,7 @@ def _build_rules_registry(config: dict[str, Any]) -> ExchangeRulesRegistry | Non
         block_on_suspended_transfers=effective_block_suspended,
     )
     registry.replace_wallet_overrides(_parse_wallet_overrides(sim_cfg))
+    registry.replace_withdrawal_fee_overrides(_parse_withdrawal_fee_overrides(sim_cfg))
     return registry
 
 
@@ -384,10 +457,16 @@ def _build_rest_simulator(
         )
 
     rate_limiter = RestRateLimiter(limits=limits)
+    seed_raw = sim_cfg.get("seed")
+    seed = int(seed_raw) if seed_raw is not None else None
     rest_client = SimulatedRestOrderClient(
         rules_registry=rules_registry,
         rate_limiter=rate_limiter,
         order_type=order_type,
+        transient_5xx_bps=int(sim_cfg.get("rest_transient_5xx_bps", 0)),
+        timeout_bps=int(sim_cfg.get("rest_timeout_bps", 0)),
+        timeout_fill_prob_bps=int(sim_cfg.get("rest_timeout_fill_prob_bps", 5_000)),
+        seed=seed,
     )
     return rest_client, rate_limiter
 
@@ -403,6 +482,7 @@ async def _execute_with_optional_quotes(
     submitted_buy_price: Decimal | None = None,
     submitted_sell_price: Decimal | None = None,
     now_ms: int | None = None,
+    update_rate: Decimal | None = None,
 ) -> ExecutionResult:
     """Invoke `execute_arbitrage` passing arrival quotes/books if supported."""
     execute_fn = executor.execute_arbitrage
@@ -423,6 +503,8 @@ async def _execute_with_optional_quotes(
             kwargs["submitted_sell_price"] = submitted_sell_price
         if "now_ms" in params and now_ms is not None:
             kwargs["now_ms"] = now_ms
+        if "update_rate" in params and update_rate is not None:
+            kwargs["update_rate"] = update_rate
         if kwargs:
             return await execute_fn(signal, **kwargs)
     except (TypeError, ValueError):
@@ -543,7 +625,17 @@ async def process_quote(
     if scheduler is not None and scheduler.has_pending_for_pair(quote.symbol):
         return None
 
-    trade_signal = strategy.evaluate(market_state, quote.symbol)
+    get_balances_fn = getattr(executor, "get_balances", None)
+    exchange_balances = get_balances_fn() if callable(get_balances_fn) else None
+    eval_params = inspect.signature(strategy.evaluate).parameters
+    if "exchange_balances" in eval_params:
+        trade_signal = strategy.evaluate(
+            market_state,
+            quote.symbol,
+            exchange_balances=exchange_balances,
+        )
+    else:
+        trade_signal = strategy.evaluate(market_state, quote.symbol)
     if trade_signal is None:
         return None
 
@@ -603,11 +695,28 @@ async def process_quote(
         trade_signal.estimated_profit_usdt,
     )
 
-    if not risk_manager.validate(trade_signal, record_trade=False):
+    eff_min_spread: Decimal | None = None
+    eff_spread_fn = getattr(strategy, "get_effective_min_spread_pct", None)
+    if callable(eff_spread_fn):
+        eff_min_spread = eff_spread_fn(
+            trade_signal.pair,
+            trade_signal.buy_exchange,
+            trade_signal.sell_exchange,
+            exchange_balances,
+        )
+    val_params = inspect.signature(risk_manager.validate).parameters
+    if "effective_min_spread_pct" in val_params and eff_min_spread is not None:
+        if not risk_manager.validate(
+            trade_signal,
+            record_trade=False,
+            effective_min_spread_pct=eff_min_spread,
+        ):
+            return None
+    elif not risk_manager.validate(trade_signal, record_trade=False):
         return None
 
     if scheduler is not None:
-        pending = scheduler.submit(trade_signal, now_ms)
+        pending = scheduler.submit(trade_signal, now_ms, market_state=market_state)
         if pending is not None:
             logger.info(
                 "Trade order in-flight | id={} | pair={} | route={}->{} | "
@@ -668,6 +777,10 @@ async def run_engine(
         risk_cfg.get("min_spread_pct", "0.05"),
         "risk.min_spread_pct",
     )
+    inventory_skew_max_bps = _parse_config_decimal(
+        risk_cfg.get("inventory_skew_max_bps", "0"),
+        "risk.inventory_skew_max_bps",
+    )
     max_quote_age_ms = int(risk_cfg.get("max_quote_age_ms", 2000))
     max_quote_skew_raw = risk_cfg.get("max_quote_skew_ms")
     max_quote_skew_ms = int(max_quote_skew_raw) if max_quote_skew_raw is not None else None
@@ -708,11 +821,13 @@ async def run_engine(
 
     sim_cfg: dict[str, Any] = dict(config.get("simulation", {}))
     telemetry_sync_interval_ms = int(sim_cfg.get("telemetry_sync_interval_ms", 1000))
+    mtm_snapshot_interval_sec = max(1, int(sim_cfg.get("mtm_snapshot_interval_sec", 60)))
     max_ws_rtt_ms = max(100, int(sim_cfg.get("max_ws_rtt_ms", 1500)))
     abort_if_unprofitable_on_arrival = bool(
         sim_cfg.get("abort_if_unprofitable_on_arrival", False)
     )
     unwind_one_leg = bool(sim_cfg.get("unwind_one_leg", False))
+    delayed_one_leg_unwind = bool(sim_cfg.get("delayed_one_leg_unwind", False))
     (
         enforce_wallet_transfer_checks,
         effective_require_open_transfers,
@@ -818,6 +933,7 @@ async def run_engine(
         exchanges=exchanges,
         max_quote_skew_ms=max_quote_skew_ms,
         min_depth_multiplier=min_depth_multiplier,
+        inventory_skew_max_bps=inventory_skew_max_bps,
     )
     risk_manager = RiskManager(
         min_spread_pct=min_spread_pct,
@@ -836,6 +952,7 @@ async def run_engine(
             default_taker_fee=default_taker_fee,
             taker_fees=exchange_fees,
             trade_size_usdt=trade_size_usdt,
+            market_state=market_state,
         )
         if simulation_enabled and latency_model is not None
         else None
@@ -865,10 +982,12 @@ async def run_engine(
         )
     )
     pending_config_reload = False
+    last_rest_updated_by_ex: dict[str, int] = {}
 
     def _apply_reloaded_config(reloaded: dict[str, Any]) -> None:
         nonlocal min_spread_pct, max_quote_age_ms, max_trades_per_min, trade_size_usdt
         nonlocal telemetry_sync_interval_ms, max_ws_rtt_ms, abort_if_unprofitable_on_arrival
+        nonlocal delayed_one_leg_unwind, mtm_snapshot_interval_sec
         nonlocal enforce_wallet_transfer_checks, effective_require_open_transfers
         nonlocal expect_live_wallet_metadata, expect_live_feed_health
 
@@ -886,6 +1005,10 @@ async def run_engine(
             r_cfg.get("min_spread_pct", "0.05"),
             "risk.min_spread_pct",
         )
+        new_inventory_skew_max_bps = _parse_config_decimal(
+            r_cfg.get("inventory_skew_max_bps", "0"),
+            "risk.inventory_skew_max_bps",
+        )
         max_quote_age_ms = int(r_cfg.get("max_quote_age_ms", 2000))
         new_skew_raw = r_cfg.get("max_quote_skew_ms")
         new_max_quote_skew_ms = int(new_skew_raw) if new_skew_raw is not None else None
@@ -899,10 +1022,58 @@ async def run_engine(
             "risk.default_trade_size_usdt",
         )
         telemetry_sync_interval_ms = int(s_cfg.get("telemetry_sync_interval_ms", 1000))
+        mtm_snapshot_interval_sec = max(1, int(s_cfg.get("mtm_snapshot_interval_sec", 60)))
         max_ws_rtt_ms = max(100, int(s_cfg.get("max_ws_rtt_ms", 1500)))
         abort_if_unprofitable_on_arrival = bool(
             s_cfg.get("abort_if_unprofitable_on_arrival", False)
         )
+        delayed_one_leg_unwind = bool(s_cfg.get("delayed_one_leg_unwind", False))
+        new_top_ratio = _parse_config_decimal(
+            s_cfg.get("top_of_book_liquidity_ratio", "1"),
+            "simulation.top_of_book_liquidity_ratio",
+        )
+        new_min_top_ratio = _parse_config_decimal(
+            s_cfg.get("min_top_of_book_liquidity_ratio", "0.10"),
+            "simulation.min_top_of_book_liquidity_ratio",
+        )
+        new_queue_rate_scale = _parse_config_decimal(
+            s_cfg.get("queue_haircut_rate_scale", "0"),
+            "simulation.queue_haircut_rate_scale",
+        )
+        update_fill_fn = getattr(fill_model, "update_parameters", None)
+        if callable(update_fill_fn):
+            update_fill_fn(
+                top_of_book_liquidity_ratio=new_top_ratio,
+                min_top_of_book_liquidity_ratio=new_min_top_ratio,
+                queue_haircut_rate_scale=new_queue_rate_scale,
+            )
+        if rest_client is not None:
+            rest_client.update_parameters(
+                order_type=str(s_cfg.get("order_type", "limit_ioc")).strip().lower(),
+                transient_5xx_bps=int(s_cfg.get("rest_transient_5xx_bps", 0)),
+                timeout_bps=int(s_cfg.get("rest_timeout_bps", 0)),
+                timeout_fill_prob_bps=int(s_cfg.get("rest_timeout_fill_prob_bps", 5_000)),
+            )
+        new_latency_mode = str(s_cfg.get("latency_mode", "live")).strip().lower()
+        new_min_live_rtt_samples = max(1, int(s_cfg.get("min_live_rtt_samples", 5)))
+        new_rtt_window_size = max(1, int(s_cfg.get("rtt_window_size", 25)))
+        _ = max(1, int(s_cfg.get("clock_offset_window_size", 9)))
+        new_telemetry_ttl_ms = int(s_cfg.get("telemetry_ttl_ms", 60_000))
+        new_load_processing_scale_ms = _parse_config_decimal(
+            s_cfg.get("load_processing_scale_ms", "0"),
+            "simulation.load_processing_scale_ms",
+        )
+        new_latency_profiles = _parse_latency_profiles(s_cfg)
+        update_latency_fn = getattr(latency_model, "update_parameters", None)
+        if latency_model is not None and callable(update_latency_fn):
+            update_latency_fn(
+                profiles=new_latency_profiles,
+                telemetry_ttl_ms=new_telemetry_ttl_ms,
+                latency_mode=new_latency_mode,
+                min_live_rtt_samples=new_min_live_rtt_samples,
+                rtt_window_size=new_rtt_window_size,
+                load_processing_scale_ms=new_load_processing_scale_ms,
+            )
         new_default_fee = _parse_config_decimal(
             f_cfg.get("default_taker_fee", "0.001"),
             "fees.default_taker_fee",
@@ -944,6 +1115,7 @@ async def run_engine(
                 taker_fees=new_ex_fees,
                 max_quote_skew_ms=new_max_quote_skew_ms,
                 min_depth_multiplier=new_min_depth_multiplier,
+                inventory_skew_max_bps=new_inventory_skew_max_bps,
             )
         cooldown_tracker.update_intervals(
             pair_cooldown_ms=int(r_cfg.get("pair_cooldown_ms", 0)),
@@ -953,6 +1125,9 @@ async def run_engine(
         if rules_registry is not None:
             rules_registry.set_block_on_suspended_transfers(new_block_suspended)
             rules_registry.replace_wallet_overrides(_parse_wallet_overrides(s_cfg))
+            rules_registry.replace_withdrawal_fee_overrides(
+                _parse_withdrawal_fee_overrides(s_cfg)
+            )
 
         update_exec_fn = getattr(exec_engine, "update_parameters", None)
         if callable(update_exec_fn):
@@ -981,13 +1156,16 @@ async def run_engine(
 
         logger.info(
             "Reloaded configuration from {} | min_spread_pct={}% | trade_size_usdt={} | "
-            "max_trades_per_min={} | enforce_wallet_transfer_checks={} | require_open_transfers={}",
+            "max_trades_per_min={} | enforce_wallet_transfer_checks={} | require_open_transfers={} | "
+            "latency_mode={} | min_live_rtt_samples={}",
             resolved_config_path,
             min_spread_pct,
             trade_size_usdt,
             max_trades_per_min,
             enforce_wallet_transfer_checks,
             effective_require_open_transfers,
+            new_latency_mode,
+            new_min_live_rtt_samples,
         )
 
     def _handle_in_memory_reset() -> None:
@@ -999,6 +1177,7 @@ async def run_engine(
             scheduler.clear()
         if latency_model is not None:
             latency_model.reset()
+        last_rest_updated_by_ex.clear()
         if rest_rate_limiter is not None:
             rest_rate_limiter.reset()
         reset_balances_fn = getattr(exec_engine, "reset_balances", None)
@@ -1132,28 +1311,54 @@ async def run_engine(
             return
         last_telemetry_sync_ms = now_ms
 
-        if latency_model is not None and callable(fetch_latencies_fn):
+        if callable(fetch_latencies_fn):
             try:
                 telemetry_map = await fetch_latencies_fn()
                 for ex_name, metrics in telemetry_map.items():
                     if not isinstance(metrics, dict):
                         continue
+                    clock_offset_raw = metrics.get("clock_offset_ms")
+                    if clock_offset_raw is not None and not isinstance(clock_offset_raw, bool):
+                        market_state.set_clock_offset(ex_name, int(clock_offset_raw))
+
+                    if latency_model is None:
+                        continue
                     rtt_raw = metrics.get("network_rtt_ms")
                     feed_raw = metrics.get("feed_delay_ms")
                     rest_rtt_raw = metrics.get("rest_rtt_ms")
+                    rest_samples_raw = metrics.get("rest_rtt_samples")
                     updated_raw = metrics.get("updated_at_ms")
                     rest_updated_raw = metrics.get("rest_updated_at_ms")
                     healthy_raw = metrics.get("healthy")
                     unhealthy_reason_raw = metrics.get("unhealthy_reason")
+
+                    parsed_rest_samples: list[int] | None = None
+                    if isinstance(rest_samples_raw, list):
+                        parsed_rest_samples = [
+                            int(s)
+                            for s in rest_samples_raw
+                            if not isinstance(s, bool) and isinstance(s, (int, str))
+                        ]
+
+                    ex_key = ex_name.lower()
+                    rest_ts = int(rest_updated_raw) if rest_updated_raw is not None else None
+                    scalar_rest_rtt = int(rest_rtt_raw) if rest_rtt_raw is not None else None
+                    if parsed_rest_samples is None and scalar_rest_rtt is not None and rest_ts is not None:
+                        if last_rest_updated_by_ex.get(ex_key) == rest_ts:
+                            scalar_rest_rtt = None
+                        else:
+                            last_rest_updated_by_ex[ex_key] = rest_ts
+                    elif rest_ts is not None:
+                        last_rest_updated_by_ex[ex_key] = rest_ts
+
                     latency_model.record_measurement(
                         ex_name,
                         network_rtt_ms=int(rtt_raw) if rtt_raw is not None else None,
                         feed_delay_ms=int(feed_raw) if feed_raw is not None else None,
-                        rest_rtt_ms=int(rest_rtt_raw) if rest_rtt_raw is not None else None,
+                        rest_rtt_ms=scalar_rest_rtt,
+                        rest_rtt_samples=parsed_rest_samples,
                         timestamp_ms=int(updated_raw) if updated_raw is not None else now_ms,
-                        rest_timestamp_ms=(
-                            int(rest_updated_raw) if rest_updated_raw is not None else None
-                        ),
+                        rest_timestamp_ms=rest_ts,
                         healthy=bool(healthy_raw) if healthy_raw is not None else None,
                         unhealthy_reason=(
                             str(unhealthy_reason_raw)
@@ -1204,9 +1409,11 @@ async def run_engine(
             return None
 
         for leg_label, leg_quote in (("buy", settled.buy_quote), ("sell", settled.sell_quote)):
-            if leg_quote is None or (settled.settled_at_ms - leg_quote.timestamp_ms) > max_quote_age_ms:
+            if leg_quote is None or (
+                settled.settled_at_ms - market_state.normalize_quote_timestamp_ms(leg_quote)
+            ) > max_quote_age_ms:
                 age_info = (
-                    f"age_ms={settled.settled_at_ms - leg_quote.timestamp_ms}"
+                    f"age_ms={settled.settled_at_ms - market_state.normalize_quote_timestamp_ms(leg_quote)}"
                     if leg_quote is not None
                     else "missing_quote"
                 )
@@ -1272,17 +1479,81 @@ async def run_engine(
                     sell_latency_ms=settled.sell_latency_ms,
                 )
 
-        result = await _execute_with_optional_quotes(
-            exec_engine,
-            eff_signal,
-            buy_quote=settled.buy_quote,
-            sell_quote=settled.sell_quote,
-            buy_book=settled.buy_book,
-            sell_book=settled.sell_book,
-            submitted_buy_price=settled.original_signal.buy_price,
-            submitted_sell_price=settled.original_signal.sell_price,
+        update_rate = market_state.get_l2_update_rate(
+            eff_signal.pair,
             now_ms=settled.settled_at_ms,
         )
+        execute_primary_fn = getattr(exec_engine, "execute_primary_legs", None)
+        if delayed_one_leg_unwind and scheduler is not None and callable(execute_primary_fn):
+            result, deferred_ctx = await execute_primary_fn(
+                eff_signal,
+                buy_quote=settled.buy_quote,
+                sell_quote=settled.sell_quote,
+                buy_book=settled.buy_book,
+                sell_book=settled.sell_book,
+                submitted_buy_price=settled.original_signal.buy_price,
+                submitted_sell_price=settled.original_signal.sell_price,
+                now_ms=settled.settled_at_ms,
+                defer_one_leg_unwind=True,
+                update_rate=update_rate,
+            )
+            if deferred_ctx is not None:
+                if deferred_ctx.buy_vol > Decimal("0"):
+                    market_state.consume_liquidity(
+                        eff_signal.buy_exchange,
+                        eff_signal.pair,
+                        "buy",
+                        deferred_ctx.buy_vol,
+                    )
+                if deferred_ctx.sell_vol > Decimal("0"):
+                    market_state.consume_liquidity(
+                        eff_signal.sell_exchange,
+                        eff_signal.pair,
+                        "sell",
+                        deferred_ctx.sell_vol,
+                    )
+                pending_unwind = scheduler.schedule_unwind(
+                    order_id=settled.order_id,
+                    pair=eff_signal.pair,
+                    exchange=deferred_ctx.unwind_exchange,
+                    side=deferred_ctx.unwind_side,
+                    volume=deferred_ctx.unwind_target_vol,
+                    original_signal=settled.original_signal,
+                    buy_arrival_ms=settled.buy_arrival_ms or (settled.submitted_at_ms + settled.buy_latency_ms),
+                    sell_arrival_ms=settled.sell_arrival_ms or (settled.submitted_at_ms + settled.sell_latency_ms),
+                    buy_latency_ms=settled.buy_latency_ms,
+                    sell_latency_ms=settled.sell_latency_ms,
+                    context=deferred_ctx,
+                    now_ms=settled.settled_at_ms,
+                    market_state=market_state,
+                )
+                logger.warning(
+                    "Delayed one-leg unwind scheduled | id={} | pair={} | exchange={} | side={} | "
+                    "vol={} | resp_half_rtt_ms={} | unwind_leg_ms={} | arrival_ms={}",
+                    pending_unwind.order_id,
+                    pending_unwind.pair,
+                    pending_unwind.exchange,
+                    pending_unwind.side,
+                    pending_unwind.volume,
+                    pending_unwind.response_half_rtt_ms,
+                    pending_unwind.unwind_leg_latency_ms,
+                    pending_unwind.unwind_arrival_ms,
+                )
+                return None
+            assert result is not None
+        else:
+            result = await _execute_with_optional_quotes(
+                exec_engine,
+                eff_signal,
+                buy_quote=settled.buy_quote,
+                sell_quote=settled.sell_quote,
+                buy_book=settled.buy_book,
+                sell_book=settled.sell_book,
+                submitted_buy_price=settled.original_signal.buy_price,
+                submitted_sell_price=settled.original_signal.sell_price,
+                now_ms=settled.settled_at_ms,
+                update_rate=update_rate,
+            )
         finalized = await _finalize_execution_result(
             result,
             original_signal=settled.original_signal,
@@ -1292,6 +1563,48 @@ async def run_engine(
             market_state=market_state,
             buy_latency_ms=settled.buy_latency_ms,
             sell_latency_ms=settled.sell_latency_ms,
+        )
+        await _flush_settled_rebalance_fees()
+        if finalized.success:
+            cumulative_net_pnl_usdt += finalized.net_pnl_usdt
+            logger.info(
+                "Cumulative net profit | total_net_pnl_usdt={}",
+                cumulative_net_pnl_usdt,
+            )
+        return finalized
+
+    async def _settle_single_unwind(settled_unwind: SettledUnwindOrder) -> ExecutionResult | None:
+        nonlocal cumulative_net_pnl_usdt
+        complete_fn = getattr(exec_engine, "complete_deferred_unwind", None)
+        if not callable(complete_fn) or settled_unwind.context is None:
+            return None
+        unwind_rate = market_state.get_l2_update_rate(
+            settled_unwind.pair,
+            now_ms=settled_unwind.settled_at_ms,
+        )
+        result, unwind_vol = complete_fn(
+            settled_unwind.context,
+            unwind_quote=settled_unwind.unwind_quote,
+            unwind_book=settled_unwind.unwind_book,
+            now_ms=settled_unwind.settled_at_ms,
+            update_rate=unwind_rate,
+        )
+        if unwind_vol > Decimal("0"):
+            market_state.consume_liquidity(
+                settled_unwind.exchange,
+                settled_unwind.pair,
+                settled_unwind.side,
+                unwind_vol,
+            )
+        finalized = await _finalize_execution_result(
+            result,
+            original_signal=settled_unwind.original_signal,
+            risk_manager=risk_manager,
+            repository=repo,
+            cooldown_tracker=cooldown_tracker,
+            market_state=None,
+            buy_latency_ms=settled_unwind.buy_latency_ms,
+            sell_latency_ms=settled_unwind.sell_latency_ms,
         )
         await _flush_settled_rebalance_fees()
         if finalized.success:
@@ -1315,6 +1628,13 @@ async def run_engine(
         )
         for settled in settled_orders:
             await _settle_single_order(settled)
+        settled_unwinds = scheduler.capture_and_pop_due_unwinds(
+            now_ms,
+            market_state,
+            force_flush=force_flush,
+        )
+        for settled_unwind in settled_unwinds:
+            await _settle_single_unwind(settled_unwind)
 
     def _all_wallets_and_rules_synced() -> bool:
         if rules_registry is None:
@@ -1461,10 +1781,69 @@ async def run_engine(
             if callable(aclose_fn):
                 await aclose_fn()
 
-    async def _shutdown_watcher(target_task: asyncio.Task[None]) -> None:
+    async def _persist_mtm_snapshot(now_ms: int) -> None:
+        compute_val_fn = getattr(exec_engine, "compute_portfolio_valuation", None)
+        save_snap_fn = getattr(repo, "save_portfolio_snapshot", None)
+        if not callable(compute_val_fn) or not callable(save_snap_fn):
+            return
+        try:
+            valuation = compute_val_fn(
+                market_state,
+                max_quote_age_ms=max_quote_age_ms,
+                now_ms=now_ms,
+            )
+            realized_arb_pnl = Decimal("0")
+            rebalance_fees = Decimal("0")
+            get_summary_fn = getattr(repo, "get_profit_summary", None)
+            if callable(get_summary_fn):
+                summary = await get_summary_fn()
+                realized_arb_pnl = getattr(summary, "realized_arb_pnl_usdt", summary.total_net_pnl_usdt)
+                rebalance_fees = getattr(summary, "rebalance_fees_usdt", Decimal("0"))
+            unrealized_pnl = (
+                valuation.total_equity_usdt - valuation.initial_equity_usdt
+            ) - (realized_arb_pnl - rebalance_fees)
+            snapshot = PortfolioSnapshot(
+                timestamp_ms=valuation.timestamp_ms,
+                total_equity_usdt=valuation.total_equity_usdt,
+                initial_equity_usdt=valuation.initial_equity_usdt,
+                realized_arb_pnl_usdt=realized_arb_pnl,
+                rebalance_fees_usdt=rebalance_fees,
+                unrealized_inventory_pnl_usdt=unrealized_pnl,
+            )
+            await asyncio.shield(save_snap_fn(snapshot))
+            logger.debug(
+                "Persisted MTM portfolio snapshot | equity={} | initial={} | realized={} | reb_fees={} | unrealized={} | unpriced={}",
+                snapshot.total_equity_usdt,
+                snapshot.initial_equity_usdt,
+                snapshot.realized_arb_pnl_usdt,
+                snapshot.rebalance_fees_usdt,
+                snapshot.unrealized_inventory_pnl_usdt,
+                valuation.unpriced_assets,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("MTM portfolio snapshot skipped: {}", exc)
+
+    async def _mtm_snapshot_loop() -> None:
+        try:
+            while not shutdown_event.is_set():
+                try:
+                    await asyncio.wait_for(
+                        shutdown_event.wait(),
+                        timeout=float(mtm_snapshot_interval_sec),
+                    )
+                    break
+                except TimeoutError:
+                    await _persist_mtm_snapshot(int(time.time() * 1000))
+        except asyncio.CancelledError:
+            raise
+
+    async def _shutdown_watcher(target_tasks: list[asyncio.Task[None]]) -> None:
         await shutdown_event.wait()
-        if not target_task.done():
-            target_task.cancel()
+        for target_task in target_tasks:
+            if not target_task.done():
+                target_task.cancel()
 
     logger.info(
         "Engine started (Shadow Mode) | exchanges={} | pairs={} | min_spread_pct={}% | "
@@ -1482,13 +1861,19 @@ async def run_engine(
     try:
         async with asyncio.TaskGroup() as tg:
             consumer_task = tg.create_task(_quote_loop(), name="engine-quote-consumer")
+            mtm_task = tg.create_task(_mtm_snapshot_loop(), name="engine-mtm-snapshot")
             watcher_task = tg.create_task(
-                _shutdown_watcher(consumer_task),
+                _shutdown_watcher([consumer_task, mtm_task]),
                 name="engine-shutdown-watcher",
             )
-            consumer_task.add_done_callback(
-                lambda _t: watcher_task.cancel() if not watcher_task.done() else None
-            )
+
+            def _on_consumer_done(_t: asyncio.Task[None]) -> None:
+                if not mtm_task.done():
+                    mtm_task.cancel()
+                if not watcher_task.done():
+                    watcher_task.cancel()
+
+            consumer_task.add_done_callback(_on_consumer_done)
     except* asyncio.CancelledError:
         logger.info("Engine quote stream cancelled during shutdown")
     finally:

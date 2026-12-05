@@ -1,6 +1,8 @@
 """Market data Ingestor service entry point."""
 
 import asyncio
+from collections import deque
+from collections.abc import Sequence
 import os
 from pathlib import Path
 import signal
@@ -13,8 +15,79 @@ import yaml
 from arb_bot.adapters.bus.redis_bus import RedisBus
 from arb_bot.adapters.exchanges.binance import BinanceFeed
 from arb_bot.adapters.exchanges.bybit import BybitFeed
-from arb_bot.adapters.exchanges.rest_metadata import PublicExchangeRestClient
+from arb_bot.adapters.exchanges.rest_metadata import (
+    PublicExchangeRestClient,
+    RestTimeProbeResult,
+)
 from arb_bot.core.interfaces import ExchangeFeed
+
+
+def _median_int(values: Sequence[int]) -> int:
+    """Compute integer median of a non-empty sequence without using floats."""
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) // 2
+
+
+class RestTelemetryTracker:
+    """Maintains per-exchange rolling REST RTT and median clock-offset windows."""
+
+    def __init__(
+        self,
+        *,
+        rtt_window_size: int = 25,
+        clock_offset_window_size: int = 9,
+    ) -> None:
+        if rtt_window_size < 1:
+            raise ValueError("rtt_window_size must be at least 1.")
+        if clock_offset_window_size < 1:
+            raise ValueError("clock_offset_window_size must be at least 1.")
+        self._rtt_window_size = rtt_window_size
+        self._clock_offset_window_size = clock_offset_window_size
+        self._rtt_windows: dict[str, deque[int]] = {}
+        self._offset_windows: dict[str, deque[int]] = {}
+        self._updated_at_ms: dict[str, int] = {}
+
+    def record_probe(
+        self,
+        exchange: str,
+        *,
+        rtt_ms: int,
+        clock_offset_ms: int | None = None,
+        timestamp_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Record a REST /time probe sample and return current REST telemetry payload."""
+        ex_key = exchange.lower()
+        ts_ms = timestamp_ms if timestamp_ms is not None else (time.time_ns() // 1_000_000)
+        rtt_win = self._rtt_windows.setdefault(ex_key, deque(maxlen=self._rtt_window_size))
+        rtt_win.append(int(rtt_ms))
+        if clock_offset_ms is not None:
+            off_win = self._offset_windows.setdefault(
+                ex_key,
+                deque(maxlen=self._clock_offset_window_size),
+            )
+            off_win.append(int(clock_offset_ms))
+        self._updated_at_ms[ex_key] = int(ts_ms)
+        return self.get_telemetry(ex_key) or {}
+
+    def get_telemetry(self, exchange: str) -> dict[str, Any] | None:
+        """Return latest REST RTT, rolling RTT window, and rolling median clock offset."""
+        ex_key = exchange.lower()
+        rtt_win = self._rtt_windows.get(ex_key)
+        if not rtt_win:
+            return None
+        payload: dict[str, Any] = {
+            "rest_rtt_ms": int(rtt_win[-1]),
+            "rest_rtt_samples": [int(v) for v in rtt_win],
+            "rest_updated_at_ms": int(self._updated_at_ms.get(ex_key, 0)),
+        }
+        off_win = self._offset_windows.get(ex_key)
+        if off_win:
+            payload["clock_offset_ms"] = _median_int(off_win)
+        return payload
 
 
 def load_config(config_path: str | Path) -> dict[str, Any]:
@@ -38,6 +111,7 @@ def build_feeds(config: dict[str, Any]) -> list[ExchangeFeed]:
     quote_refresh_interval_ms = max(0, int(sim_cfg.get("quote_refresh_interval_ms", 0)))
     max_ws_rtt_ms = max(100, int(sim_cfg.get("max_ws_rtt_ms", 1500)))
     binance_depth_update_ms = int(sim_cfg.get("binance_depth_update_ms", 100))
+    binance_realtime_bbo_overlay = bool(sim_cfg.get("binance_realtime_bbo_overlay", False))
 
     feeds: list[ExchangeFeed] = []
     for exchange in exchanges:
@@ -47,6 +121,7 @@ def build_feeds(config: dict[str, Any]) -> list[ExchangeFeed]:
                     pairs=pairs,
                     stream_type="depth20" if use_l2 else "bookTicker",
                     depth_update_ms=binance_depth_update_ms,
+                    enable_realtime_bbo=use_l2 and binance_realtime_bbo_overlay,
                     quote_refresh_interval_ms=quote_refresh_interval_ms,
                     max_ws_rtt_ms=max_ws_rtt_ms,
                 )
@@ -72,6 +147,7 @@ async def _publish_feed_telemetry_once(
     feed: ExchangeFeed,
     bus: RedisBus,
     shared_rest_rtts: dict[str, int] | None = None,
+    shared_rest_telemetry: RestTelemetryTracker | None = None,
 ) -> None:
     """Publish current WebSocket health and RTT metrics for `feed` to Redis."""
     get_latency_fn = getattr(feed, "get_latency_metrics", None)
@@ -82,7 +158,11 @@ async def _publish_feed_telemetry_once(
         return
     ex_key = str(metrics["exchange"]).lower()
     payload = dict(metrics)
-    if shared_rest_rtts is not None and ex_key in shared_rest_rtts:
+    if shared_rest_telemetry is not None:
+        rest_payload = shared_rest_telemetry.get_telemetry(ex_key)
+        if rest_payload is not None:
+            payload.update(rest_payload)
+    elif shared_rest_rtts is not None and ex_key in shared_rest_rtts:
         payload["rest_rtt_ms"] = shared_rest_rtts[ex_key]
     try:
         await bus.publish_exchange_latency(ex_key, payload)
@@ -97,12 +177,18 @@ async def _feed_telemetry_heartbeat(
     *,
     interval_s: float = 1.0,
     shared_rest_rtts: dict[str, int] | None = None,
+    shared_rest_telemetry: RestTelemetryTracker | None = None,
 ) -> None:
     """Continuously publish feed health/RTT telemetry even when a stream is silent/reconnecting."""
     try:
         while not stop_event.is_set():
             for feed in feeds:
-                await _publish_feed_telemetry_once(feed, bus, shared_rest_rtts=shared_rest_rtts)
+                await _publish_feed_telemetry_once(
+                    feed,
+                    bus,
+                    shared_rest_rtts=shared_rest_rtts,
+                    shared_rest_telemetry=shared_rest_telemetry,
+                )
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=interval_s)
             except TimeoutError:
@@ -118,6 +204,7 @@ async def _pump_feed(
     *,
     latency_publish_interval_ms: int = 1000,
     shared_rest_rtts: dict[str, int] | None = None,
+    shared_rest_telemetry: RestTelemetryTracker | None = None,
 ) -> None:
     """Stream quotes (and L2 orderbooks when available) and publish them to RedisBus."""
     feed_name = type(feed).__name__
@@ -145,6 +232,7 @@ async def _pump_feed(
                         feed,
                         bus,
                         shared_rest_rtts=shared_rest_rtts,
+                        shared_rest_telemetry=shared_rest_telemetry,
                     )
                     last_latency_pub_ms = now_mono_ms
     except asyncio.CancelledError:
@@ -152,7 +240,12 @@ async def _pump_feed(
         raise
     finally:
         await feed.disconnect()
-        await _publish_feed_telemetry_once(feed, bus, shared_rest_rtts=shared_rest_rtts)
+        await _publish_feed_telemetry_once(
+            feed,
+            bus,
+            shared_rest_rtts=shared_rest_rtts,
+            shared_rest_telemetry=shared_rest_telemetry,
+        )
         logger.info("Stopped feed pump for {}", feed_name)
 
 
@@ -163,14 +256,21 @@ async def _rest_metadata_loop(
     *,
     rest_client: PublicExchangeRestClient | None = None,
     shared_rest_rtts: dict[str, int] | None = None,
+    shared_rest_telemetry: RestTelemetryTracker | None = None,
 ) -> None:
-    """Periodically fetch public REST symbol filters, wallet status, and REST RTT."""
+    """Periodically fetch public REST symbol filters, wallet status, REST RTT, and clock offset."""
     exchanges: list[str] = [str(ex).lower() for ex in config.get("exchanges", [])]
     pairs: list[str] = [str(p) for p in config.get("pairs", [])]
     sim_cfg = dict(config.get("simulation", {}))
     metadata_interval_s = max(10, int(sim_cfg.get("rest_metadata_sync_interval_s", 60)))
     probe_interval_s = max(5, int(sim_cfg.get("rest_rtt_probe_interval_s", 15)))
+    rtt_window_size = max(1, int(sim_cfg.get("rtt_window_size", 25)))
+    clock_offset_window_size = max(1, int(sim_cfg.get("clock_offset_window_size", 9)))
 
+    tracker = shared_rest_telemetry or RestTelemetryTracker(
+        rtt_window_size=rtt_window_size,
+        clock_offset_window_size=clock_offset_window_size,
+    )
     client = rest_client or PublicExchangeRestClient()
     owns_client = rest_client is None
     last_rules_sync_s = -metadata_interval_s
@@ -203,28 +303,28 @@ async def _rest_metadata_loop(
                     len(wallets),
                     rtts,
                 )
-                now_ms = time.time_ns() // 1_000_000
-                existing_lat = await bus.fetch_exchange_latencies()
-                for ex, rtt_ms in rtts.items():
-                    if shared_rest_rtts is not None:
-                        shared_rest_rtts[ex] = rtt_ms
-                    merged = dict(existing_lat.get(ex, {}))
-                    merged.setdefault("updated_at_ms", 0)
-                    merged.update({"exchange": ex, "rest_rtt_ms": rtt_ms, "rest_updated_at_ms": now_ms})
-                    await bus.publish_exchange_latency(ex, merged)
-            elif (now_mono_s - last_rtt_probe_s) >= probe_interval_s:
+
+            if (now_mono_s - last_rtt_probe_s) >= probe_interval_s:
                 last_rtt_probe_s = now_mono_s
-                rtts_list = await asyncio.gather(*(client.probe_rest_rtt(ex) for ex in exchanges))
+                probes: list[RestTimeProbeResult | None] = list(
+                    await asyncio.gather(*(client.probe_rest_time(ex) for ex in exchanges))
+                )
                 now_ms = time.time_ns() // 1_000_000
                 existing_lat = await bus.fetch_exchange_latencies()
-                for ex, rtt_ms in zip(exchanges, rtts_list, strict=True):
-                    if rtt_ms is None:
+                for ex, probe in zip(exchanges, probes, strict=True):
+                    if probe is None:
                         continue
+                    rest_payload = tracker.record_probe(
+                        ex,
+                        rtt_ms=probe.rtt_ms,
+                        clock_offset_ms=probe.clock_offset_ms,
+                        timestamp_ms=now_ms,
+                    )
                     if shared_rest_rtts is not None:
-                        shared_rest_rtts[ex] = rtt_ms
+                        shared_rest_rtts[ex] = probe.rtt_ms
                     merged = dict(existing_lat.get(ex, {}))
                     merged.setdefault("updated_at_ms", 0)
-                    merged.update({"exchange": ex, "rest_rtt_ms": rtt_ms, "rest_updated_at_ms": now_ms})
+                    merged.update({"exchange": ex, **rest_payload})
                     await bus.publish_exchange_latency(ex, merged)
 
             try:
@@ -287,11 +387,21 @@ async def run_ingestor(
     )
 
     shared_rest_rtts: dict[str, int] = {}
+    shared_rest_telemetry = RestTelemetryTracker(
+        rtt_window_size=max(1, int(sim_cfg.get("rtt_window_size", 25))),
+        clock_offset_window_size=max(1, int(sim_cfg.get("clock_offset_window_size", 9))),
+    )
     try:
         async with asyncio.TaskGroup() as tg:
             pump_tasks = [
                 tg.create_task(
-                    _pump_feed(feed, bus, stop_event, shared_rest_rtts=shared_rest_rtts),
+                    _pump_feed(
+                        feed,
+                        bus,
+                        stop_event,
+                        shared_rest_rtts=shared_rest_rtts,
+                        shared_rest_telemetry=shared_rest_telemetry,
+                    ),
                     name=type(feed).__name__,
                 )
                 for feed in feeds
@@ -303,6 +413,7 @@ async def run_ingestor(
                         bus,
                         stop_event,
                         shared_rest_rtts=shared_rest_rtts,
+                        shared_rest_telemetry=shared_rest_telemetry,
                     ),
                     name="feed-telemetry-heartbeat",
                 )
@@ -316,6 +427,7 @@ async def run_ingestor(
                             stop_event,
                             rest_client=rest_client,
                             shared_rest_rtts=shared_rest_rtts,
+                            shared_rest_telemetry=shared_rest_telemetry,
                         ),
                         name="rest-metadata-sync",
                     )

@@ -217,6 +217,7 @@ class ExchangeRulesRegistry:
         self._symbol_rules: dict[tuple[str, str], SymbolTradingRules] = {}
         self._wallet_rules: dict[tuple[str, str], CoinTransferRules] = {}
         self._wallet_overrides: dict[tuple[str, str], CoinTransferRules] = {}
+        self._withdrawal_fee_overrides: dict[tuple[str, str, str], Decimal] = {}
         self._assume_withdraw_matches_deposit_when_unknown = bool(
             assume_withdraw_matches_deposit_when_unknown
         )
@@ -238,6 +239,41 @@ class ExchangeRulesRegistry:
             (rule.exchange.lower(), rule.asset.upper()): rule
             for rule in overrides
         }
+
+    def replace_withdrawal_fee_overrides(
+        self,
+        overrides: Mapping[tuple[str, str, str], Decimal],
+    ) -> None:
+        """Atomically replace flat withdrawal fee overrides keyed by (exchange, asset, network)."""
+        updated: dict[tuple[str, str, str], Decimal] = {}
+        for (ex, asset, net), fee in overrides.items():
+            if isinstance(fee, (float, bool)) or not isinstance(fee, Decimal):
+                raise ValueError("Withdrawal fee override must be a Decimal.")
+            if fee < ZERO:
+                raise ValueError("Withdrawal fee override must be non-negative.")
+            key = (ex.lower(), asset.upper(), canonicalize_network_name(net))
+            updated[key] = fee
+        self._withdrawal_fee_overrides = updated
+
+    def get_withdrawal_fee_override(
+        self,
+        exchange: str,
+        asset: str,
+        network: str | None = None,
+    ) -> Decimal | None:
+        """Return configured flat withdrawal fee override for `(exchange, asset, network?)`."""
+        ex_key = exchange.lower()
+        asset_key = asset.upper()
+        if network is not None:
+            return self._withdrawal_fee_overrides.get(
+                (ex_key, asset_key, canonicalize_network_name(network))
+            )
+        matching = [
+            fee
+            for (ex, ast, _net), fee in self._withdrawal_fee_overrides.items()
+            if ex == ex_key and ast == asset_key
+        ]
+        return min(matching) if matching else None
 
     def update_symbol_rules(self, rules: SymbolTradingRules) -> None:
         """Store or refresh symbol trading rules for `(exchange, symbol)`."""
@@ -448,11 +484,23 @@ class ExchangeRulesRegistry:
                 )
 
             if candidates:
-                # Pick cheapest active network (by withdraw_fee, tie-break by fastest confirm)
+                def _effective_candidate_fee(src_net: CoinNetworkInfo) -> Decimal:
+                    if src_net.withdraw_fee > ZERO:
+                        return src_net.withdraw_fee
+                    override_fee = self.get_withdrawal_fee_override(
+                        from_key,
+                        asset_key,
+                        src_net.network,
+                    )
+                    if override_fee is not None:
+                        return override_fee
+                    return amount * fallback_fee_pct
+
+                # Pick cheapest active network (by effective fee, tie-break by fastest confirm)
                 best_src, best_dst = min(
                     candidates,
                     key=lambda pair_nets: (
-                        pair_nets[0].withdraw_fee,
+                        _effective_candidate_fee(pair_nets[0]),
                         pair_nets[1].min_confirm,
                     ),
                 )
@@ -461,11 +509,7 @@ class ExchangeRulesRegistry:
                 confirms = max(best_dst.min_confirm, 1)
                 chain_delay_ms = self._default_withdraw_processing_ms + (confirms * block_ms)
                 effective_delay_ms = max(fallback_delay_ms, chain_delay_ms) if fallback_delay_ms > 0 else chain_delay_ms
-                effective_fee = (
-                    best_src.withdraw_fee
-                    if best_src.withdraw_fee > ZERO
-                    else (amount * fallback_fee_pct)
-                )
+                effective_fee = _effective_candidate_fee(best_src)
                 return TransferCheckResult(
                     allowed=True,
                     reason=None,
@@ -474,8 +518,11 @@ class ExchangeRulesRegistry:
                     estimated_delay_ms=effective_delay_ms,
                 )
 
-        # Fallback when network lists are absent: honor global deposit/withdraw flags
-        fallback_fee = amount * fallback_fee_pct
+        # Fallback when network lists are absent: check flat override before percentage fallback
+        override_fallback = self.get_withdrawal_fee_override(from_key, asset_key, None)
+        fallback_fee = (
+            override_fallback if override_fallback is not None else (amount * fallback_fee_pct)
+        )
         return TransferCheckResult(
             allowed=True,
             reason=None,

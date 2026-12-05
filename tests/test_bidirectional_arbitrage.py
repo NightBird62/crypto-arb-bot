@@ -303,6 +303,7 @@ async def test_engine_logs_routes_and_sqlite_persists_both_directions(
     db_file = tmp_path / "bidirectional_trades.db"
     config["storage"] = {"db_path": str(db_file)}
     config["simulation"] = {"enabled": False}
+    config["risk"]["min_spread_pct"] = "0.20"
     config["risk"]["default_trade_size_usdt"] = "50.0"
     config["fees"] = {
         "default_taker_fee": "0.001",

@@ -57,7 +57,8 @@ def test_config_pairs_spot_compatibility_and_no_duplicates() -> None:
     binance_feed = next(f for f in feeds if isinstance(f, BinanceFeed))
     bybit_feed = next(f for f in feeds if isinstance(f, BybitFeed))
 
-    assert len(binance_feed._streams) == len(pairs)
+    expected_binance_streams = len(pairs) * 2 if binance_feed._enable_realtime_bbo else len(pairs)
+    assert len(binance_feed._streams) == expected_binance_streams
     assert len(bybit_feed._topics) == len(pairs)
     assert "bonkusdt@depth20@100ms" in binance_feed._streams
     assert "flokiusdt@depth20@100ms" in binance_feed._streams

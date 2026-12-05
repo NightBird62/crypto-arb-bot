@@ -32,6 +32,7 @@ class BinanceFeed(ExchangeFeed):
         max_backoff_s: int = 60,
         stream_type: str = "bookTicker",
         depth_update_ms: int = 100,
+        enable_realtime_bbo: bool = False,
         quote_refresh_interval_ms: int = 0,
         max_ws_rtt_ms: int = 1500,
         rtt_probe_interval_s: int = 5,
@@ -56,6 +57,7 @@ class BinanceFeed(ExchangeFeed):
         self._max_backoff_s = max_backoff_s
         self._stream_type = stream_type
         self._depth_update_ms = depth_update_ms
+        self._enable_realtime_bbo = bool(enable_realtime_bbo) and stream_type == "depth20"
 
         self._symbol_map: dict[str, str] = {
             pair.replace("/", "").upper(): pair for pair in pairs
@@ -65,6 +67,10 @@ class BinanceFeed(ExchangeFeed):
             self._streams: list[str] = [
                 f"{pair.replace('/', '').lower()}{suffix}" for pair in pairs
             ]
+            if self._enable_realtime_bbo:
+                self._streams.extend(
+                    f"{pair.replace('/', '').lower()}@bookTicker" for pair in pairs
+                )
         else:
             self._streams = [
                 f"{pair.replace('/', '').lower()}@bookTicker" for pair in pairs
@@ -224,6 +230,22 @@ class BinanceFeed(ExchangeFeed):
             if has_server_ts
             else time.time_ns() // 1_000_000
         )
+
+        if self._enable_realtime_bbo and symbol in self._last_orderbooks:
+            cached_book = self._last_orderbooks[symbol]
+            overlaid_bids: list[OrderBookLevel] = [(bid_price, bid_volume)] + [
+                lvl for lvl in cached_book.bids if lvl[0] < bid_price
+            ]
+            overlaid_asks: list[OrderBookLevel] = [(ask_price, ask_volume)] + [
+                lvl for lvl in cached_book.asks if lvl[0] > ask_price
+            ]
+            self._last_orderbooks[symbol] = OrderBookSnapshot(
+                exchange="binance",
+                symbol=symbol,
+                bids=overlaid_bids,
+                asks=overlaid_asks,
+                timestamp_ms=timestamp_ms,
+            )
 
         return Quote(
             exchange="binance",

@@ -21,6 +21,7 @@ from arb_bot.core.market_impact import (
     InstantTopOfBookFillModel,
     OrderBookFillModel,
 )
+from arb_bot.core.market_state import MarketState
 from arb_bot.core.models import ExecutionResult, OrderBookSnapshot, Quote, TradeSignal
 from arb_bot.core.rest_simulator import SimulatedRestOrderClient
 
@@ -55,6 +56,38 @@ class SettledRebalanceFee:
     fee_amount: Decimal
     fee_usdt: Decimal
     timestamp_ms: int
+
+
+@dataclass(frozen=True)
+class PortfolioValuation:
+    """Exact Decimal Mark-to-Market valuation across all exchange wallets."""
+
+    timestamp_ms: int
+    total_equity_usdt: Decimal
+    initial_equity_usdt: Decimal
+    unpriced_assets: tuple[str, ...]
+    asset_values_usdt: dict[str, Decimal]
+
+
+@dataclass(frozen=True)
+class DeferredUnwindContext:
+    """State of an executed asymmetric primary fill awaiting a delayed one-leg market unwind."""
+
+    signal_id: str
+    signal: TradeSignal
+    base_asset: str
+    quote_asset: str
+    unwind_exchange: str
+    unwind_side: str
+    unwind_target_vol: Decimal
+    buy_vol: Decimal
+    sell_vol: Decimal
+    executed_buy_price: Decimal
+    executed_sell_price: Decimal
+    buy_notional: Decimal
+    sell_notional: Decimal
+    primary_fees_usdt: Decimal
+    primary_settled_at_ms: int
 
 
 def _to_strict_decimal(value: Any, field_name: str) -> Decimal:
@@ -199,6 +232,16 @@ class PaperExecutor(ExecutionEngine):
             ex: dict(wallet)
             for ex, wallet in self._balances.items()
         }
+        self._initial_asset_entry_prices: dict[str, Decimal] = {"USDT": ONE}
+        self._initial_asset_quantities: dict[str, Decimal] = {}
+        self._rebuild_initial_asset_quantities()
+
+    def _rebuild_initial_asset_quantities(self) -> None:
+        totals: dict[str, Decimal] = {}
+        for wallet in self._initial_balances_snapshot.values():
+            for asset, amt in wallet.items():
+                totals[asset] = totals.get(asset, ZERO) + amt
+        self._initial_asset_quantities = totals
 
     def reset_balances(self) -> None:
         """Restore virtual exchange wallets to their initial configured balances."""
@@ -209,6 +252,8 @@ class PaperExecutor(ExecutionEngine):
         self._pending_transfers.clear()
         self._settled_rebalance_fees.clear()
         self._asset_reference_prices = {"USDT": ONE}
+        self._initial_asset_entry_prices = {"USDT": ONE}
+        self._rebuild_initial_asset_quantities()
 
     def update_parameters(
         self,
@@ -629,15 +674,100 @@ class PaperExecutor(ExecutionEngine):
                 rounding=ROUND_DOWN,
             )
             for ex_wallet in self._balances.values():
-                ex_wallet.setdefault(quote_asset, self._initial_usdt_balance)
-                ex_wallet.setdefault(base_asset, default_base)
+                if quote_asset not in ex_wallet:
+                    ex_wallet[quote_asset] = self._initial_usdt_balance
+                    self._initial_asset_quantities[quote_asset] = (
+                        self._initial_asset_quantities.get(quote_asset, ZERO)
+                        + self._initial_usdt_balance
+                    )
+                if base_asset not in ex_wallet:
+                    ex_wallet[base_asset] = default_base
+                    self._initial_asset_quantities[base_asset] = (
+                        self._initial_asset_quantities.get(base_asset, ZERO) + default_base
+                    )
+            self._initial_asset_entry_prices.setdefault(base_asset, reference_price)
 
         wallet = self._balances.setdefault(exchange.lower(), {})
         if quote_asset not in wallet:
             wallet[quote_asset] = self._initial_usdt_balance
+            self._initial_asset_quantities[quote_asset] = (
+                self._initial_asset_quantities.get(quote_asset, ZERO)
+                + self._initial_usdt_balance
+            )
         if base_asset not in wallet:
             wallet[base_asset] = default_base
+            self._initial_asset_quantities[base_asset] = (
+                self._initial_asset_quantities.get(base_asset, ZERO) + default_base
+            )
+            if reference_price is not None and reference_price > ZERO:
+                self._initial_asset_entry_prices.setdefault(base_asset, reference_price)
         return wallet
+
+    def compute_portfolio_valuation(
+        self,
+        market_state: MarketState,
+        *,
+        max_quote_age_ms: int | None = None,
+        now_ms: int | None = None,
+    ) -> PortfolioValuation:
+        """Compute exact Decimal Mark-to-Market equity across all exchanges using live mid-prices."""
+        ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        two = Decimal("2")
+
+        current_totals: dict[str, Decimal] = {}
+        for wallet in self._balances.values():
+            for asset, amt in wallet.items():
+                current_totals[asset] = current_totals.get(asset, ZERO) + amt
+        for xfer in self._pending_transfers:
+            current_totals[xfer.asset] = current_totals.get(xfer.asset, ZERO) + xfer.receive_amount
+
+        all_assets = sorted(set(current_totals.keys()) | set(self._initial_asset_quantities.keys()))
+        total_equity_usdt = ZERO
+        initial_equity_usdt = ZERO
+        unpriced_assets: list[str] = []
+        asset_values_usdt: dict[str, Decimal] = {}
+
+        for asset in all_assets:
+            cur_qty = current_totals.get(asset, ZERO)
+            init_qty = self._initial_asset_quantities.get(asset, ZERO)
+            if cur_qty == ZERO and init_qty == ZERO:
+                continue
+
+            if asset == "USDT":
+                mid_price: Decimal | None = ONE
+            else:
+                pair_quotes = market_state.get_pair_quotes(f"{asset}/USDT")
+                mids: list[Decimal] = []
+                for q in pair_quotes.values():
+                    if q.bid_price <= ZERO or q.ask_price <= ZERO:
+                        continue
+                    if max_quote_age_ms is not None and not market_state.is_quote_fresh(
+                        q, max_quote_age_ms, now_ms=ts_ms
+                    ):
+                        continue
+                    mids.append((q.bid_price + q.ask_price) / two)
+                mid_price = (sum(mids, ZERO) / Decimal(len(mids))) if mids else None
+
+            if mid_price is None:
+                unpriced_assets.append(asset)
+                continue
+
+            self._initial_asset_entry_prices.setdefault(asset, mid_price)
+            entry_price = self._initial_asset_entry_prices[asset]
+            val_usdt = (cur_qty * mid_price).quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN)
+            init_val_usdt = (init_qty * entry_price).quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN)
+
+            asset_values_usdt[asset] = val_usdt
+            total_equity_usdt += val_usdt
+            initial_equity_usdt += init_val_usdt
+
+        return PortfolioValuation(
+            timestamp_ms=ts_ms,
+            total_equity_usdt=total_equity_usdt,
+            initial_equity_usdt=initial_equity_usdt,
+            unpriced_assets=tuple(unpriced_assets),
+            asset_values_usdt=asset_values_usdt,
+        )
 
     def _simulate_leg(
         self,
@@ -648,19 +778,28 @@ class PaperExecutor(ExecutionEngine):
         fallback_price: Decimal,
         *,
         limit_price: Decimal | None = None,
+        update_rate: Decimal | None = None,
     ) -> FillSimulation:
         """Simulate a single leg fill using L2 orderbook when available, else Quote/signal."""
         if book is not None:
             book_fn = getattr(self._fill_model, "simulate_fill_from_book", None)
             if callable(book_fn):
-                if limit_price is not None and "limit_price" in inspect.signature(book_fn).parameters:
-                    return book_fn(side, book, target_volume, limit_price=limit_price)
-                return book_fn(side, book, target_volume)
+                params = inspect.signature(book_fn).parameters
+                kwargs: dict[str, Any] = {}
+                if limit_price is not None and "limit_price" in params:
+                    kwargs["limit_price"] = limit_price
+                if update_rate is not None and "update_rate" in params:
+                    kwargs["update_rate"] = update_rate
+                return book_fn(side, book, target_volume, **kwargs)
         if quote is not None:
             sim_fn = self._fill_model.simulate_fill
-            if limit_price is not None and "limit_price" in inspect.signature(sim_fn).parameters:
-                return sim_fn(side, quote, target_volume, limit_price=limit_price)
-            return sim_fn(side, quote, target_volume)
+            params = inspect.signature(sim_fn).parameters
+            kwargs = {}
+            if limit_price is not None and "limit_price" in params:
+                kwargs["limit_price"] = limit_price
+            if update_rate is not None and "update_rate" in params:
+                kwargs["update_rate"] = update_rate
+            return sim_fn(side, quote, target_volume, **kwargs)
         return FillSimulation(
             filled_volume=target_volume,
             avg_price=fallback_price,
@@ -716,6 +855,146 @@ class PaperExecutor(ExecutionEngine):
             timestamp_ms=now_ms,
         )
 
+    def complete_deferred_unwind(
+        self,
+        ctx: DeferredUnwindContext,
+        *,
+        unwind_quote: Quote | None = None,
+        unwind_book: OrderBookSnapshot | None = None,
+        now_ms: int | None = None,
+        update_rate: Decimal | None = None,
+    ) -> tuple[ExecutionResult, Decimal]:
+        """Execute market unwind against arrival book/quote and return `(ExecutionResult, unwind_vol)`."""
+        ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        signal = ctx.signal
+        fees_total_usdt = ctx.primary_fees_usdt
+
+        if ctx.unwind_side == "sell":
+            buy_wallet = self._ensure_wallet_assets(
+                signal.buy_exchange,
+                ctx.base_asset,
+                ctx.quote_asset,
+                reference_price=ctx.executed_buy_price,
+            )
+            buy_fee_rate = self.get_taker_fee(signal.buy_exchange)
+            unwind_target = (
+                self._round_exchange_qty(
+                    signal.buy_exchange,
+                    signal.pair,
+                    min(ctx.unwind_target_vol, buy_wallet[ctx.base_asset]),
+                )
+                if self._rules_registry is not None
+                else min(ctx.unwind_target_vol, buy_wallet[ctx.base_asset])
+            )
+            unwind_sim = self._simulate_leg(
+                "sell",
+                unwind_quote,
+                unwind_book,
+                unwind_target,
+                ctx.executed_buy_price,
+                update_rate=update_rate,
+            )
+            unwind_vol = min(unwind_target, unwind_sim.filled_volume, buy_wallet[ctx.base_asset])
+            if self._rules_registry is not None:
+                unwind_vol = self._round_exchange_qty(signal.buy_exchange, signal.pair, unwind_vol)
+            unwind_notional = unwind_vol * unwind_sim.avg_price
+            unwind_fee = unwind_notional * buy_fee_rate
+            if unwind_vol > ZERO:
+                buy_wallet[ctx.base_asset] -= unwind_vol
+                buy_wallet[ctx.quote_asset] += unwind_notional - unwind_fee
+            fees_total_usdt += unwind_fee
+            closed_buy_vol = ctx.sell_vol + unwind_vol
+            closed_buy_cost = closed_buy_vol * ctx.executed_buy_price
+            net_pnl_usdt = (ctx.sell_notional + unwind_notional - closed_buy_cost) - fees_total_usdt
+            volume = closed_buy_vol if closed_buy_vol > ZERO else ctx.buy_vol
+            logger.warning(
+                "One-leg fill market-unwound | pair={} | bought={} | sold={} | unwound_sell={}@{} | net_pnl_usdt={}",
+                signal.pair,
+                ctx.buy_vol,
+                ctx.sell_vol,
+                unwind_vol,
+                unwind_sim.avg_price,
+                net_pnl_usdt,
+            )
+        else:
+            sell_wallet = self._ensure_wallet_assets(
+                signal.sell_exchange,
+                ctx.base_asset,
+                ctx.quote_asset,
+                reference_price=ctx.executed_sell_price,
+            )
+            sell_fee_rate = self.get_taker_fee(signal.sell_exchange)
+            unwind_target = (
+                self._round_exchange_qty(signal.sell_exchange, signal.pair, ctx.unwind_target_vol)
+                if self._rules_registry is not None
+                else ctx.unwind_target_vol
+            )
+            unwind_sim = self._simulate_leg(
+                "buy",
+                unwind_quote,
+                unwind_book,
+                unwind_target,
+                ctx.executed_sell_price,
+                update_rate=update_rate,
+            )
+            unwind_vol = min(unwind_target, unwind_sim.filled_volume)
+            if unwind_vol > ZERO and unwind_sim.avg_price > ZERO:
+                max_affordable = (
+                    sell_wallet[ctx.quote_asset] / (unwind_sim.avg_price * (ONE + sell_fee_rate))
+                ).quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN)
+                unwind_vol = min(unwind_vol, max_affordable)
+                if self._rules_registry is not None:
+                    unwind_vol = self._round_exchange_qty(
+                        signal.sell_exchange,
+                        signal.pair,
+                        unwind_vol,
+                    )
+            unwind_notional = unwind_vol * unwind_sim.avg_price
+            unwind_fee = unwind_notional * sell_fee_rate
+            if unwind_vol > ZERO:
+                if self._fee_currency_mode == "base_on_buy":
+                    unwind_fee_base = (unwind_vol * sell_fee_rate).quantize(
+                        VOLUME_QUANTIZE,
+                        rounding=ROUND_DOWN,
+                    )
+                    sell_wallet[ctx.quote_asset] -= unwind_notional
+                    sell_wallet[ctx.base_asset] += unwind_vol - unwind_fee_base
+                    unwind_fee = unwind_fee_base * unwind_sim.avg_price
+                else:
+                    sell_wallet[ctx.quote_asset] -= unwind_notional + unwind_fee
+                    sell_wallet[ctx.base_asset] += unwind_vol
+            fees_total_usdt += unwind_fee
+            closed_sell_vol = ctx.buy_vol + unwind_vol
+            closed_sell_rev = closed_sell_vol * ctx.executed_sell_price
+            net_pnl_usdt = (closed_sell_rev - ctx.buy_notional - unwind_notional) - fees_total_usdt
+            volume = closed_sell_vol if closed_sell_vol > ZERO else ctx.sell_vol
+            logger.warning(
+                "One-leg fill market-unwound | pair={} | bought={} | sold={} | unwound_buy={}@{} | net_pnl_usdt={}",
+                signal.pair,
+                ctx.buy_vol,
+                ctx.sell_vol,
+                unwind_vol,
+                unwind_sim.avg_price,
+                net_pnl_usdt,
+            )
+
+        return (
+            ExecutionResult(
+                signal_id=ctx.signal_id,
+                buy_exchange=signal.buy_exchange,
+                sell_exchange=signal.sell_exchange,
+                executed_buy_price=ctx.executed_buy_price,
+                executed_sell_price=ctx.executed_sell_price,
+                volume=volume,
+                net_pnl_usdt=net_pnl_usdt,
+                fees_total_usdt=fees_total_usdt,
+                success=True,
+                error_message=None,
+                timestamp_ms=ts_ms,
+            ),
+            unwind_vol,
+        )
+
     async def execute_arbitrage(
         self,
         signal: TradeSignal,
@@ -727,8 +1006,39 @@ class PaperExecutor(ExecutionEngine):
         submitted_buy_price: Decimal | None = None,
         submitted_sell_price: Decimal | None = None,
         now_ms: int | None = None,
+        update_rate: Decimal | None = None,
     ) -> ExecutionResult:
         """Simulate market-order buy on `buy_exchange` and sell on `sell_exchange`."""
+        result, _ = await self.execute_primary_legs(
+            signal,
+            buy_quote=buy_quote,
+            sell_quote=sell_quote,
+            buy_book=buy_book,
+            sell_book=sell_book,
+            submitted_buy_price=submitted_buy_price,
+            submitted_sell_price=submitted_sell_price,
+            now_ms=now_ms,
+            defer_one_leg_unwind=False,
+            update_rate=update_rate,
+        )
+        assert result is not None
+        return result
+
+    async def execute_primary_legs(
+        self,
+        signal: TradeSignal,
+        *,
+        buy_quote: Quote | None = None,
+        sell_quote: Quote | None = None,
+        buy_book: OrderBookSnapshot | None = None,
+        sell_book: OrderBookSnapshot | None = None,
+        submitted_buy_price: Decimal | None = None,
+        submitted_sell_price: Decimal | None = None,
+        now_ms: int | None = None,
+        defer_one_leg_unwind: bool = False,
+        update_rate: Decimal | None = None,
+    ) -> tuple[ExecutionResult | None, DeferredUnwindContext | None]:
+        """Execute primary legs and either finalize immediately or return a DeferredUnwindContext."""
         signal_id = f"{signal.pair}:{uuid.uuid4().hex}"
         ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
         self.process_pending_transfers(ts_ms)
@@ -736,23 +1046,29 @@ class PaperExecutor(ExecutionEngine):
         try:
             base_asset, quote_asset = _split_pair(signal.pair)
         except ValueError as exc:
-            return self._failed_result(
-                signal_id=signal_id,
-                signal=signal,
-                buy_price=signal.buy_price,
-                sell_price=signal.sell_price,
-                error_message=str(exc),
-                now_ms=ts_ms,
+            return (
+                self._failed_result(
+                    signal_id=signal_id,
+                    signal=signal,
+                    buy_price=signal.buy_price,
+                    sell_price=signal.sell_price,
+                    error_message=str(exc),
+                    now_ms=ts_ms,
+                ),
+                None,
             )
 
         if signal.buy_price <= ZERO or signal.sell_price <= ZERO:
-            return self._failed_result(
-                signal_id=signal_id,
-                signal=signal,
-                buy_price=signal.buy_price,
-                sell_price=signal.sell_price,
-                error_message="Buy and sell prices must be strictly positive.",
-                now_ms=ts_ms,
+            return (
+                self._failed_result(
+                    signal_id=signal_id,
+                    signal=signal,
+                    buy_price=signal.buy_price,
+                    sell_price=signal.sell_price,
+                    error_message="Buy and sell prices must be strictly positive.",
+                    now_ms=ts_ms,
+                ),
+                None,
             )
 
         self._asset_reference_prices[base_asset] = signal.buy_price
@@ -787,13 +1103,16 @@ class PaperExecutor(ExecutionEngine):
                 sell_price=sell_limit_price or signal.sell_price,
             )
             if sizing.error is not None:
-                return self._failed_result(
-                    signal_id=signal_id,
-                    signal=signal,
-                    buy_price=signal.buy_price,
-                    sell_price=signal.sell_price,
-                    error_message=sizing.error,
-                    now_ms=ts_ms,
+                return (
+                    self._failed_result(
+                        signal_id=signal_id,
+                        signal=signal,
+                        buy_price=signal.buy_price,
+                        sell_price=signal.sell_price,
+                        error_message=sizing.error,
+                        now_ms=ts_ms,
+                    ),
+                    None,
                 )
             target_volume = sizing.buy_qty
         else:
@@ -803,13 +1122,16 @@ class PaperExecutor(ExecutionEngine):
             )
 
         if target_volume <= ZERO:
-            return self._failed_result(
-                signal_id=signal_id,
-                signal=signal,
-                buy_price=signal.buy_price,
-                sell_price=signal.sell_price,
-                error_message="Calculated trade volume rounded down to zero.",
-                now_ms=ts_ms,
+            return (
+                self._failed_result(
+                    signal_id=signal_id,
+                    signal=signal,
+                    buy_price=signal.buy_price,
+                    sell_price=signal.sell_price,
+                    error_message="Calculated trade volume rounded down to zero.",
+                    now_ms=ts_ms,
+                ),
+                None,
             )
 
         if self._require_open_transfers and self._rules_registry is not None:
@@ -822,13 +1144,16 @@ class PaperExecutor(ExecutionEngine):
                 require_known_wallets=self._require_known_wallets,
             )
             if not transferable:
-                return self._failed_result(
-                    signal_id=signal_id,
-                    signal=signal,
-                    buy_price=signal.buy_price,
-                    sell_price=signal.sell_price,
-                    error_message=block_reason or "Transfers suspended for pair.",
-                    now_ms=ts_ms,
+                return (
+                    self._failed_result(
+                        signal_id=signal_id,
+                        signal=signal,
+                        buy_price=signal.buy_price,
+                        sell_price=signal.sell_price,
+                        error_message=block_reason or "Transfers suspended for pair.",
+                        now_ms=ts_ms,
+                    ),
+                    None,
                 )
 
         buy_wallet = self._ensure_wallet_assets(
@@ -864,13 +1189,16 @@ class PaperExecutor(ExecutionEngine):
                 f"have {buy_wallet[quote_asset]}, need {est_buy_debit}"
             )
             logger.warning("Paper execution failed | {}", err)
-            return self._failed_result(
-                signal_id=signal_id,
-                signal=signal,
-                buy_price=signal.buy_price,
-                sell_price=signal.sell_price,
-                error_message=err,
-                now_ms=ts_ms,
+            return (
+                self._failed_result(
+                    signal_id=signal_id,
+                    signal=signal,
+                    buy_price=signal.buy_price,
+                    sell_price=signal.sell_price,
+                    error_message=err,
+                    now_ms=ts_ms,
+                ),
+                None,
             )
 
         can_cover_base_pre = sell_wallet[base_asset] >= target_volume or (
@@ -882,13 +1210,16 @@ class PaperExecutor(ExecutionEngine):
                 f"have {sell_wallet[base_asset]}, need {target_volume}"
             )
             logger.warning("Paper execution failed | {}", err)
-            return self._failed_result(
-                signal_id=signal_id,
-                signal=signal,
-                buy_price=signal.buy_price,
-                sell_price=signal.sell_price,
-                error_message=err,
-                now_ms=ts_ms,
+            return (
+                self._failed_result(
+                    signal_id=signal_id,
+                    signal=signal,
+                    buy_price=signal.buy_price,
+                    sell_price=signal.sell_price,
+                    error_message=err,
+                    now_ms=ts_ms,
+                ),
+                None,
             )
 
         if self._auto_rebalance:
@@ -914,13 +1245,16 @@ class PaperExecutor(ExecutionEngine):
             if transit_msgs_pre:
                 err = "; ".join(transit_msgs_pre)
                 logger.info("Paper execution deferred by rebalance transit | {}", err)
-                return self._failed_result(
-                    signal_id=signal_id,
-                    signal=signal,
-                    buy_price=signal.buy_price,
-                    sell_price=signal.sell_price,
-                    error_message=err,
-                    now_ms=ts_ms,
+                return (
+                    self._failed_result(
+                        signal_id=signal_id,
+                        signal=signal,
+                        buy_price=signal.buy_price,
+                        sell_price=signal.sell_price,
+                        error_message=err,
+                        now_ms=ts_ms,
+                    ),
+                    None,
                 )
 
         # Simulate Shadow Mode REST order dispatch (payload validation & HTTP 429 rate limits)
@@ -951,15 +1285,34 @@ class PaperExecutor(ExecutionEngine):
             sell_rest_ok = sell_ack.accepted
             buy_rest_err = buy_ack.error_message
             sell_rest_err = sell_ack.error_message
+            if buy_ack.ambiguous_fill:
+                buy_rest_ok = self._rest_client.reconcile_ambiguous_order(buy_ack)
+                logger.warning(
+                    "Reconciled ambiguous buy REST timeout | exchange={} | cid={} | confirmed_filled={}",
+                    signal.buy_exchange,
+                    buy_ack.client_order_id,
+                    buy_rest_ok,
+                )
+            if sell_ack.ambiguous_fill:
+                sell_rest_ok = self._rest_client.reconcile_ambiguous_order(sell_ack)
+                logger.warning(
+                    "Reconciled ambiguous sell REST timeout | exchange={} | cid={} | confirmed_filled={}",
+                    signal.sell_exchange,
+                    sell_ack.client_order_id,
+                    sell_rest_ok,
+                )
             if not buy_rest_ok and not sell_rest_ok:
                 err_msg = "; ".join(e for e in (buy_rest_err, sell_rest_err) if e) or "REST orders rejected."
-                return self._failed_result(
-                    signal_id=signal_id,
-                    signal=signal,
-                    buy_price=signal.buy_price,
-                    sell_price=signal.sell_price,
-                    error_message=err_msg,
-                    now_ms=ts_ms,
+                return (
+                    self._failed_result(
+                        signal_id=signal_id,
+                        signal=signal,
+                        buy_price=signal.buy_price,
+                        sell_price=signal.sell_price,
+                        error_message=err_msg,
+                        now_ms=ts_ms,
+                    ),
+                    None,
                 )
 
         buy_sim = (
@@ -970,6 +1323,7 @@ class PaperExecutor(ExecutionEngine):
                 target_volume,
                 signal.buy_price,
                 limit_price=buy_limit_price,
+                update_rate=update_rate,
             )
             if buy_rest_ok
             else FillSimulation(
@@ -989,6 +1343,7 @@ class PaperExecutor(ExecutionEngine):
                 target_volume,
                 signal.sell_price,
                 limit_price=sell_limit_price,
+                update_rate=update_rate,
             )
             if sell_rest_ok
             else FillSimulation(
@@ -1027,13 +1382,16 @@ class PaperExecutor(ExecutionEngine):
         if buy_sim.filled_volume <= ZERO and sell_sim.filled_volume <= ZERO:
             err = buy_sim.reason or sell_sim.reason or "Zero fillable book liquidity."
             logger.warning("Paper execution rejected by book depth | pair={} | {}", signal.pair, err)
-            return self._failed_result(
-                signal_id=signal_id,
-                signal=signal,
-                buy_price=signal.buy_price,
-                sell_price=signal.sell_price,
-                error_message=err,
-                now_ms=ts_ms,
+            return (
+                self._failed_result(
+                    signal_id=signal_id,
+                    signal=signal,
+                    buy_price=signal.buy_price,
+                    sell_price=signal.sell_price,
+                    error_message=err,
+                    now_ms=ts_ms,
+                ),
+                None,
             )
 
         if not self._unwind_one_leg:
@@ -1046,13 +1404,16 @@ class PaperExecutor(ExecutionEngine):
             if matched_volume <= ZERO:
                 err = buy_sim.reason or sell_sim.reason or "Zero fillable book liquidity."
                 logger.warning("Paper execution rejected by book depth | pair={} | {}", signal.pair, err)
-                return self._failed_result(
-                    signal_id=signal_id,
-                    signal=signal,
-                    buy_price=signal.buy_price,
-                    sell_price=signal.sell_price,
-                    error_message=err,
-                    now_ms=ts_ms,
+                return (
+                    self._failed_result(
+                        signal_id=signal_id,
+                        signal=signal,
+                        buy_price=signal.buy_price,
+                        sell_price=signal.sell_price,
+                        error_message=err,
+                        now_ms=ts_ms,
+                    ),
+                    None,
                 )
             if matched_volume != buy_sim.filled_volume:
                 buy_sim = self._simulate_leg(
@@ -1103,13 +1464,16 @@ class PaperExecutor(ExecutionEngine):
                 f"have {buy_wallet[quote_asset]}, need {total_buy_debit}"
             )
             logger.warning("Paper execution failed | {}", err)
-            return self._failed_result(
-                signal_id=signal_id,
-                signal=signal,
-                buy_price=executed_buy_price,
-                sell_price=executed_sell_price,
-                error_message=err,
-                now_ms=ts_ms,
+            return (
+                self._failed_result(
+                    signal_id=signal_id,
+                    signal=signal,
+                    buy_price=executed_buy_price,
+                    sell_price=executed_sell_price,
+                    error_message=err,
+                    now_ms=ts_ms,
+                ),
+                None,
             )
 
         can_cover_base = sell_wallet[base_asset] >= sell_vol or (
@@ -1121,13 +1485,16 @@ class PaperExecutor(ExecutionEngine):
                 f"have {sell_wallet[base_asset]}, need {sell_vol}"
             )
             logger.warning("Paper execution failed | {}", err)
-            return self._failed_result(
-                signal_id=signal_id,
-                signal=signal,
-                buy_price=executed_buy_price,
-                sell_price=executed_sell_price,
-                error_message=err,
-                now_ms=ts_ms,
+            return (
+                self._failed_result(
+                    signal_id=signal_id,
+                    signal=signal,
+                    buy_price=executed_buy_price,
+                    sell_price=executed_sell_price,
+                    error_message=err,
+                    now_ms=ts_ms,
+                ),
+                None,
             )
 
         if self._auto_rebalance:
@@ -1153,13 +1520,16 @@ class PaperExecutor(ExecutionEngine):
             if transit_msgs:
                 err = "; ".join(transit_msgs)
                 logger.info("Paper execution deferred by rebalance transit | {}", err)
-                return self._failed_result(
-                    signal_id=signal_id,
-                    signal=signal,
-                    buy_price=executed_buy_price,
-                    sell_price=executed_sell_price,
-                    error_message=err,
-                    now_ms=ts_ms,
+                return (
+                    self._failed_result(
+                        signal_id=signal_id,
+                        signal=signal,
+                        buy_price=executed_buy_price,
+                        sell_price=executed_sell_price,
+                        error_message=err,
+                        now_ms=ts_ms,
+                    ),
+                    None,
                 )
 
         if buy_sim.slippage_bps > ZERO or sell_sim.slippage_bps > ZERO or min(buy_vol, sell_vol) < target_volume:
@@ -1188,101 +1558,96 @@ class PaperExecutor(ExecutionEngine):
         if buy_vol == sell_vol:
             net_pnl_usdt = (sell_notional - buy_notional) - fees_total_usdt
             volume = buy_vol
-        else:
-            # Asymmetric fill -> market-unwind excess one-leg exposure on the larger leg's exchange
-            if buy_vol > sell_vol:
-                acquired_base = (
-                    buy_received_base
-                    if self._fee_currency_mode == "base_on_buy"
-                    else buy_vol
-                )
-                excess = max(ZERO, acquired_base - sell_vol)
-                unwind_target = (
-                    self._round_exchange_qty(
-                        signal.buy_exchange,
-                        signal.pair,
-                        min(excess, buy_wallet[base_asset]),
-                    )
-                    if self._rules_registry is not None
-                    else min(excess, buy_wallet[base_asset])
-                )
-                unwind_sim = self._simulate_leg("sell", buy_quote, buy_book, unwind_target, executed_buy_price)
-                unwind_vol = min(unwind_target, unwind_sim.filled_volume, buy_wallet[base_asset])
-                if self._rules_registry is not None:
-                    unwind_vol = self._round_exchange_qty(signal.buy_exchange, signal.pair, unwind_vol)
-                unwind_notional = unwind_vol * unwind_sim.avg_price
-                unwind_fee = unwind_notional * buy_fee_rate
-                if unwind_vol > ZERO:
-                    buy_wallet[base_asset] -= unwind_vol
-                    buy_wallet[quote_asset] += unwind_notional - unwind_fee
-                fees_total_usdt += unwind_fee
-                closed_buy_vol = sell_vol + unwind_vol
-                closed_buy_cost = closed_buy_vol * executed_buy_price
-                net_pnl_usdt = (sell_notional + unwind_notional - closed_buy_cost) - fees_total_usdt
-                volume = closed_buy_vol if closed_buy_vol > ZERO else buy_vol
-                logger.warning(
-                    "One-leg fill market-unwound | pair={} | bought={} | sold={} | unwound_sell={}@{} | net_pnl_usdt={}",
-                    signal.pair,
-                    buy_vol,
-                    sell_vol,
-                    unwind_vol,
-                    unwind_sim.avg_price,
-                    net_pnl_usdt,
-                )
-            else:
-                excess = sell_vol - buy_vol
-                unwind_target = (
-                    self._round_exchange_qty(signal.sell_exchange, signal.pair, excess)
-                    if self._rules_registry is not None
-                    else excess
-                )
-                unwind_sim = self._simulate_leg("buy", sell_quote, sell_book, unwind_target, executed_sell_price)
-                unwind_vol = min(unwind_target, unwind_sim.filled_volume)
-                if unwind_vol > ZERO and unwind_sim.avg_price > ZERO:
-                    max_affordable = (
-                        sell_wallet[quote_asset] / (unwind_sim.avg_price * (ONE + sell_fee_rate))
-                    ).quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN)
-                    unwind_vol = min(unwind_vol, max_affordable)
-                    if self._rules_registry is not None:
-                        unwind_vol = self._round_exchange_qty(signal.sell_exchange, signal.pair, unwind_vol)
-                unwind_notional = unwind_vol * unwind_sim.avg_price
-                unwind_fee = unwind_notional * sell_fee_rate
-                if unwind_vol > ZERO:
-                    if self._fee_currency_mode == "base_on_buy":
-                        unwind_fee_base = (unwind_vol * sell_fee_rate).quantize(
-                            VOLUME_QUANTIZE, rounding=ROUND_DOWN
-                        )
-                        sell_wallet[quote_asset] -= unwind_notional
-                        sell_wallet[base_asset] += unwind_vol - unwind_fee_base
-                        unwind_fee = unwind_fee_base * unwind_sim.avg_price
-                    else:
-                        sell_wallet[quote_asset] -= unwind_notional + unwind_fee
-                        sell_wallet[base_asset] += unwind_vol
-                fees_total_usdt += unwind_fee
-                closed_sell_vol = buy_vol + unwind_vol
-                closed_sell_rev = closed_sell_vol * executed_sell_price
-                net_pnl_usdt = (closed_sell_rev - buy_notional - unwind_notional) - fees_total_usdt
-                volume = closed_sell_vol if closed_sell_vol > ZERO else sell_vol
-                logger.warning(
-                    "One-leg fill market-unwound | pair={} | bought={} | sold={} | unwound_buy={}@{} | net_pnl_usdt={}",
-                    signal.pair,
-                    buy_vol,
-                    sell_vol,
-                    unwind_vol,
-                    unwind_sim.avg_price,
-                    net_pnl_usdt,
-                )
+            return (
+                ExecutionResult(
+                    signal_id=signal_id,
+                    buy_exchange=signal.buy_exchange,
+                    sell_exchange=signal.sell_exchange,
+                    executed_buy_price=executed_buy_price,
+                    executed_sell_price=executed_sell_price,
+                    volume=volume,
+                    net_pnl_usdt=net_pnl_usdt,
+                    fees_total_usdt=fees_total_usdt,
+                    success=True,
+                    error_message=None,
+                    timestamp_ms=ts_ms,
+                ),
+                None,
+            )
 
-        return ExecutionResult(
+        # Asymmetric fill -> build unwind context for either deferred or immediate market unwind
+        if buy_vol > sell_vol:
+            acquired_base = (
+                buy_received_base
+                if self._fee_currency_mode == "base_on_buy"
+                else buy_vol
+            )
+            excess = max(ZERO, acquired_base - sell_vol)
+            unwind_target = (
+                self._round_exchange_qty(
+                    signal.buy_exchange,
+                    signal.pair,
+                    min(excess, buy_wallet[base_asset]),
+                )
+                if self._rules_registry is not None
+                else min(excess, buy_wallet[base_asset])
+            )
+            ctx = DeferredUnwindContext(
+                signal_id=signal_id,
+                signal=signal,
+                base_asset=base_asset,
+                quote_asset=quote_asset,
+                unwind_exchange=signal.buy_exchange,
+                unwind_side="sell",
+                unwind_target_vol=unwind_target,
+                buy_vol=buy_vol,
+                sell_vol=sell_vol,
+                executed_buy_price=executed_buy_price,
+                executed_sell_price=executed_sell_price,
+                buy_notional=buy_notional,
+                sell_notional=sell_notional,
+                primary_fees_usdt=fees_total_usdt,
+                primary_settled_at_ms=ts_ms,
+            )
+            if defer_one_leg_unwind:
+                return None, ctx
+            res, _ = self.complete_deferred_unwind(
+                ctx,
+                unwind_quote=buy_quote,
+                unwind_book=buy_book,
+                now_ms=ts_ms,
+            )
+            return res, None
+
+        excess = sell_vol - buy_vol
+        unwind_target = (
+            self._round_exchange_qty(signal.sell_exchange, signal.pair, excess)
+            if self._rules_registry is not None
+            else excess
+        )
+        ctx = DeferredUnwindContext(
             signal_id=signal_id,
-            buy_exchange=signal.buy_exchange,
-            sell_exchange=signal.sell_exchange,
+            signal=signal,
+            base_asset=base_asset,
+            quote_asset=quote_asset,
+            unwind_exchange=signal.sell_exchange,
+            unwind_side="buy",
+            unwind_target_vol=unwind_target,
+            buy_vol=buy_vol,
+            sell_vol=sell_vol,
             executed_buy_price=executed_buy_price,
             executed_sell_price=executed_sell_price,
-            volume=volume,
-            net_pnl_usdt=net_pnl_usdt,
-            fees_total_usdt=fees_total_usdt,
-            success=True,
-            error_message=None,
-            timestamp_ms=ts_ms,
+            buy_notional=buy_notional,
+            sell_notional=sell_notional,
+            primary_fees_usdt=fees_total_usdt,
+            primary_settled_at_ms=ts_ms,
         )
+        if defer_one_leg_unwind:
+            return None, ctx
+        res, _ = self.complete_deferred_unwind(
+            ctx,
+            unwind_quote=sell_quote,
+            unwind_book=sell_book,
+            now_ms=ts_ms,
+        )
+        return res, None

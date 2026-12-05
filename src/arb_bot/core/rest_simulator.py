@@ -8,6 +8,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+import random
 import uuid
 
 from loguru import logger
@@ -83,6 +84,7 @@ class SimulatedRestOrderAck:
     http_status: int
     error_code: str | None = None
     error_message: str | None = None
+    ambiguous_fill: bool = False
 
 
 class SimulatedRestOrderClient:
@@ -94,6 +96,10 @@ class SimulatedRestOrderClient:
         rules_registry: ExchangeRulesRegistry | None = None,
         rate_limiter: RestRateLimiter | None = None,
         order_type: str = "limit_ioc",
+        transient_5xx_bps: int = 0,
+        timeout_bps: int = 0,
+        timeout_fill_prob_bps: int = 5_000,
+        seed: int | None = None,
     ) -> None:
         normalized_type = order_type.strip().lower()
         if normalized_type not in {"market", "limit_ioc"}:
@@ -103,6 +109,57 @@ class SimulatedRestOrderClient:
         self._rules = rules_registry
         self._rate_limiter = rate_limiter or RestRateLimiter()
         self._order_type = normalized_type
+        self._transient_5xx_bps = self._validate_bps(transient_5xx_bps, "transient_5xx_bps")
+        self._timeout_bps = self._validate_bps(timeout_bps, "timeout_bps")
+        self._timeout_fill_prob_bps = self._validate_bps(
+            timeout_fill_prob_bps,
+            "timeout_fill_prob_bps",
+        )
+        self._rng = random.Random(seed)
+
+    @staticmethod
+    def _validate_bps(value: int, field_name: str) -> int:
+        if isinstance(value, (float, bool)) or not isinstance(value, int):
+            raise ValueError(f"{field_name} must be an integer in [0, 10000].")
+        if value < 0 or value > 10_000:
+            raise ValueError(f"{field_name} must be in [0, 10000].")
+        return value
+
+    def update_parameters(
+        self,
+        *,
+        order_type: str | None = None,
+        transient_5xx_bps: int | None = None,
+        timeout_bps: int | None = None,
+        timeout_fill_prob_bps: int | None = None,
+    ) -> None:
+        """Dynamically update REST fault-injection parameters during SIGHUP reload."""
+        if order_type is not None:
+            norm = order_type.strip().lower()
+            if norm not in {"market", "limit_ioc"}:
+                raise ValueError(
+                    f"Unsupported REST order_type '{order_type}'; expected 'market' or 'limit_ioc'."
+                )
+            self._order_type = norm
+        if transient_5xx_bps is not None:
+            self._transient_5xx_bps = self._validate_bps(transient_5xx_bps, "transient_5xx_bps")
+        if timeout_bps is not None:
+            self._timeout_bps = self._validate_bps(timeout_bps, "timeout_bps")
+        if timeout_fill_prob_bps is not None:
+            self._timeout_fill_prob_bps = self._validate_bps(
+                timeout_fill_prob_bps,
+                "timeout_fill_prob_bps",
+            )
+
+    def reconcile_ambiguous_order(self, ack: SimulatedRestOrderAck) -> bool:
+        """Resolve an ambiguous HTTP 504 timeout via simulated order-status reconciliation."""
+        if not ack.ambiguous_fill:
+            return ack.accepted
+        if self._timeout_fill_prob_bps <= 0:
+            return False
+        if self._timeout_fill_prob_bps >= 10_000:
+            return True
+        return self._rng.randint(1, 10_000) <= self._timeout_fill_prob_bps
 
     @property
     def order_type(self) -> str:
@@ -220,6 +277,46 @@ class SimulatedRestOrderClient:
                         error_code="FILTER_FAILURE",
                         error_message=filter_err,
                     )
+
+        if self._transient_5xx_bps > 0 and self._rng.randint(1, 10_000) <= self._transient_5xx_bps:
+            err_5xx = f"HTTP 503 transient exchange error on {ex_key} ({endpoint})"
+            logger.warning(
+                "Shadow REST order failed (503) | exchange={} | endpoint={} | cid={}",
+                ex_key,
+                endpoint,
+                client_id,
+            )
+            return SimulatedRestOrderAck(
+                accepted=False,
+                exchange=ex_key,
+                endpoint=endpoint,
+                client_order_id=client_id,
+                payload=payload,
+                http_status=503,
+                error_code="TRANSIENT_5XX",
+                error_message=err_5xx,
+                ambiguous_fill=False,
+            )
+
+        if self._timeout_bps > 0 and self._rng.randint(1, 10_000) <= self._timeout_bps:
+            err_to = f"HTTP 504 REST timeout on {ex_key} ({endpoint}); order state ambiguous"
+            logger.warning(
+                "Shadow REST order timed out (504 ambiguous) | exchange={} | endpoint={} | cid={}",
+                ex_key,
+                endpoint,
+                client_id,
+            )
+            return SimulatedRestOrderAck(
+                accepted=False,
+                exchange=ex_key,
+                endpoint=endpoint,
+                client_order_id=client_id,
+                payload=payload,
+                http_status=504,
+                error_code="REST_TIMEOUT",
+                error_message=err_to,
+                ambiguous_fill=True,
+            )
 
         logger.debug(
             "Shadow REST order dispatched | exchange={} | endpoint={} | payload={}",

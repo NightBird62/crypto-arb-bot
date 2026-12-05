@@ -673,6 +673,8 @@ async def test_sighup_reloads_config_and_blocks_suspended_pairs_without_db_spam(
     cfg["storage"] = {"db_path": str(db_file)}
     # Start with checks DISABLED (reproducing the exact production scenario before edit)
     cfg["risk"]["enforce_wallet_transfer_checks"] = False
+    cfg["risk"]["min_spread_pct"] = "0.20"
+    cfg["simulation"]["latency_mode"] = "hybrid"
     cfg["simulation"]["exchanges"]["binance"]["base_network_rtt_ms"] = 10
     cfg["simulation"]["exchanges"]["binance"]["order_processing_ms"] = 5
     cfg["simulation"]["exchanges"]["binance"]["fallback_jitter_ms"] = 0

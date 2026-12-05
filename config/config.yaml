@@ -36,10 +36,11 @@ pairs:
   - "PEPE/USDT"
 
 risk:
-  min_spread_pct: "0.20"
+  min_spread_pct: "0.35"
+  inventory_skew_max_bps: "15"
   max_quote_age_ms: 2000
-  max_quote_skew_ms: 500
-  min_depth_multiplier: "2.0"
+  max_quote_skew_ms: 150
+  min_depth_multiplier: "3.0"
   max_trades_per_min: 10
   default_trade_size_usdt: "25.0"
   pair_cooldown_ms: 5000
@@ -57,15 +58,28 @@ paper:
 
 simulation:
   enabled: true
+  latency_mode: "live"
+  min_live_rtt_samples: 5
+  rtt_window_size: 25
+  clock_offset_window_size: 9
+  load_processing_scale_ms: "2.0"
   use_l2_orderbook: true
+  binance_realtime_bbo_overlay: true
+  top_of_book_liquidity_ratio: "0.50"
+  min_top_of_book_liquidity_ratio: "0.10"
+  queue_haircut_rate_scale: "0.02"
   unwind_one_leg: true
+  delayed_one_leg_unwind: true
   enforce_exchange_rules: true
   rest_metadata_sync: true
   rest_metadata_sync_interval_s: 60
   rest_rtt_probe_interval_s: 15
   rest_simulation_enabled: true
+  rest_transient_5xx_bps: 25
+  rest_timeout_bps: 15
+  rest_timeout_fill_prob_bps: 5000
   order_type: "limit_ioc"
-  ioc_slippage_bps: "10"
+  ioc_slippage_bps: "15"
   fee_currency_mode: "base_on_buy"
   block_on_suspended_transfers: true
   require_open_transfers: true
@@ -76,15 +90,78 @@ simulation:
   require_healthy_feeds: true
   telemetry_sync_interval_ms: 1000
   telemetry_ttl_ms: 20000
+  mtm_snapshot_interval_sec: 60
   book_level_step_bps: "10"
   partial_fill_only: true
   max_depth_multiplier: "3"
   abort_if_unprofitable_on_arrival: false
+  withdrawal_fee_overrides:
+    bybit:
+      USDT:
+        ARBITRUM: "0.3"
+        BSC: "0.3"
+        TRC20: "1.3"
+        SOL: "1.0"
+        ETH: "4.0"
+      BTC:
+        BTC: "0.0002"
+      ETH:
+        ETH: "0.001"
+        ARBITRUM: "0.0001"
+      SOL:
+        SOL: "0.008"
+      LINK:
+        ETH: "0.3"
+        ARBITRUM: "0.05"
+      ARB:
+        ARBITRUM: "0.8"
+      RUNE:
+        RUNE: "0.1"
+      ZEN:
+        ZEN: "0.002"
+      UNI:
+        ETH: "0.5"
+        ARBITRUM: "0.08"
+      BNB:
+        BSC: "0.0005"
+      TRX:
+        TRC20: "1.0"
+      APT:
+        APTOS: "0.01"
+      DOT:
+        DOTAH: "0.1"
+        DOT: "0.1"
+      ATOM:
+        ATOM: "0.01"
+      SEI:
+        SEI: "0.1"
+      STX:
+        STX: "0.5"
+      AAVE:
+        ETH: "0.05"
+      PENDLE:
+        ARBITRUM: "0.2"
+        ETH: "1.5"
+      RENDER:
+        SOL: "0.1"
+        ETH: "1.0"
+      GALA:
+        ETH: "150"
+      JASMY:
+        ETH: "300"
+      FLOKI:
+        BSC: "2000"
+        ETH: "40000"
+      BONK:
+        SOL: "25000"
+      PEPE:
+        ETH: "400000"
   exchanges:
     binance:
       base_network_rtt_ms: 280
       base_feed_delay_ms: 60
       order_processing_ms: 45
+      base_order_processing_ms: "15"
       fallback_jitter_ms: 40
       rest_max_orders: 50
       rest_window_ms: 10000
@@ -92,6 +169,7 @@ simulation:
       base_network_rtt_ms: 280
       base_feed_delay_ms: 60
       order_processing_ms: 60
+      base_order_processing_ms: "20"
       fallback_jitter_ms: 40
       rest_max_orders: 100
       rest_window_ms: 5000

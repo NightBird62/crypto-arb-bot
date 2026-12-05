@@ -40,6 +40,7 @@ class ArbitrageStrategy:
         exchanges: Sequence[str] = ("binance", "bybit"),
         max_quote_skew_ms: int | None = None,
         min_depth_multiplier: Decimal | str = Decimal("1"),
+        inventory_skew_max_bps: Decimal | str = Decimal("0"),
     ) -> None:
         if len(exchanges) < 2:
             raise ValueError("ArbitrageStrategy requires at least two exchanges.")
@@ -55,6 +56,12 @@ class ArbitrageStrategy:
             min_depth_multiplier,
             "min_depth_multiplier",
         )
+        self._inventory_skew_max_bps = _to_strict_decimal(
+            inventory_skew_max_bps,
+            "inventory_skew_max_bps",
+        )
+        if self._inventory_skew_max_bps < ZERO:
+            raise ValueError("inventory_skew_max_bps must be non-negative.")
         self._trade_size_usdt = _to_strict_decimal(trade_size_usdt, "trade_size_usdt")
         self._default_taker_fee = _to_strict_decimal(default_taker_fee, "default_taker_fee")
 
@@ -93,6 +100,7 @@ class ArbitrageStrategy:
         taker_fees: Mapping[str, Decimal | str] | None = None,
         max_quote_skew_ms: int | None = None,
         min_depth_multiplier: Decimal | str | None = None,
+        inventory_skew_max_bps: Decimal | str | None = None,
     ) -> None:
         """Dynamically update strategy parameters during live configuration reload."""
         if max_quote_age_ms is not None:
@@ -108,6 +116,11 @@ class ArbitrageStrategy:
             if parsed_mult < Decimal("1"):
                 raise ValueError("min_depth_multiplier must be at least 1.")
             self._min_depth_multiplier = parsed_mult
+        if inventory_skew_max_bps is not None:
+            parsed_skew = _to_strict_decimal(inventory_skew_max_bps, "inventory_skew_max_bps")
+            if parsed_skew < ZERO:
+                raise ValueError("inventory_skew_max_bps must be non-negative.")
+            self._inventory_skew_max_bps = parsed_skew
         if min_spread_pct is not None:
             self._min_spread_pct = _to_strict_decimal(min_spread_pct, "min_spread_pct")
         if trade_size_usdt is not None:
@@ -179,7 +192,45 @@ class ArbitrageStrategy:
         gross_spread = cls.calculate_gross_spread(ask_a=ask_a, bid_b=bid_b)
         return gross_spread - (taker_fee_a + taker_fee_b)
 
-    def evaluate(self, market_state: MarketState, pair: str) -> TradeSignal | None:
+    def get_effective_min_spread_pct(
+        self,
+        pair: str,
+        buy_exchange: str,
+        sell_exchange: str,
+        exchange_balances: Mapping[str, Mapping[str, Decimal]] | None = None,
+    ) -> Decimal:
+        """Compute inventory-skewed minimum net spread (%) for `buy_exchange -> sell_exchange`.
+
+        Buying where base inventory is already heavy raises the required spread;
+        buying where base inventory is light (naturally rebalancing) lowers it.
+        """
+        if (
+            self._inventory_skew_max_bps <= ZERO
+            or exchange_balances is None
+            or "/" not in pair
+        ):
+            return self._min_spread_pct
+        base_asset = pair.split("/", 1)[0].strip().upper()
+        buy_bal = exchange_balances.get(buy_exchange.lower(), {}).get(base_asset, ZERO)
+        sell_bal = exchange_balances.get(sell_exchange.lower(), {}).get(base_asset, ZERO)
+        total = buy_bal + sell_bal
+        if total <= ZERO:
+            return self._min_spread_pct
+        imbalance = (buy_bal - sell_bal) / total  # in [-1, +1]
+        skew_pct = imbalance * (self._inventory_skew_max_bps / HUNDRED)
+        adjusted = self._min_spread_pct + skew_pct
+        floor_pct = Decimal("0.05")
+        if self._min_spread_pct >= floor_pct:
+            return max(floor_pct, adjusted)
+        return adjusted
+
+    def evaluate(
+        self,
+        market_state: MarketState,
+        pair: str,
+        *,
+        exchange_balances: Mapping[str, Mapping[str, Decimal]] | None = None,
+    ) -> TradeSignal | None:
         """Evaluate all directional exchange pairs for `pair` and emit best TradeSignal."""
         raw_quotes = market_state.get_pair_quotes(pair)
         if len(raw_quotes) < 2:
@@ -193,7 +244,7 @@ class ArbitrageStrategy:
             if buy_quote is None:
                 continue
             if not market_state.is_quote_fresh(buy_quote, self._max_quote_age_ms):
-                age_ms = int(time.time() * 1000) - buy_quote.timestamp_ms
+                age_ms = int(time.time() * 1000) - market_state.normalize_quote_timestamp_ms(buy_quote)
                 logger.debug(
                     "Skipping stale buy quote | pair={} | exchange={} | ts={} | age_ms={} | max_age_ms={}",
                     pair,
@@ -214,7 +265,7 @@ class ArbitrageStrategy:
                 if sell_quote is None:
                     continue
                 if not market_state.is_quote_fresh(sell_quote, self._max_quote_age_ms):
-                    age_ms = int(time.time() * 1000) - sell_quote.timestamp_ms
+                    age_ms = int(time.time() * 1000) - market_state.normalize_quote_timestamp_ms(sell_quote)
                     logger.debug(
                         "Skipping stale sell quote | pair={} | exchange={} | ts={} | age_ms={} | max_age_ms={}",
                         pair,
@@ -228,7 +279,7 @@ class ArbitrageStrategy:
                     continue
 
                 if self._max_quote_skew_ms is not None:
-                    skew_ms = abs(buy_quote.timestamp_ms - sell_quote.timestamp_ms)
+                    skew_ms = market_state.quote_skew_ms(buy_quote, sell_quote)
                     if skew_ms > self._max_quote_skew_ms:
                         logger.debug(
                             "Skipping route {}->{} on {} due to quote timestamp skew ({}ms > {}ms)",
@@ -252,7 +303,11 @@ class ArbitrageStrategy:
                 buy_book = market_state.get_orderbook(pair, buy_exchange)
                 if (
                     buy_book is not None
-                    and (now_eval_ms - buy_book.timestamp_ms) <= self._max_quote_age_ms
+                    and (
+                        now_eval_ms
+                        - market_state.normalize_timestamp_ms(buy_exchange, buy_book.timestamp_ms)
+                    )
+                    <= self._max_quote_age_ms
                 ):
                     walked_buy = self._walk_l2_levels(
                         buy_book.asks,
@@ -294,7 +349,11 @@ class ArbitrageStrategy:
                 sell_book = market_state.get_orderbook(pair, sell_exchange)
                 if (
                     sell_book is not None
-                    and (now_eval_ms - sell_book.timestamp_ms) <= self._max_quote_age_ms
+                    and (
+                        now_eval_ms
+                        - market_state.normalize_timestamp_ms(sell_exchange, sell_book.timestamp_ms)
+                    )
+                    <= self._max_quote_age_ms
                 ):
                     walked_sell = self._walk_l2_levels(
                         sell_book.bids,
@@ -336,8 +395,14 @@ class ArbitrageStrategy:
                     taker_fee_b=fee_sell,
                 )
                 spread_net_pct = net_spread * HUNDRED
+                route_min_spread_pct = self.get_effective_min_spread_pct(
+                    pair,
+                    buy_exchange,
+                    sell_exchange,
+                    exchange_balances,
+                )
 
-                if spread_net_pct < self._min_spread_pct:
+                if spread_net_pct < route_min_spread_pct:
                     continue
 
                 if worst_ask_px != eff_ask_vwap or worst_bid_px != eff_bid_vwap:
@@ -350,7 +415,7 @@ class ArbitrageStrategy:
                         )
                         * HUNDRED
                     )
-                    if marginal_net_pct < self._min_spread_pct:
+                    if marginal_net_pct < route_min_spread_pct:
                         continue
 
                 estimated_profit_usdt = self._trade_size_usdt * net_spread

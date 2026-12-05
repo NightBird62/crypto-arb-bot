@@ -16,6 +16,18 @@ ZERO = Decimal("0")
 
 
 @dataclass(frozen=True)
+class PortfolioSnapshot:
+    """Exact Decimal Mark-to-Market portfolio valuation snapshot."""
+
+    timestamp_ms: int
+    total_equity_usdt: Decimal
+    initial_equity_usdt: Decimal
+    realized_arb_pnl_usdt: Decimal
+    rebalance_fees_usdt: Decimal
+    unrealized_inventory_pnl_usdt: Decimal
+
+
+@dataclass(frozen=True)
 class ProfitSummary:
     """Exact Decimal profit and fee summary aggregated from persisted trades."""
 
@@ -26,6 +38,9 @@ class ProfitSummary:
     total_fees_usdt: Decimal
     total_gross_pnl_usdt: Decimal
     pnl_by_pair: dict[str, Decimal]
+    realized_arb_pnl_usdt: Decimal = ZERO
+    rebalance_fees_usdt: Decimal = ZERO
+    latest_snapshot: PortfolioSnapshot | None = None
 
 CREATE_TRADES_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS trades (
@@ -54,6 +69,42 @@ CREATE TABLE IF NOT EXISTS rebalance_fees (
     fee_amount TEXT NOT NULL,
     fee_usdt TEXT NOT NULL
 );
+"""
+
+CREATE_PORTFOLIO_SNAPSHOTS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS portfolio_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp_ms INTEGER NOT NULL,
+    total_equity_usdt TEXT NOT NULL,
+    initial_equity_usdt TEXT NOT NULL,
+    realized_arb_pnl_usdt TEXT NOT NULL,
+    rebalance_fees_usdt TEXT NOT NULL,
+    unrealized_inventory_pnl_usdt TEXT NOT NULL
+);
+"""
+
+INSERT_PORTFOLIO_SNAPSHOT_SQL = """
+INSERT INTO portfolio_snapshots (
+    timestamp_ms,
+    total_equity_usdt,
+    initial_equity_usdt,
+    realized_arb_pnl_usdt,
+    rebalance_fees_usdt,
+    unrealized_inventory_pnl_usdt
+) VALUES (?, ?, ?, ?, ?, ?);
+"""
+
+SELECT_LATEST_PORTFOLIO_SNAPSHOT_SQL = """
+SELECT
+    timestamp_ms,
+    total_equity_usdt,
+    initial_equity_usdt,
+    realized_arb_pnl_usdt,
+    rebalance_fees_usdt,
+    unrealized_inventory_pnl_usdt
+FROM portfolio_snapshots
+ORDER BY timestamp_ms DESC, id DESC
+LIMIT 1;
 """
 
 INSERT_REBALANCE_FEE_SQL = """
@@ -137,6 +188,7 @@ class SqliteRepository(TradeRepository):
                 await self._conn.execute("PRAGMA journal_mode=WAL;")
             await self._conn.execute(CREATE_TRADES_TABLE_SQL)
             await self._conn.execute(CREATE_REBALANCE_FEES_TABLE_SQL)
+            await self._conn.execute(CREATE_PORTFOLIO_SNAPSHOTS_TABLE_SQL)
             await self._conn.commit()
             logger.info("Initialized SQLite trade repository at {}", self._db_path_str)
 
@@ -199,6 +251,38 @@ class SqliteRepository(TradeRepository):
             ),
         )
         await conn.commit()
+
+    async def save_portfolio_snapshot(self, snapshot: PortfolioSnapshot) -> None:
+        """Persist a Mark-to-Market portfolio valuation snapshot with all Decimals as TEXT."""
+        conn = await self._ensure_connection()
+        await conn.execute(
+            INSERT_PORTFOLIO_SNAPSHOT_SQL,
+            (
+                snapshot.timestamp_ms,
+                str(snapshot.total_equity_usdt),
+                str(snapshot.initial_equity_usdt),
+                str(snapshot.realized_arb_pnl_usdt),
+                str(snapshot.rebalance_fees_usdt),
+                str(snapshot.unrealized_inventory_pnl_usdt),
+            ),
+        )
+        await conn.commit()
+
+    async def get_latest_portfolio_snapshot(self) -> PortfolioSnapshot | None:
+        """Retrieve the most recent Mark-to-Market portfolio snapshot, if any."""
+        conn = await self._ensure_connection()
+        async with conn.execute(SELECT_LATEST_PORTFOLIO_SNAPSHOT_SQL) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return PortfolioSnapshot(
+            timestamp_ms=int(row[0]),
+            total_equity_usdt=Decimal(str(row[1])),
+            initial_equity_usdt=Decimal(str(row[2])),
+            realized_arb_pnl_usdt=Decimal(str(row[3])),
+            rebalance_fees_usdt=Decimal(str(row[4])),
+            unrealized_inventory_pnl_usdt=Decimal(str(row[5])),
+        )
 
     async def get_recent_trades(self, limit: int) -> list[ExecutionResult]:
         """Retrieve up to `limit` most recent execution results with exact Decimals."""
@@ -264,9 +348,11 @@ class SqliteRepository(TradeRepository):
         for row in rebalance_rows:
             rebalance_fees_usdt += Decimal(str(row[0]))
 
+        realized_arb_pnl_usdt = total_net
         total_gross = total_net + total_fees
         total_fees += rebalance_fees_usdt
         total_net -= rebalance_fees_usdt
+        latest_snapshot = await self.get_latest_portfolio_snapshot()
 
         return ProfitSummary(
             total_trades=total_trades,
@@ -276,14 +362,18 @@ class SqliteRepository(TradeRepository):
             total_fees_usdt=total_fees,
             total_gross_pnl_usdt=total_gross,
             pnl_by_pair=pnl_by_pair,
+            realized_arb_pnl_usdt=realized_arb_pnl_usdt,
+            rebalance_fees_usdt=rebalance_fees_usdt,
+            latest_snapshot=latest_snapshot,
         )
 
     async def reset_trades(self) -> int:
-        """Delete all persisted trades and rebalance fees from SQLite and checkpoint WAL."""
+        """Delete all persisted trades, rebalance fees, and MTM snapshots from SQLite."""
         conn = await self._ensure_connection()
         async with conn.execute("DELETE FROM trades;") as cursor:
             deleted_count = cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
         await conn.execute("DELETE FROM rebalance_fees;")
+        await conn.execute("DELETE FROM portfolio_snapshots;")
         await conn.commit()
         if self._db_path_str != ":memory:":
             await conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")

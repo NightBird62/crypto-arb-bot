@@ -7,6 +7,7 @@ zero private order or withdrawal endpoints.
 
 import asyncio
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from decimal import Decimal
 import json
 import time
@@ -27,6 +28,17 @@ from arb_bot.core.exchange_rules import (
 from arb_bot.core.models import Quote
 
 ZERO = Decimal("0")
+
+
+@dataclass(frozen=True)
+class RestTimeProbeResult:
+    """Result of a public REST /time probe with NTP-style midpoint clock offset."""
+
+    exchange: str
+    local_send_ms: int
+    rtt_ms: int
+    server_time_ms: int | None
+    clock_offset_ms: int | None
 
 
 def _to_exchange_symbol(pair: str) -> str:
@@ -89,8 +101,12 @@ class PublicExchangeRestClient:
                 await self._session.close()
             self._session = None
 
-    async def _get_json_timed(self, url: str) -> tuple[dict[str, Any], int]:
+    async def _get_json_timed_with_send_ms(
+        self,
+        url: str,
+    ) -> tuple[dict[str, Any], int, int]:
         session = await self._get_session()
+        local_send_ms = time.time_ns() // 1_000_000
         start_ns = time.monotonic_ns()
         async with session.get(url) as resp:
             resp.raise_for_status()
@@ -98,7 +114,56 @@ class PublicExchangeRestClient:
         rtt_ms = max(1, (time.monotonic_ns() - start_ns) // 1_000_000)
         if not isinstance(payload, dict):
             raise ValueError(f"Expected JSON object from {url}, got {type(payload).__name__}")
+        return payload, rtt_ms, local_send_ms
+
+    async def _get_json_timed(self, url: str) -> tuple[dict[str, Any], int]:
+        payload, rtt_ms, _ = await self._get_json_timed_with_send_ms(url)
         return payload, rtt_ms
+
+    @staticmethod
+    def compute_clock_offset_ms(
+        local_send_ms: int,
+        rtt_ms: int,
+        server_time_ms: int,
+    ) -> int:
+        """Compute exchange clock offset (ms): server_time_ms - (local_send_ms + rtt_ms // 2)."""
+        return server_time_ms - (local_send_ms + (rtt_ms // 2))
+
+    @staticmethod
+    def parse_server_time_ms(exchange: str, payload: dict[str, Any]) -> int | None:
+        """Parse server timestamp (ms) from Binance `/api/v3/time` or Bybit `/v5/market/time`."""
+        ex_key = exchange.lower()
+        if ex_key == "binance":
+            raw = payload.get("serverTime")
+            if raw is not None and not isinstance(raw, bool):
+                try:
+                    return int(raw)
+                except (TypeError, ValueError):
+                    return None
+            return None
+
+        result = payload.get("result")
+        if isinstance(result, dict):
+            time_nano = result.get("timeNano")
+            if time_nano is not None and not isinstance(time_nano, bool):
+                try:
+                    return int(str(time_nano)) // 1_000_000
+                except (TypeError, ValueError):
+                    pass
+        top_time = payload.get("time")
+        if top_time is not None and not isinstance(top_time, bool):
+            try:
+                return int(top_time)
+            except (TypeError, ValueError):
+                pass
+        if isinstance(result, dict):
+            time_sec = result.get("timeSecond")
+            if time_sec is not None and not isinstance(time_sec, bool):
+                try:
+                    return int(str(time_sec)) * 1000
+                except (TypeError, ValueError):
+                    pass
+        return None
 
     @staticmethod
     def parse_binance_exchange_info(
@@ -334,16 +399,33 @@ class PublicExchangeRestClient:
             updated_at_ms=updated_at_ms,
         )
 
-    async def probe_rest_rtt(self, exchange: str) -> int | None:
-        """Measure actual public HTTP REST round-trip latency in milliseconds."""
+    async def probe_rest_time(self, exchange: str) -> RestTimeProbeResult | None:
+        """Probe public REST `/time` endpoint to measure RTT and midpoint clock offset."""
         ex_key = exchange.lower()
         url = self.BINANCE_TIME_URL if ex_key == "binance" else self.BYBIT_TIME_URL
         try:
-            _, rtt_ms = await self._get_json_timed(url)
-            return rtt_ms
+            payload, rtt_ms, local_send_ms = await self._get_json_timed_with_send_ms(url)
+            server_time_ms = self.parse_server_time_ms(ex_key, payload)
+            clock_offset_ms = (
+                self.compute_clock_offset_ms(local_send_ms, rtt_ms, server_time_ms)
+                if server_time_ms is not None
+                else None
+            )
+            return RestTimeProbeResult(
+                exchange=ex_key,
+                local_send_ms=local_send_ms,
+                rtt_ms=rtt_ms,
+                server_time_ms=server_time_ms,
+                clock_offset_ms=clock_offset_ms,
+            )
         except Exception as exc:
-            logger.debug("Public REST RTT probe failed for {}: {}", ex_key, exc)
+            logger.debug("Public REST /time probe failed for {}: {}", ex_key, exc)
             return None
+
+    async def probe_rest_rtt(self, exchange: str) -> int | None:
+        """Measure actual public HTTP REST round-trip latency in milliseconds."""
+        probe = await self.probe_rest_time(exchange)
+        return probe.rtt_ms if probe is not None else None
 
     async def fetch_symbol_rules(
         self,

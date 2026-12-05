@@ -120,16 +120,22 @@ class RiskManager:
         trade_size_usdt: Decimal | str | None = None,
         *,
         record_trade: bool = True,
+        effective_min_spread_pct: Decimal | None = None,
     ) -> bool:
         """Validate spread threshold, position size, and sliding-window rate limit."""
-        if signal.spread_net_pct < self._min_spread_pct or (
-            self._min_spread_pct > ZERO and signal.spread_net_pct <= ZERO
+        min_spread = (
+            effective_min_spread_pct
+            if effective_min_spread_pct is not None
+            else self._min_spread_pct
+        )
+        if signal.spread_net_pct < min_spread or (
+            min_spread > ZERO and signal.spread_net_pct <= ZERO
         ):
             logger.warning(
                 "Signal rejected (spread below threshold) | pair={} | spread_net_pct={} | min={}",
                 signal.pair,
                 signal.spread_net_pct,
-                self._min_spread_pct,
+                min_spread,
             )
             return False
 

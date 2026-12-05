@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 import time
+from typing import Any
 import uuid
 
 from arb_bot.core.latency import LatencyModel
@@ -51,6 +52,49 @@ class SettledArbitrageOrder:
     sell_quote: Quote | None
     buy_book: OrderBookSnapshot | None = None
     sell_book: OrderBookSnapshot | None = None
+    buy_arrival_ms: int = 0
+    sell_arrival_ms: int = 0
+
+
+@dataclass
+class PendingUnwindOrder:
+    """In-flight delayed one-leg market unwind awaiting exchange flight + response latency."""
+
+    order_id: str
+    pair: str
+    exchange: str
+    side: str
+    volume: Decimal
+    original_signal: TradeSignal
+    scheduled_at_ms: int
+    response_half_rtt_ms: int
+    unwind_leg_latency_ms: int
+    unwind_arrival_ms: int
+    buy_latency_ms: int
+    sell_latency_ms: int
+    context: Any = None
+
+
+@dataclass(frozen=True)
+class SettledUnwindOrder:
+    """Delayed one-leg unwind whose arrival timestamp has elapsed with fresh book snapshot."""
+
+    order_id: str
+    pair: str
+    exchange: str
+    side: str
+    volume: Decimal
+    original_signal: TradeSignal
+    scheduled_at_ms: int
+    settled_at_ms: int
+    response_half_rtt_ms: int
+    unwind_leg_latency_ms: int
+    unwind_arrival_ms: int
+    buy_latency_ms: int
+    sell_latency_ms: int
+    unwind_quote: Quote | None
+    unwind_book: OrderBookSnapshot | None = None
+    context: Any = None
 
 
 class ExecutionScheduler:
@@ -64,6 +108,7 @@ class ExecutionScheduler:
         default_taker_fee: Decimal = ZERO,
         taker_fees: Mapping[str, Decimal] | None = None,
         trade_size_usdt: Decimal = Decimal("50.0"),
+        market_state: MarketState | None = None,
     ) -> None:
         if max_pending_orders <= 0:
             raise ValueError("max_pending_orders must be strictly positive.")
@@ -74,23 +119,32 @@ class ExecutionScheduler:
             ex.lower(): fee for ex, fee in (taker_fees or {}).items()
         }
         self._trade_size_usdt = trade_size_usdt
+        self._market_state = market_state
         self._pending: list[PendingArbitrageOrder] = []
+        self._pending_unwinds: list[PendingUnwindOrder] = []
 
     def _get_taker_fee(self, exchange: str) -> Decimal:
         return self._taker_fees.get(exchange.lower(), self._default_taker_fee)
 
     @property
     def pending_count(self) -> int:
-        """Number of orders currently in flight."""
-        return len(self._pending)
+        """Number of primary orders and delayed unwinds currently in flight."""
+        return len(self._pending) + len(self._pending_unwinds)
+
+    @property
+    def pending_unwind_count(self) -> int:
+        """Number of delayed one-leg unwinds currently in flight."""
+        return len(self._pending_unwinds)
 
     def has_pending_for_pair(self, pair: str) -> bool:
-        """Return True if an order for `pair` is already in flight."""
-        return any(order.signal.pair == pair for order in self._pending)
+        """Return True if a primary order or delayed unwind for `pair` is already in flight."""
+        return any(order.signal.pair == pair for order in self._pending) or any(
+            unwind.pair == pair for unwind in self._pending_unwinds
+        )
 
     def next_deadline_ms(self) -> int | None:
-        """Return earliest arrival timestamp among pending legs, or None when idle."""
-        if not self._pending:
+        """Return earliest arrival timestamp among pending legs and unwinds, or None when idle."""
+        if not self._pending and not self._pending_unwinds:
             return None
         deadlines: list[int] = []
         for order in self._pending:
@@ -99,27 +153,39 @@ class ExecutionScheduler:
             if order.sell_arrival_quote is None:
                 deadlines.append(order.sell_arrival_ms)
             deadlines.append(order.ready_at_ms)
+        for unwind in self._pending_unwinds:
+            deadlines.append(unwind.unwind_arrival_ms)
         return min(deadlines)
 
     def submit(
         self,
         signal: TradeSignal,
         now_ms: int | None = None,
+        *,
+        market_state: MarketState | None = None,
     ) -> PendingArbitrageOrder | None:
         """Submit a TradeSignal into the in-flight execution queue."""
         if len(self._pending) >= self._max_pending_orders:
             return None
 
         ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        state = market_state if market_state is not None else self._market_state
+        update_rate = (
+            state.get_l2_update_rate(signal.pair, now_ms=ts_ms)
+            if state is not None
+            else None
+        )
         buy_latency_ms = self._latency_model.sample_leg_latency_ms(
             signal.buy_exchange,
             leg="order",
             now_ms=ts_ms,
+            update_rate=update_rate,
         )
         sell_latency_ms = self._latency_model.sample_leg_latency_ms(
             signal.sell_exchange,
             leg="order",
             now_ms=ts_ms,
+            update_rate=update_rate,
         )
 
         order = PendingArbitrageOrder(
@@ -223,12 +289,121 @@ class ExecutionScheduler:
                     sell_quote=order.sell_arrival_quote,
                     buy_book=order.buy_arrival_book,
                     sell_book=order.sell_arrival_book,
+                    buy_arrival_ms=order.buy_arrival_ms,
+                    sell_arrival_ms=order.sell_arrival_ms,
                 )
             )
 
         self._pending = still_pending
         return settled
 
+    def schedule_unwind(
+        self,
+        *,
+        order_id: str,
+        pair: str,
+        exchange: str,
+        side: str,
+        volume: Decimal,
+        original_signal: TradeSignal,
+        buy_arrival_ms: int,
+        sell_arrival_ms: int,
+        buy_latency_ms: int,
+        sell_latency_ms: int,
+        context: Any = None,
+        now_ms: int | None = None,
+        market_state: MarketState | None = None,
+    ) -> PendingUnwindOrder:
+        """Schedule a non-blocking delayed one-leg market unwind on `exchange`."""
+        ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        state = market_state if market_state is not None else self._market_state
+        update_rate = (
+            state.get_l2_update_rate(pair, now_ms=ts_ms)
+            if state is not None
+            else None
+        )
+        snap = self._latency_model.get_snapshot(
+            exchange,
+            now_ms=ts_ms,
+            update_rate=update_rate,
+        )
+        effective_rtt = (
+            snap.rest_rtt_ms
+            if snap.has_measured_rest_rtt and snap.rest_rtt_ms is not None
+            else snap.network_rtt_ms
+        )
+        response_half_rtt_ms = effective_rtt // 2
+        try:
+            new_leg_latency_ms = self._latency_model.sample_leg_latency_ms(
+                exchange,
+                leg="order",
+                now_ms=ts_ms,
+                update_rate=update_rate,
+            )
+        except RuntimeError:
+            new_leg_latency_ms = (effective_rtt // 2) + snap.order_processing_ms
+
+        base_ready_ms = max(buy_arrival_ms, sell_arrival_ms)
+        unwind_arrival_ms = base_ready_ms + response_half_rtt_ms + new_leg_latency_ms
+        pending_unwind = PendingUnwindOrder(
+            order_id=order_id,
+            pair=pair,
+            exchange=exchange,
+            side=side,
+            volume=volume,
+            original_signal=original_signal,
+            scheduled_at_ms=ts_ms,
+            response_half_rtt_ms=response_half_rtt_ms,
+            unwind_leg_latency_ms=new_leg_latency_ms,
+            unwind_arrival_ms=unwind_arrival_ms,
+            buy_latency_ms=buy_latency_ms,
+            sell_latency_ms=sell_latency_ms,
+            context=context,
+        )
+        self._pending_unwinds.append(pending_unwind)
+        return pending_unwind
+
+    def capture_and_pop_due_unwinds(
+        self,
+        now_ms: int,
+        market_state: MarketState,
+        *,
+        force_flush: bool = False,
+    ) -> list[SettledUnwindOrder]:
+        """Capture fresh arrival quotes/books for due delayed unwinds and pop them."""
+        if not self._pending_unwinds:
+            return []
+
+        settled: list[SettledUnwindOrder] = []
+        still_pending: list[PendingUnwindOrder] = []
+        for unwind in self._pending_unwinds:
+            if not force_flush and now_ms < unwind.unwind_arrival_ms:
+                still_pending.append(unwind)
+                continue
+            settled.append(
+                SettledUnwindOrder(
+                    order_id=unwind.order_id,
+                    pair=unwind.pair,
+                    exchange=unwind.exchange,
+                    side=unwind.side,
+                    volume=unwind.volume,
+                    original_signal=unwind.original_signal,
+                    scheduled_at_ms=unwind.scheduled_at_ms,
+                    settled_at_ms=now_ms,
+                    response_half_rtt_ms=unwind.response_half_rtt_ms,
+                    unwind_leg_latency_ms=unwind.unwind_leg_latency_ms,
+                    unwind_arrival_ms=unwind.unwind_arrival_ms,
+                    buy_latency_ms=unwind.buy_latency_ms,
+                    sell_latency_ms=unwind.sell_latency_ms,
+                    unwind_quote=market_state.get_quote(unwind.pair, unwind.exchange),
+                    unwind_book=market_state.get_orderbook(unwind.pair, unwind.exchange),
+                    context=unwind.context,
+                )
+            )
+        self._pending_unwinds = still_pending
+        return settled
+
     def clear(self) -> None:
-        """Discard all pending in-flight orders."""
+        """Discard all pending in-flight orders and delayed unwinds."""
         self._pending.clear()
+        self._pending_unwinds.clear()
