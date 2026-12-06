@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import json
 import time
 from typing import Any
@@ -17,6 +17,7 @@ from arb_bot.core.models import OrderBookLevel, OrderBookSnapshot, Quote
 
 ZERO = Decimal("0")
 SUPPORTED_TOPIC_TYPES = frozenset({"tickers", "orderbook.1", "orderbook.50"})
+MAX_L2_CACHE_LEVELS = 200
 
 
 class BybitFeed(ExchangeFeed):
@@ -139,7 +140,20 @@ class BybitFeed(ExchangeFeed):
                 break
             self._awaiting_pong = True
             self._last_ping_sent_mono_ms = time.monotonic_ns() // 1_000_000
-            await ws.send(ping_payload)
+            try:
+                await asyncio.wait_for(ws.send(ping_payload), timeout=self._ping_timeout_s)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                reason = f"ws_ping_send_error({type(exc).__name__})"
+                self._mark_unhealthy(reason)
+                self._force_reconnect_reason = reason
+                logger.warning("Bybit WebSocket ping send failed ({}); forcing reconnect", exc)
+                try:
+                    await asyncio.wait_for(ws.close(), timeout=5)
+                except Exception:
+                    pass
+                return
             logger.debug("Sent Bybit WebSocket ping")
 
             deadline_mono_ms = self._last_ping_sent_mono_ms + (self._ping_timeout_s * 1000)
@@ -167,15 +181,20 @@ class BybitFeed(ExchangeFeed):
         levels: list[Any],
     ) -> bool:
         """Apply Bybit orderbook.1 bid/ask level entries to local BBO state."""
-        if not levels:
+        if not isinstance(levels, (list, tuple)) or not levels:
             return False
 
         updated = False
         for level in levels:
             if not isinstance(level, (list, tuple)) or len(level) < 2:
                 continue
-            price = Decimal(str(level[0]))
-            volume = Decimal(str(level[1]))
+            try:
+                price = Decimal(str(level[0]))
+                volume = Decimal(str(level[1]))
+            except (IndexError, TypeError, ValueError, InvalidOperation):
+                continue
+            if not price.is_finite() or not volume.is_finite():
+                continue
             if volume > ZERO and price > ZERO:
                 state[side_key] = (price, volume)
                 updated = True
@@ -197,9 +216,13 @@ class BybitFeed(ExchangeFeed):
             bid_p_str = str(bid_price_raw).strip()
             bid_s_str = str(bid_size_raw).strip()
             if bid_p_str and bid_s_str:
-                bid_price = Decimal(bid_p_str)
-                bid_vol = Decimal(bid_s_str)
-                if bid_price > ZERO and bid_vol > ZERO:
+                try:
+                    bid_price = Decimal(bid_p_str)
+                    bid_vol = Decimal(bid_s_str)
+                except (TypeError, ValueError, InvalidOperation):
+                    bid_price = ZERO
+                    bid_vol = ZERO
+                if bid_price.is_finite() and bid_vol.is_finite() and bid_price > ZERO and bid_vol > ZERO:
                     state["bid"] = (bid_price, bid_vol)
                     updated = True
                 else:
@@ -211,9 +234,13 @@ class BybitFeed(ExchangeFeed):
             ask_p_str = str(ask_price_raw).strip()
             ask_s_str = str(ask_size_raw).strip()
             if ask_p_str and ask_s_str:
-                ask_price = Decimal(ask_p_str)
-                ask_vol = Decimal(ask_s_str)
-                if ask_price > ZERO and ask_vol > ZERO:
+                try:
+                    ask_price = Decimal(ask_p_str)
+                    ask_vol = Decimal(ask_s_str)
+                except (TypeError, ValueError, InvalidOperation):
+                    ask_price = ZERO
+                    ask_vol = ZERO
+                if ask_price.is_finite() and ask_vol.is_finite() and ask_price > ZERO and ask_vol > ZERO:
                     state["ask"] = (ask_price, ask_vol)
                     updated = True
                 else:
@@ -228,15 +255,20 @@ class BybitFeed(ExchangeFeed):
         levels: list[Any],
     ) -> bool:
         """Apply Bybit orderbook.50 snapshot/delta entries to full L2 price-level map."""
-        if not levels:
+        if not isinstance(levels, (list, tuple)) or not levels:
             return False
         side_map = l2_book.setdefault(side_key, {})
         updated = False
         for level in levels:
             if not isinstance(level, (list, tuple)) or len(level) < 2:
                 continue
-            price = Decimal(str(level[0]))
-            volume = Decimal(str(level[1]))
+            try:
+                price = Decimal(str(level[0]))
+                volume = Decimal(str(level[1]))
+            except (IndexError, TypeError, ValueError, InvalidOperation):
+                continue
+            if not price.is_finite() or not volume.is_finite():
+                continue
             if price <= ZERO:
                 continue
             if volume > ZERO:
@@ -249,10 +281,14 @@ class BybitFeed(ExchangeFeed):
 
     def parse_message(self, raw_message: str | bytes) -> Quote | None:
         """Parse a Bybit tickers, orderbook.1, or orderbook.50 JSON payload into a Quote."""
-        if isinstance(raw_message, bytes):
-            raw_message = raw_message.decode("utf-8")
-
-        payload: dict[str, Any] = json.loads(raw_message)
+        try:
+            if isinstance(raw_message, bytes):
+                raw_message = raw_message.decode("utf-8")
+            payload = json.loads(raw_message)
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(payload, dict):
+            return None
 
         # Handle control / subscription frames
         op = payload.get("op")
@@ -296,14 +332,21 @@ class BybitFeed(ExchangeFeed):
         state = self._book_state.setdefault(raw_symbol, {})
         msg_type = str(payload.get("type", "")).lower()
         seq_u_raw = data.get("u")
-        seq_u = int(seq_u_raw) if seq_u_raw is not None else None
+        try:
+            seq_u = int(seq_u_raw) if seq_u_raw is not None else None
+        except (TypeError, ValueError):
+            seq_u = None
 
         if topic.startswith("orderbook.50."):
-            l2_book = self._l2_books.setdefault(raw_symbol, {"bids": {}, "asks": {}})
             is_reset_snapshot = msg_type == "snapshot" or seq_u == 1
             if is_reset_snapshot:
-                l2_book["bids"].clear()
-                l2_book["asks"].clear()
+                staged_book: dict[str, dict[Decimal, Decimal]] = {"bids": {}, "asks": {}}
+                self._apply_l2_levels(staged_book, "bids", data.get("b") or [])
+                self._apply_l2_levels(staged_book, "asks", data.get("a") or [])
+                if not staged_book["bids"] or not staged_book["asks"]:
+                    return None
+                l2_book = staged_book
+                self._l2_books[raw_symbol] = l2_book
                 self._has_snapshot.add(raw_symbol)
                 if seq_u is not None:
                     self._last_seq_u[raw_symbol] = seq_u
@@ -322,13 +365,13 @@ class BybitFeed(ExchangeFeed):
                         )
                         return None
                     self._last_seq_u[raw_symbol] = seq_u
-
-            bid_updated = self._apply_l2_levels(l2_book, "bids", data.get("b") or [])
-            ask_updated = self._apply_l2_levels(l2_book, "asks", data.get("a") or [])
-            if not (bid_updated or ask_updated) and not is_reset_snapshot:
-                return None
-            if not l2_book["bids"] or not l2_book["asks"]:
-                return None
+                l2_book = self._l2_books.setdefault(raw_symbol, {"bids": {}, "asks": {}})
+                bid_updated = self._apply_l2_levels(l2_book, "bids", data.get("b") or [])
+                ask_updated = self._apply_l2_levels(l2_book, "asks", data.get("a") or [])
+                if not (bid_updated or ask_updated):
+                    return None
+                if not l2_book["bids"] or not l2_book["asks"]:
+                    return None
 
             sorted_bids: list[OrderBookLevel] = sorted(
                 l2_book["bids"].items(),
@@ -339,6 +382,10 @@ class BybitFeed(ExchangeFeed):
                 l2_book["asks"].items(),
                 key=lambda lvl: lvl[0],
             )[:50]
+            if len(l2_book["bids"]) > MAX_L2_CACHE_LEVELS:
+                l2_book["bids"] = dict(sorted_bids)
+            if len(l2_book["asks"]) > MAX_L2_CACHE_LEVELS:
+                l2_book["asks"] = dict(sorted_asks)
             if sorted_bids[0][0] >= sorted_asks[0][0]:
                 reason = (
                     f"crossed_l2_book({symbol}:{sorted_bids[0][0]}>={sorted_asks[0][0]})"
@@ -361,12 +408,16 @@ class BybitFeed(ExchangeFeed):
             state["ask"] = sorted_asks[0]
 
             has_server_ts = "ts" in payload and payload["ts"] is not None
+            try:
+                timestamp_ms = (
+                    int(payload["ts"])
+                    if has_server_ts
+                    else time.time_ns() // 1_000_000
+                )
+            except (TypeError, ValueError):
+                has_server_ts = False
+                timestamp_ms = time.time_ns() // 1_000_000
             self._last_quote_had_server_ts = has_server_ts
-            timestamp_ms = (
-                int(payload["ts"])
-                if has_server_ts
-                else time.time_ns() // 1_000_000
-            )
             self._last_orderbooks[symbol] = OrderBookSnapshot(
                 exchange="bybit",
                 symbol=symbol,
@@ -424,12 +475,16 @@ class BybitFeed(ExchangeFeed):
             self._last_seq_u.pop(raw_symbol, None)
             return None
         has_server_ts = "ts" in payload and payload["ts"] is not None
+        try:
+            timestamp_ms = (
+                int(payload["ts"])
+                if has_server_ts
+                else time.time_ns() // 1_000_000
+            )
+        except (TypeError, ValueError):
+            has_server_ts = False
+            timestamp_ms = time.time_ns() // 1_000_000
         self._last_quote_had_server_ts = has_server_ts
-        timestamp_ms = (
-            int(payload["ts"])
-            if has_server_ts
-            else time.time_ns() // 1_000_000
-        )
 
         return Quote(
             exchange="bybit",
@@ -498,6 +553,10 @@ class BybitFeed(ExchangeFeed):
             self._ws_url,
             ping_interval=None,
             ping_timeout=None,
+            open_timeout=10,
+            close_timeout=5,
+            max_size=1_048_576,
+            max_queue=64,
         )
         self._last_rx_monotonic_ms = time.monotonic_ns() // 1_000_000
         self._healthy = True
@@ -557,7 +616,8 @@ class BybitFeed(ExchangeFeed):
         while self._running:
             try:
                 await self.connect()
-                assert self._ws is not None
+                if self._ws is None:
+                    raise OSError("Bybit WebSocket connection was not established")
                 backoff_s = self._initial_backoff_s
                 last_refresh_check_ms = time.monotonic_ns() // 1_000_000
 
@@ -568,6 +628,8 @@ class BybitFeed(ExchangeFeed):
                         raise TimeoutError(f"Bybit WebSocket circuit breaker ({reason}); reconnecting")
 
                     if self._ping_task is not None and self._ping_task.done():
+                        if self._ping_task.cancelled():
+                            raise OSError("Bybit ping task cancelled unexpectedly")
                         exc = self._ping_task.exception()
                         if exc is not None:
                             raise OSError(f"Bybit ping task failed: {exc}") from exc
@@ -599,9 +661,10 @@ class BybitFeed(ExchangeFeed):
                     try:
                         quote = self.parse_message(raw_message)
                     except Exception as exc:
+                        preview = repr(raw_message)[:256]
                         logger.warning(
                             "Failed to parse Bybit message: {} | error={}",
-                            raw_message,
+                            preview,
                             exc,
                         )
                         continue

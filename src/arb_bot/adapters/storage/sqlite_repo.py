@@ -196,7 +196,8 @@ class SqliteRepository(TradeRepository):
         """Guarantee that the database schema and connection are initialized."""
         if self._conn is None:
             await self.initialize()
-        assert self._conn is not None
+        if self._conn is None:
+            raise RuntimeError("SQLite connection failed to initialize.")
         return self._conn
 
     async def save_trade(

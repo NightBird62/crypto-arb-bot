@@ -107,6 +107,9 @@ async def print_profits(
 
 def _signal_running_engine_reset() -> bool:
     """Send SIGHUP to any running `arb_bot.services.engine` process to reset RAM & reload config."""
+    sighup = getattr(signal, "SIGHUP", None)
+    if sighup is None:
+        return False
     my_pid = os.getpid()
     proc_root = Path("/proc")
     if not proc_root.exists():
@@ -135,7 +138,7 @@ def _signal_running_engine_reset() -> bool:
         if "arb_bot.services.engine" not in cmdline:
             continue
         try:
-            os.kill(pid, signal.SIGHUP)
+            os.kill(pid, sighup)
             signaled = True
         except OSError as exc:
             logger.debug("Could not signal Engine PID {} with SIGHUP: {}", pid, exc)

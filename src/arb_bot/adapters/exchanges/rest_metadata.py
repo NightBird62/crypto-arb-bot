@@ -10,6 +10,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 import json
+import sys
 import time
 from typing import Any
 from urllib.parse import quote as url_quote
@@ -99,6 +100,9 @@ class PublicExchangeRestClient:
         if self._session is not None and self._session is not self._external_session:
             if not self._session.closed:
                 await self._session.close()
+                if sys.platform == "win32":
+                    # Allow ProactorEventLoop SSL transports to close cleanly
+                    await asyncio.sleep(0.25)
             self._session = None
 
     async def _get_json_timed_with_send_ms(

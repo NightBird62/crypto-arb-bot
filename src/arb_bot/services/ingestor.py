@@ -6,6 +6,7 @@ from collections.abc import Sequence
 import os
 from pathlib import Path
 import signal
+import sys
 import time
 from typing import Any
 
@@ -203,6 +204,7 @@ async def _pump_feed(
     stop_event: asyncio.Event,
     *,
     latency_publish_interval_ms: int = 1000,
+    publish_queue_maxsize: int = 2048,
     shared_rest_rtts: dict[str, int] | None = None,
     shared_rest_telemetry: RestTelemetryTracker | None = None,
 ) -> None:
@@ -212,6 +214,53 @@ async def _pump_feed(
     last_latency_pub_ms = 0
     get_latency_fn = getattr(feed, "get_latency_metrics", None)
     get_orderbook_fn = getattr(feed, "get_latest_orderbook", None)
+    publish_queue: asyncio.Queue[tuple[Any, Any] | None] = asyncio.Queue(
+        maxsize=max(1, publish_queue_maxsize)
+    )
+    dropped_count = 0
+
+    async def _publisher_worker() -> None:
+        nonlocal last_latency_pub_ms
+        try:
+            while True:
+                item = await publish_queue.get()
+                try:
+                    if item is None:
+                        return
+                    quote, orderbook = item
+                    try:
+                        if orderbook is not None:
+                            await bus.publish_quote(quote, orderbook=orderbook)
+                        else:
+                            await bus.publish_quote(quote)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to publish quote from {} to Redis (skipping): {}",
+                            feed_name,
+                            exc,
+                        )
+                        continue
+                    if callable(get_latency_fn):
+                        now_mono_ms = time.monotonic_ns() // 1_000_000
+                        if now_mono_ms - last_latency_pub_ms >= latency_publish_interval_ms:
+                            await _publish_feed_telemetry_once(
+                                feed,
+                                bus,
+                                shared_rest_rtts=shared_rest_rtts,
+                                shared_rest_telemetry=shared_rest_telemetry,
+                            )
+                            last_latency_pub_ms = now_mono_ms
+                finally:
+                    publish_queue.task_done()
+        except asyncio.CancelledError:
+            raise
+
+    publisher_task = asyncio.create_task(
+        _publisher_worker(),
+        name=f"{feed_name}-redis-publisher",
+    )
     try:
         async for quote in feed.stream_quotes():
             if stop_event.is_set():
@@ -221,24 +270,45 @@ async def _pump_feed(
                 if callable(get_orderbook_fn)
                 else None
             )
-            if orderbook is not None:
-                await bus.publish_quote(quote, orderbook=orderbook)
-            else:
-                await bus.publish_quote(quote)
-            if callable(get_latency_fn):
-                now_mono_ms = time.monotonic_ns() // 1_000_000
-                if now_mono_ms - last_latency_pub_ms >= latency_publish_interval_ms:
-                    await _publish_feed_telemetry_once(
-                        feed,
-                        bus,
-                        shared_rest_rtts=shared_rest_rtts,
-                        shared_rest_telemetry=shared_rest_telemetry,
+            if publish_queue.full():
+                try:
+                    publish_queue.get_nowait()
+                    publish_queue.task_done()
+                except asyncio.QueueEmpty:
+                    pass
+                dropped_count += 1
+                if dropped_count == 1 or dropped_count % 500 == 0:
+                    logger.warning(
+                        "Backpressure on {} publish queue (maxsize={}); dropped {} stale quotes",
+                        feed_name,
+                        publish_queue.maxsize,
+                        dropped_count,
                     )
-                    last_latency_pub_ms = now_mono_ms
+            publish_queue.put_nowait((quote, orderbook))
     except asyncio.CancelledError:
         logger.info("Feed pump cancelled for {}", feed_name)
         raise
     finally:
+        if not publisher_task.done():
+            if stop_event.is_set():
+                publisher_task.cancel()
+            else:
+                try:
+                    if publish_queue.full():
+                        try:
+                            publish_queue.get_nowait()
+                            publish_queue.task_done()
+                        except asyncio.QueueEmpty:
+                            pass
+                    publish_queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    publisher_task.cancel()
+            try:
+                await publisher_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.debug("Publisher worker for {} exited with error: {}", feed_name, exc)
         await feed.disconnect()
         await _publish_feed_telemetry_once(
             feed,
@@ -368,7 +438,13 @@ async def run_ingestor(
         try:
             loop.add_signal_handler(sig, _handle_shutdown, sig)
         except NotImplementedError:
-            logger.warning("Signal handler registration not supported for {}", sig.name)
+            try:
+                signal.signal(
+                    sig,
+                    lambda _signum, _frame, s=sig: loop.call_soon_threadsafe(_handle_shutdown, s),
+                )
+            except (ValueError, OSError):
+                logger.warning("Signal handler registration not supported for {}", sig.name)
 
     async def _shutdown_watcher(tasks: list[asyncio.Task[None]]) -> None:
         await stop_event.wait()
@@ -452,6 +528,13 @@ async def run_ingestor(
 
 def main() -> None:
     """CLI entry point for the Ingestor service."""
+    if sys.platform != "win32":
+        try:
+            import uvloop  # type: ignore[import-not-found]
+
+            uvloop.install()
+        except ImportError:
+            pass
     config_path = os.environ.get("CONFIG_PATH", "config/config.yaml")
     config = load_config(config_path)
     try:

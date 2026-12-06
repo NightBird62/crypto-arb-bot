@@ -7,6 +7,7 @@ import inspect
 import os
 from pathlib import Path
 import signal
+import sys
 import time
 from typing import Any
 
@@ -1195,7 +1196,15 @@ async def run_engine(
             try:
                 loop.add_signal_handler(sig, _handle_shutdown, sig)
             except NotImplementedError:
-                logger.warning("Signal handler registration not supported for {}", sig.name)
+                try:
+                    signal.signal(
+                        sig,
+                        lambda _signum, _frame, s=sig: loop.call_soon_threadsafe(
+                            _handle_shutdown, s
+                        ),
+                    )
+                except (ValueError, OSError):
+                    logger.warning("Signal handler registration not supported for {}", sig.name)
         for sig, handler in (
             (getattr(signal, "SIGUSR1", None), _handle_profit_report),
             (getattr(signal, "SIGHUP", None), _handle_in_memory_reset),
@@ -1755,17 +1764,28 @@ async def run_engine(
                         max_ws_rtt_ms=max_ws_rtt_ms,
                     )
                 )
-                await asyncio.shield(in_flight_trade)
-                await _flush_settled_rebalance_fees()
-                if not in_flight_trade.cancelled():
-                    trade_result = in_flight_trade.result()
-                    if trade_result is not None and trade_result.success:
-                        cumulative_net_pnl_usdt += trade_result.net_pnl_usdt
-                        logger.info(
-                            "Cumulative net profit | total_net_pnl_usdt={}",
-                            cumulative_net_pnl_usdt,
-                        )
-                in_flight_trade = None
+                try:
+                    await asyncio.shield(in_flight_trade)
+                    await _flush_settled_rebalance_fees()
+                    if not in_flight_trade.cancelled():
+                        trade_result = in_flight_trade.result()
+                        if trade_result is not None and trade_result.success:
+                            cumulative_net_pnl_usdt += trade_result.net_pnl_usdt
+                            logger.info(
+                                "Cumulative net profit | total_net_pnl_usdt={}",
+                                cumulative_net_pnl_usdt,
+                            )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.exception(
+                        "Unhandled error processing quote for {} ({}): {}",
+                        quote.symbol,
+                        quote.exchange,
+                        exc,
+                    )
+                finally:
+                    in_flight_trade = None
                 if shutdown_event.is_set():
                     break
         finally:
@@ -1895,6 +1915,13 @@ async def run_engine(
 
 def main() -> None:
     """CLI entry point for the Arbitrage Engine service."""
+    if sys.platform != "win32":
+        try:
+            import uvloop  # type: ignore[import-not-found]
+
+            uvloop.install()
+        except ImportError:
+            pass
     config_path = os.environ.get("CONFIG_PATH", "config/config.yaml")
     config = load_config(config_path)
     try:

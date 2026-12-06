@@ -9,6 +9,7 @@ from arb_bot.core.models import OrderBookLevel, OrderBookSnapshot, Quote
 
 ZERO = Decimal("0")
 THOUSAND = Decimal("1000")
+MAX_L2_UPDATE_WINDOW_SAMPLES = 10_000
 
 
 class _FreshnessCheckDescriptor:
@@ -96,7 +97,10 @@ class MarketState:
         """Store or overwrite the latest L2 OrderBookSnapshot and record its update timestamp."""
         self._orderbooks.setdefault(orderbook.symbol, {})[orderbook.exchange] = orderbook
         ts_ms = received_at_ms if received_at_ms is not None else int(time.time() * 1000)
-        window = self._l2_update_timestamps_ms.setdefault(orderbook.symbol, deque())
+        window = self._l2_update_timestamps_ms.setdefault(
+            orderbook.symbol,
+            deque(maxlen=MAX_L2_UPDATE_WINDOW_SAMPLES),
+        )
         window.append(ts_ms)
         cutoff = ts_ms - self._update_rate_window_ms
         while window and window[0] < cutoff:

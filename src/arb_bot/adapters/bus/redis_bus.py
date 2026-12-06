@@ -1,11 +1,13 @@
 """Redis Streams adapter for the MessageBus port."""
 
+import asyncio
 from collections.abc import AsyncIterator, Sequence
 import json
 from typing import Any
 
 from loguru import logger
 import redis.asyncio as aioredis
+from redis.exceptions import RedisError
 
 from arb_bot.core.exchange_rules import (
     CoinTransferRules,
@@ -43,7 +45,13 @@ class RedisBus(MessageBus):
         self._client: aioredis.Redis = (
             client
             if client is not None
-            else aioredis.from_url(redis_url, decode_responses=True)
+            else aioredis.from_url(
+                redis_url,
+                decode_responses=True,
+                socket_connect_timeout=5.0,
+                socket_timeout=max(5.0, (block_ms / 1000.0) + 5.0),
+                health_check_interval=30,
+            )
         )
 
     @staticmethod
@@ -62,10 +70,18 @@ class RedisBus(MessageBus):
 
     @staticmethod
     def deserialize_quote(raw_json: str | bytes) -> Quote:
-        """Deserialize JSON payload back into a Quote with Decimal fields."""
+        """Deserialize JSON payload back into a Quote with finite Decimal fields."""
         if isinstance(raw_json, bytes):
             raw_json = raw_json.decode("utf-8")
-        return Quote.model_validate_json(raw_json)
+        quote = Quote.model_validate_json(raw_json)
+        if not (
+            quote.bid_price.is_finite()
+            and quote.bid_volume.is_finite()
+            and quote.ask_price.is_finite()
+            and quote.ask_volume.is_finite()
+        ):
+            raise ValueError("Quote contains non-finite Decimal values (NaN/Infinity).")
+        return quote
 
     @staticmethod
     def serialize_orderbook(orderbook: OrderBookSnapshot) -> str:
@@ -81,10 +97,17 @@ class RedisBus(MessageBus):
 
     @staticmethod
     def deserialize_orderbook(raw_json: str | bytes) -> OrderBookSnapshot:
-        """Deserialize JSON payload back into an OrderBookSnapshot with Decimal levels."""
+        """Deserialize JSON payload back into an OrderBookSnapshot with finite Decimal levels."""
         if isinstance(raw_json, bytes):
             raw_json = raw_json.decode("utf-8")
-        return OrderBookSnapshot.model_validate_json(raw_json)
+        book = OrderBookSnapshot.model_validate_json(raw_json)
+        if any(
+            not (px.is_finite() and vol.is_finite())
+            for side in (book.bids, book.asks)
+            for px, vol in side
+        ):
+            raise ValueError("OrderBookSnapshot contains non-finite Decimal levels.")
+        return book
 
     async def publish_quote(
         self,
@@ -170,12 +193,28 @@ class RedisBus(MessageBus):
     ) -> AsyncIterator[tuple[Quote, OrderBookSnapshot | None]]:
         """Yield (Quote, OrderBookSnapshot?) tuples asynchronously from Redis XREAD."""
         last_id = start_id
+        backoff_s = 0.5
         while True:
-            entries = await self._client.xread(
-                streams={self._stream: last_id},
-                count=100,
-                block=self._block_ms,
-            )
+            try:
+                entries = await self._client.xread(
+                    streams={self._stream: last_id},
+                    count=100,
+                    block=self._block_ms,
+                )
+                backoff_s = 0.5
+            except asyncio.CancelledError:
+                raise
+            except (RedisError, OSError, TimeoutError) as exc:
+                logger.warning(
+                    "Redis XREAD error on stream '{}': {}. Retrying in {}s...",
+                    self._stream,
+                    exc,
+                    backoff_s,
+                )
+                await asyncio.sleep(backoff_s)
+                backoff_s = min(backoff_s * 2, 10.0)
+                continue
+
             if not entries:
                 continue
 
@@ -186,7 +225,15 @@ class RedisBus(MessageBus):
                         if isinstance(message_id, bytes)
                         else message_id
                     )
-                    parsed = self._parse_stream_fields(fields)
+                    try:
+                        parsed = self._parse_stream_fields(fields)
+                    except Exception as exc:
+                        logger.warning(
+                            "Skipping malformed Redis stream entry {}: {}",
+                            last_id,
+                            exc,
+                        )
+                        continue
                     if parsed is None:
                         logger.warning(
                             "Skipping Redis stream entry {} missing 'quote' field",

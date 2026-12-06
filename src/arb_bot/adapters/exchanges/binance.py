@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import json
 import time
 from typing import Any
@@ -126,12 +126,19 @@ class BinanceFeed(ExchangeFeed):
         *,
         descending: bool,
     ) -> list[OrderBookLevel]:
+        if not isinstance(raw_levels, (list, tuple)):
+            return []
         parsed: list[OrderBookLevel] = []
         for level in raw_levels:
             if not isinstance(level, (list, tuple)) or len(level) < 2:
                 continue
-            price = Decimal(str(level[0]))
-            volume = Decimal(str(level[1]))
+            try:
+                price = Decimal(str(level[0]))
+                volume = Decimal(str(level[1]))
+            except (IndexError, TypeError, ValueError, InvalidOperation):
+                continue
+            if not price.is_finite() or not volume.is_finite():
+                continue
             if price > ZERO and volume > ZERO:
                 parsed.append((price, volume))
         parsed.sort(key=lambda lvl: lvl[0], reverse=descending)
@@ -139,10 +146,15 @@ class BinanceFeed(ExchangeFeed):
 
     def parse_message(self, raw_message: str | bytes) -> Quote | None:
         """Parse a Binance bookTicker or depth20 JSON payload into a normalized Quote."""
-        if isinstance(raw_message, bytes):
-            raw_message = raw_message.decode("utf-8")
+        try:
+            if isinstance(raw_message, bytes):
+                raw_message = raw_message.decode("utf-8")
+            raw_payload = json.loads(raw_message)
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(raw_payload, dict):
+            return None
 
-        raw_payload: dict[str, Any] = json.loads(raw_message)
         stream_name = str(raw_payload.get("stream", ""))
         payload: dict[str, Any] = (
             raw_payload["data"]
@@ -181,12 +193,16 @@ class BinanceFeed(ExchangeFeed):
                 return None
 
             has_server_ts = "E" in payload and payload["E"] is not None
+            try:
+                timestamp_ms = (
+                    int(payload["E"])
+                    if has_server_ts
+                    else time.time_ns() // 1_000_000
+                )
+            except (TypeError, ValueError):
+                has_server_ts = False
+                timestamp_ms = time.time_ns() // 1_000_000
             self._last_quote_had_server_ts = has_server_ts
-            timestamp_ms = (
-                int(payload["E"])
-                if has_server_ts
-                else time.time_ns() // 1_000_000
-            )
             self._last_orderbooks[symbol] = OrderBookSnapshot(
                 exchange="binance",
                 symbol=symbol,
@@ -205,14 +221,30 @@ class BinanceFeed(ExchangeFeed):
             )
 
         # Ignore subscription ack messages (e.g. {"result": null, "id": 1})
-        if "b" not in payload or "a" not in payload or "s" not in payload:
+        if (
+            "b" not in payload
+            or "B" not in payload
+            or "a" not in payload
+            or "A" not in payload
+            or "s" not in payload
+        ):
             return None
 
         symbol = self.map_symbol(str(payload["s"]))
-        bid_price = Decimal(str(payload["b"]))
-        bid_volume = Decimal(str(payload["B"]))
-        ask_price = Decimal(str(payload["a"]))
-        ask_volume = Decimal(str(payload["A"]))
+        try:
+            bid_price = Decimal(str(payload["b"]))
+            bid_volume = Decimal(str(payload["B"]))
+            ask_price = Decimal(str(payload["a"]))
+            ask_volume = Decimal(str(payload["A"]))
+        except (KeyError, TypeError, ValueError, InvalidOperation):
+            return None
+        if not (
+            bid_price.is_finite()
+            and bid_volume.is_finite()
+            and ask_price.is_finite()
+            and ask_volume.is_finite()
+        ):
+            return None
         if bid_price <= ZERO or ask_price <= ZERO or bid_price >= ask_price:
             logger.warning(
                 "Invalid/crossed Binance BBO rejected | symbol={} | bid={} | ask={}",
@@ -224,12 +256,16 @@ class BinanceFeed(ExchangeFeed):
             return None
 
         has_server_ts = "E" in payload and payload["E"] is not None
+        try:
+            timestamp_ms = (
+                int(payload["E"])
+                if has_server_ts
+                else time.time_ns() // 1_000_000
+            )
+        except (TypeError, ValueError):
+            has_server_ts = False
+            timestamp_ms = time.time_ns() // 1_000_000
         self._last_quote_had_server_ts = has_server_ts
-        timestamp_ms = (
-            int(payload["E"])
-            if has_server_ts
-            else time.time_ns() // 1_000_000
-        )
 
         if self._enable_realtime_bbo and symbol in self._last_orderbooks:
             cached_book = self._last_orderbooks[symbol]
@@ -333,7 +369,10 @@ class BinanceFeed(ExchangeFeed):
                             "Binance WebSocket RTT circuit breaker tripped ({}); forcing reconnect",
                             reason,
                         )
-                        await ws.close()
+                        try:
+                            await asyncio.wait_for(ws.close(), timeout=5)
+                        except Exception:
+                            pass
                         return
                     self._healthy = True
                     self._unhealthy_reason = None
@@ -371,7 +410,15 @@ class BinanceFeed(ExchangeFeed):
         self._last_emitted_ms.clear()
         self._seen_symbols.clear()
         url = self.build_ws_url()
-        self._ws = await websockets.connect(url, ping_interval=None, ping_timeout=None)
+        self._ws = await websockets.connect(
+            url,
+            ping_interval=None,
+            ping_timeout=None,
+            open_timeout=10,
+            close_timeout=5,
+            max_size=1_048_576,
+            max_queue=64,
+        )
         self._last_rx_monotonic_ms = time.monotonic_ns() // 1_000_000
         self._healthy = True
         self._unhealthy_reason = None
@@ -437,12 +484,15 @@ class BinanceFeed(ExchangeFeed):
         while self._running:
             try:
                 await self.connect()
-                assert self._ws is not None
+                if self._ws is None:
+                    raise OSError("Binance WebSocket connection was not established")
                 backoff_s = self._initial_backoff_s
                 last_refresh_check_ms = time.monotonic_ns() // 1_000_000
 
                 while self._running:
                     if self._ping_task is not None and self._ping_task.done():
+                        if self._ping_task.cancelled():
+                            raise OSError("Binance RTT probe task cancelled unexpectedly")
                         exc = self._ping_task.exception()
                         if exc is not None:
                             raise OSError(f"Binance RTT probe failed: {exc}") from exc
@@ -474,9 +524,10 @@ class BinanceFeed(ExchangeFeed):
                     try:
                         quote = self.parse_message(raw_message)
                     except Exception as exc:
+                        preview = repr(raw_message)[:256]
                         logger.warning(
                             "Failed to parse Binance message: {} | error={}",
-                            raw_message,
+                            preview,
                             exc,
                         )
                         continue
