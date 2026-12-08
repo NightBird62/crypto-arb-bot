@@ -1,35 +1,102 @@
-"""Core domain models, port interfaces, and arbitrage logic."""
+"""Core domain models, interfaces, types, and pure business logic."""
 
+from arb_bot.core.config import AppConfig
+from arb_bot.core.errors import (
+    ConfigValidationError,
+    DomainError,
+    ExchangeReadinessCode,
+    ExchangeReadinessResult,
+    ExecutionErrorCode,
+    LatencyWarmupError,
+    ModelValidationError,
+    RiskCheckResult,
+    RiskRejectionCode,
+    TransferBlockCode,
+)
 from arb_bot.core.interfaces import (
     ExchangeFeed,
     ExecutionEngine,
     MessageBus,
+    OrderBookFillModel,
     TradeRepository,
 )
-from arb_bot.core.market_state import MarketState
+from arb_bot.core.market_state import MarketSnapshot, MarketState
 from arb_bot.core.models import (
     ExecutionResult,
+    ExchangeTelemetry,
+    FillSimulation,
     OrderBookLevel,
     OrderBookSnapshot,
+    PortfolioSnapshot,
+    ProfitSummary,
     Quote,
-    StrictDecimal,
     TradeSignal,
+)
+from arb_bot.core.portfolio import (
+    BalanceReservationResult,
+    DeferredUnwindContext,
+    PendingTransfer,
+    PortfolioBalancesSnapshot,
+    PortfolioLedger,
+    PortfolioValuation,
+    SettledRebalanceFee,
+    VirtualPortfolio,
 )
 from arb_bot.core.risk import RiskManager
 from arb_bot.core.strategy import ArbitrageStrategy
+from arb_bot.core.types import (
+    ExchangeId,
+    ExecutionStatus,
+    FeeMode,
+    LatencyLeg,
+    LatencyMode,
+    OrderType,
+    Side,
+)
 
 __all__ = [
+    "AppConfig",
     "ArbitrageStrategy",
+    "BalanceReservationResult",
+    "ConfigValidationError",
+    "DeferredUnwindContext",
+    "DomainError",
     "ExchangeFeed",
+    "ExchangeId",
+    "ExchangeReadinessCode",
+    "ExchangeReadinessResult",
+    "ExchangeTelemetry",
     "ExecutionEngine",
+    "ExecutionErrorCode",
     "ExecutionResult",
+    "ExecutionStatus",
+    "FeeMode",
+    "FillSimulation",
+    "LatencyLeg",
+    "LatencyMode",
+    "LatencyWarmupError",
+    "MarketSnapshot",
     "MarketState",
     "MessageBus",
+    "ModelValidationError",
+    "OrderBookFillModel",
     "OrderBookLevel",
     "OrderBookSnapshot",
+    "OrderType",
+    "PendingTransfer",
+    "PortfolioBalancesSnapshot",
+    "PortfolioLedger",
+    "PortfolioSnapshot",
+    "PortfolioValuation",
+    "ProfitSummary",
     "Quote",
+    "RiskCheckResult",
     "RiskManager",
-    "StrictDecimal",
+    "RiskRejectionCode",
+    "SettledRebalanceFee",
+    "Side",
     "TradeRepository",
     "TradeSignal",
+    "TransferBlockCode",
+    "VirtualPortfolio",
 ]

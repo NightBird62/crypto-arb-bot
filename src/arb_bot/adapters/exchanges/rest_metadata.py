@@ -8,7 +8,7 @@ zero private order or withdrawal endpoints.
 import asyncio
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import json
 import sys
 import time
@@ -18,45 +18,50 @@ from urllib.parse import quote as url_quote
 import aiohttp
 from loguru import logger
 
+from arb_bot.core.errors import DomainError
 from arb_bot.core.exchange_rules import (
-    CoinNetworkInfo,
-    CoinTransferRules,
     DEFAULT_STEP_SIZE,
     DEFAULT_TICK_SIZE,
+    CoinNetworkInfo,
+    CoinTransferRules,
     SymbolTradingRules,
 )
-
 from arb_bot.core.models import Quote
+from arb_bot.core.types import ZERO, ExchangeId, split_pair, to_exchange_symbol
 
-ZERO = Decimal("0")
+_HTTP_ERRORS = (
+    aiohttp.ClientError,
+    OSError,
+    TimeoutError,
+    json.JSONDecodeError,
+    ValueError,
+    KeyError,
+    TypeError,
+    InvalidOperation,
+    DomainError,
+)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RestTimeProbeResult:
     """Result of a public REST /time probe with NTP-style midpoint clock offset."""
 
-    exchange: str
+    exchange: ExchangeId
     local_send_ms: int
     rtt_ms: int
     server_time_ms: int | None
     clock_offset_ms: int | None
 
 
-def _to_exchange_symbol(pair: str) -> str:
-    return pair.replace("/", "").upper()
-
-
 def _extract_assets_from_pairs(pairs: Sequence[str]) -> list[str]:
     assets: set[str] = {"USDT"}
     for pair in pairs:
-        parts = pair.split("/")
-        if len(parts) == 2:
-            base = parts[0].strip().upper()
-            quote = parts[1].strip().upper()
-            if base:
-                assets.add(base)
-            if quote:
-                assets.add(quote)
+        try:
+            base, quote = split_pair(pair)
+            assets.add(base)
+            assets.add(quote)
+        except ValueError:
+            continue
     return sorted(assets)
 
 
@@ -101,7 +106,6 @@ class PublicExchangeRestClient:
             if not self._session.closed:
                 await self._session.close()
                 if sys.platform == "win32":
-                    # Allow ProactorEventLoop SSL transports to close cleanly
                     await asyncio.sleep(0.25)
             self._session = None
 
@@ -134,10 +138,10 @@ class PublicExchangeRestClient:
         return server_time_ms - (local_send_ms + (rtt_ms // 2))
 
     @staticmethod
-    def parse_server_time_ms(exchange: str, payload: dict[str, Any]) -> int | None:
+    def parse_server_time_ms(exchange: ExchangeId | str, payload: dict[str, Any]) -> int | None:
         """Parse server timestamp (ms) from Binance `/api/v3/time` or Bybit `/v5/market/time`."""
-        ex_key = exchange.lower()
-        if ex_key == "binance":
+        ex_key = ExchangeId.parse(exchange)
+        if ex_key is ExchangeId.BINANCE:
             raw = payload.get("serverTime")
             if raw is not None and not isinstance(raw, bool):
                 try:
@@ -177,7 +181,7 @@ class PublicExchangeRestClient:
         updated_at_ms: int,
     ) -> list[SymbolTradingRules]:
         """Parse Binance `/api/v3/exchangeInfo` JSON into `SymbolTradingRules`."""
-        pair_by_ex_sym = {_to_exchange_symbol(p): p.upper() for p in pairs}
+        pair_by_ex_sym = {to_exchange_symbol(p): p.upper() for p in pairs}
         rules_list: list[SymbolTradingRules] = []
 
         for item in payload.get("symbols", []):
@@ -227,7 +231,7 @@ class PublicExchangeRestClient:
 
             rules_list.append(
                 SymbolTradingRules(
-                    exchange="binance",
+                    exchange=ExchangeId.BINANCE,
                     symbol=pair,
                     status=status,
                     tick_size=tick_size,
@@ -250,7 +254,7 @@ class PublicExchangeRestClient:
         updated_at_ms: int,
     ) -> list[SymbolTradingRules]:
         """Parse Bybit `/v5/market/instruments-info` JSON into `SymbolTradingRules`."""
-        pair_by_ex_sym = {_to_exchange_symbol(p): p.upper() for p in pairs}
+        pair_by_ex_sym = {to_exchange_symbol(p): p.upper() for p in pairs}
         result = payload.get("result", {})
         items = result.get("list", []) if isinstance(result, dict) else []
         rules_list: list[SymbolTradingRules] = []
@@ -281,7 +285,7 @@ class PublicExchangeRestClient:
 
             rules_list.append(
                 SymbolTradingRules(
-                    exchange="bybit",
+                    exchange=ExchangeId.BYBIT,
                     symbol=pair,
                     status=status,
                     tick_size=tick_size,
@@ -331,13 +335,12 @@ class PublicExchangeRestClient:
 
             dep_all = bool(item.get("depositAllEnable", False))
             wd_all = bool(item.get("withdrawAllEnable", False))
-            # If global flag is true OR at least one network is enabled, keep accurate state
             dep_enabled = dep_all and (any(n.deposit_enabled for n in networks) if networks else True)
             wd_enabled = wd_all and (any(n.withdraw_enabled for n in networks) if networks else True)
 
             results.append(
                 CoinTransferRules(
-                    exchange="binance",
+                    exchange=ExchangeId.BINANCE,
                     asset=coin,
                     deposit_enabled=dep_enabled,
                     withdraw_enabled=wd_enabled,
@@ -367,7 +370,7 @@ class PublicExchangeRestClient:
             if ret_code is not None and int(ret_code) != 0:
                 return None
             return CoinTransferRules(
-                exchange="bybit",
+                exchange=ExchangeId.BYBIT,
                 asset=asset.strip().upper(),
                 deposit_enabled=False,
                 withdraw_enabled=False,
@@ -394,7 +397,7 @@ class PublicExchangeRestClient:
 
         any_dep_open = any(n.deposit_enabled for n in networks)
         return CoinTransferRules(
-            exchange="bybit",
+            exchange=ExchangeId.BYBIT,
             asset=asset.strip().upper(),
             deposit_enabled=any_dep_open,
             withdraw_enabled=any_dep_open,
@@ -403,10 +406,10 @@ class PublicExchangeRestClient:
             updated_at_ms=updated_at_ms,
         )
 
-    async def probe_rest_time(self, exchange: str) -> RestTimeProbeResult | None:
+    async def probe_rest_time(self, exchange: ExchangeId | str) -> RestTimeProbeResult | None:
         """Probe public REST `/time` endpoint to measure RTT and midpoint clock offset."""
-        ex_key = exchange.lower()
-        url = self.BINANCE_TIME_URL if ex_key == "binance" else self.BYBIT_TIME_URL
+        ex_key = ExchangeId.parse(exchange)
+        url = self.BINANCE_TIME_URL if ex_key is ExchangeId.BINANCE else self.BYBIT_TIME_URL
         try:
             payload, rtt_ms, local_send_ms = await self._get_json_timed_with_send_ms(url)
             server_time_ms = self.parse_server_time_ms(ex_key, payload)
@@ -422,41 +425,41 @@ class PublicExchangeRestClient:
                 server_time_ms=server_time_ms,
                 clock_offset_ms=clock_offset_ms,
             )
-        except Exception as exc:
+        except _HTTP_ERRORS as exc:
             logger.debug("Public REST /time probe failed for {}: {}", ex_key, exc)
             return None
 
-    async def probe_rest_rtt(self, exchange: str) -> int | None:
+    async def probe_rest_rtt(self, exchange: ExchangeId | str) -> int | None:
         """Measure actual public HTTP REST round-trip latency in milliseconds."""
         probe = await self.probe_rest_time(exchange)
         return probe.rtt_ms if probe is not None else None
 
     async def fetch_symbol_rules(
         self,
-        exchanges: Sequence[str],
+        exchanges: Sequence[ExchangeId | str],
         pairs: Sequence[str],
-    ) -> tuple[list[SymbolTradingRules], dict[str, int]]:
+    ) -> tuple[list[SymbolTradingRules], dict[ExchangeId, int]]:
         """Fetch live symbol rules and measured REST RTTs for configured exchanges."""
         now_ms = time.time_ns() // 1_000_000
         rules: list[SymbolTradingRules] = []
-        rtts: dict[str, int] = {}
-        ex_set = {ex.lower() for ex in exchanges}
+        rtts: dict[ExchangeId, int] = {}
+        ex_set = {ExchangeId.parse(ex) for ex in exchanges}
 
-        if "binance" in ex_set and pairs:
-            symbols_json = json.dumps([_to_exchange_symbol(p) for p in pairs], separators=(",", ":"))
+        if ExchangeId.BINANCE in ex_set and pairs:
+            symbols_json = json.dumps([to_exchange_symbol(p) for p in pairs], separators=(",", ":"))
             url = f"{self.BINANCE_EXCHANGE_INFO_URL}?symbols={url_quote(symbols_json)}"
             try:
                 payload, rtt_ms = await self._get_json_timed(url)
-                rtts["binance"] = rtt_ms
+                rtts[ExchangeId.BINANCE] = rtt_ms
                 rules.extend(
                     self.parse_binance_exchange_info(payload, pairs, updated_at_ms=now_ms)
                 )
-            except Exception as exc:
+            except _HTTP_ERRORS as exc:
                 logger.warning("Failed to fetch Binance exchangeInfo REST rules: {}", exc)
 
-        if "bybit" in ex_set and pairs:
+        if ExchangeId.BYBIT in ex_set and pairs:
             async def _fetch_bybit_pair(pair: str) -> tuple[list[SymbolTradingRules], int | None]:
-                sym = _to_exchange_symbol(pair)
+                sym = to_exchange_symbol(pair)
                 url = f"{self.BYBIT_INSTRUMENTS_URL}?category=spot&symbol={sym}"
                 try:
                     payload, rtt_ms = await self._get_json_timed(url)
@@ -464,7 +467,7 @@ class PublicExchangeRestClient:
                         self.parse_bybit_instruments_info(payload, [pair], updated_at_ms=now_ms),
                         rtt_ms,
                     )
-                except Exception as exc:
+                except _HTTP_ERRORS as exc:
                     logger.warning("Failed to fetch Bybit instruments-info for {}: {}", pair, exc)
                     return [], None
 
@@ -475,31 +478,31 @@ class PublicExchangeRestClient:
                 if rtt_ms is not None:
                     bybit_rtts.append(rtt_ms)
             if bybit_rtts:
-                rtts["bybit"] = sum(bybit_rtts) // len(bybit_rtts)
+                rtts[ExchangeId.BYBIT] = sum(bybit_rtts) // len(bybit_rtts)
 
         return rules, rtts
 
     async def fetch_wallet_statuses(
         self,
-        exchanges: Sequence[str],
+        exchanges: Sequence[ExchangeId | str],
         pairs: Sequence[str],
     ) -> list[CoinTransferRules]:
         """Fetch live public deposit/withdrawal statuses for all assets in `pairs` + USDT."""
         now_ms = time.time_ns() // 1_000_000
         assets = _extract_assets_from_pairs(pairs)
-        ex_set = {ex.lower() for ex in exchanges}
+        ex_set = {ExchangeId.parse(ex) for ex in exchanges}
         statuses: list[CoinTransferRules] = []
 
-        if "binance" in ex_set:
+        if ExchangeId.BINANCE in ex_set:
             try:
                 payload, _ = await self._get_json_timed(self.BINANCE_WALLET_STATUS_URL)
                 statuses.extend(
                     self.parse_binance_wallet_list(payload, assets, updated_at_ms=now_ms)
                 )
-            except Exception as exc:
+            except _HTTP_ERRORS as exc:
                 logger.warning("Failed to fetch Binance public wallet status: {}", exc)
 
-        if "bybit" in ex_set:
+        if ExchangeId.BYBIT in ex_set:
             async def _fetch_bybit_coin(coin: str) -> CoinTransferRules | None:
                 url = f"{self.BYBIT_DEPOSIT_ALLOWED_URL}?coin={coin}"
                 try:
@@ -509,7 +512,7 @@ class PublicExchangeRestClient:
                         coin,
                         updated_at_ms=now_ms,
                     )
-                except Exception as exc:
+                except _HTTP_ERRORS as exc:
                     logger.debug("Failed to fetch Bybit deposit status for {}: {}", coin, exc)
                     return None
 
@@ -520,22 +523,22 @@ class PublicExchangeRestClient:
 
     async def fetch_live_bbo_quotes(
         self,
-        exchanges: Sequence[str],
+        exchanges: Sequence[ExchangeId | str],
         pair: str,
-    ) -> dict[str, Quote]:
+    ) -> dict[ExchangeId, Quote]:
         """Fetch live public REST top-of-book Quotes for `pair` across `exchanges`."""
-        ex_sym = _to_exchange_symbol(pair)
+        ex_sym = to_exchange_symbol(pair)
         norm_pair = pair.upper()
-        ex_set = {ex.lower() for ex in exchanges}
-        quotes: dict[str, Quote] = {}
+        ex_set = {ExchangeId.parse(ex) for ex in exchanges}
+        quotes: dict[ExchangeId, Quote] = {}
 
         async def _fetch_binance() -> None:
             url = f"{self.BINANCE_BOOK_TICKER_URL}?symbol={ex_sym}"
             try:
                 payload, _ = await self._get_json_timed(url)
                 now_ms = time.time_ns() // 1_000_000
-                quotes["binance"] = Quote(
-                    exchange="binance",
+                quotes[ExchangeId.BINANCE] = Quote(
+                    exchange=ExchangeId.BINANCE,
                     symbol=norm_pair,
                     bid_price=Decimal(str(payload["bidPrice"])),
                     bid_volume=Decimal(str(payload["bidQty"])),
@@ -543,7 +546,7 @@ class PublicExchangeRestClient:
                     ask_volume=Decimal(str(payload["askQty"])),
                     timestamp_ms=now_ms,
                 )
-            except Exception as exc:
+            except _HTTP_ERRORS as exc:
                 logger.debug("Failed to fetch Binance bookTicker for {}: {}", norm_pair, exc)
 
         async def _fetch_bybit() -> None:
@@ -557,8 +560,8 @@ class PublicExchangeRestClient:
                 if bids and asks:
                     ts_raw = result.get("ts") or payload.get("time")
                     ts_ms = int(ts_raw) if ts_raw is not None else now_ms
-                    quotes["bybit"] = Quote(
-                        exchange="bybit",
+                    quotes[ExchangeId.BYBIT] = Quote(
+                        exchange=ExchangeId.BYBIT,
                         symbol=norm_pair,
                         bid_price=Decimal(str(bids[0][0])),
                         bid_volume=Decimal(str(bids[0][1])),
@@ -566,13 +569,13 @@ class PublicExchangeRestClient:
                         ask_volume=Decimal(str(asks[0][1])),
                         timestamp_ms=ts_ms,
                     )
-            except Exception as exc:
+            except _HTTP_ERRORS as exc:
                 logger.debug("Failed to fetch Bybit orderbook for {}: {}", norm_pair, exc)
 
         tasks = []
-        if "binance" in ex_set:
+        if ExchangeId.BINANCE in ex_set:
             tasks.append(_fetch_binance())
-        if "bybit" in ex_set:
+        if ExchangeId.BYBIT in ex_set:
             tasks.append(_fetch_bybit())
         if tasks:
             await asyncio.gather(*tasks)

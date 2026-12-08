@@ -8,10 +8,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 from arb_bot.adapters.execution.paper_executor import PaperExecutor
-from arb_bot.adapters.storage.sqlite_repo import ProfitSummary, SqliteRepository
+from arb_bot.adapters.storage.sqlite_repo import SqliteRepository
 from arb_bot.core.market_state import MarketState
-from arb_bot.core.models import ExecutionResult, Quote, TradeSignal
+from arb_bot.core.models import ExecutionResult, ProfitSummary, Quote, TradeSignal
 from arb_bot.core.risk import RiskManager
+from arb_bot.core.types import ExecutionStatus
 from arb_bot.services.admin import (
     calculate_profits,
     format_profit_report,
@@ -28,16 +29,18 @@ def _exec_result(
     success: bool = True,
     ts_ms: int = 1_730_000_000_000,
 ) -> ExecutionResult:
+    pair = signal_id.split(":", 1)[0]
     return ExecutionResult(
         signal_id=signal_id,
+        pair=pair,
         buy_exchange="binance",
         sell_exchange="bybit",
         executed_buy_price=Decimal("100.00"),
         executed_sell_price=Decimal("100.50"),
-        volume=Decimal("0.50000000"),
+        volume=Decimal("0.50000000") if success else Decimal("0"),
         net_pnl_usdt=Decimal(net_pnl),
         fees_total_usdt=Decimal(fees),
-        success=success,
+        status=ExecutionStatus.FULL_ARBITRAGE if success else ExecutionStatus.REJECTED_PRE_TRADE,
         error_message=None if success else "Simulated failure",
         timestamp_ms=ts_ms,
     )
@@ -89,16 +92,17 @@ async def test_print_profits_and_full_reset_program(
         initial_usdt_balance=Decimal("1000"),
         initial_crypto_balance=Decimal("100"),
     )
+    now_ms = int(time.time() * 1000)
     market_state = MarketState()
     market_state.update_quote(
         Quote(
             exchange="binance",
             symbol="SOL/USDT",
-            bid_price=Decimal("100"),
+            bid_price=Decimal("99.95"),
             bid_volume=Decimal("10"),
-            ask_price=Decimal("100"),
+            ask_price=Decimal("100.05"),
             ask_volume=Decimal("10"),
-            timestamp_ms=int(time.time() * 1000),
+            timestamp_ms=now_ms,
         )
     )
     risk_manager = RiskManager(min_spread_pct=Decimal("0.05"), max_trades_per_min=1)
@@ -110,10 +114,11 @@ async def test_print_profits_and_full_reset_program(
         sell_price=Decimal("100.50"),
         spread_net_pct=Decimal("0.30"),
         estimated_profit_usdt=Decimal("0.15"),
-        timestamp_ms=int(time.time() * 1000),
+        timestamp_ms=now_ms,
     )
-    assert risk_manager.validate(signal) is True
-    assert risk_manager.validate(signal) is False
+    assert bool(risk_manager.check(signal, now_ms=now_ms)) is True
+    risk_manager.commit(now_ms)
+    assert bool(risk_manager.check(signal, now_ms=now_ms)) is False
 
     exec_res = await executor.execute_arbitrage(signal)
     assert exec_res.success is True
@@ -153,7 +158,7 @@ async def test_print_profits_and_full_reset_program(
     assert executor.get_balance("binance", "USDT") == Decimal("1000")
     assert executor.get_balance("bybit", "USDT") == Decimal("1000")
     assert market_state.quotes == {}
-    assert risk_manager.validate(signal) is True
+    assert bool(risk_manager.check(signal, now_ms=now_ms)) is True
 
     zero_summary = await calculate_profits(db_path=db_file)
     assert zero_summary.total_trades == 0

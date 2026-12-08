@@ -202,7 +202,7 @@ async def test_subcent_bonk_strategy_fill_and_paper_executor_end_to_end(
         trade_size_usdt=Decimal("25.0"),
         taker_fees={"binance": Decimal("0.001"), "bybit": Decimal("0.001")},
     )
-    signal = strategy.evaluate(state, "BONK/USDT")
+    signal = strategy.evaluate(state, "BONK/USDT", now_ms=now_ms)
     assert signal is not None
     assert signal.buy_exchange == "binance"
     assert signal.sell_exchange == "bybit"
@@ -319,11 +319,11 @@ def test_dot_statemint_dotah_canonical_network_alias() -> None:
         )
     )
 
-    ok, reason = registry.is_pair_transferable(
+    transfer_check = registry.is_pair_transferable(
         pair="DOT/USDT",
         buy_exchange="binance",
         sell_exchange="bybit",
         require_known_wallets=True,
     )
-    assert ok is True
-    assert reason is None
+    assert transfer_check.allowed is True
+    assert transfer_check.reason is None

@@ -2,15 +2,23 @@
 
 import ast
 from pathlib import Path
+import sys
 import tokenize
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CORE_DIR = PROJECT_ROOT / "src" / "arb_bot" / "core"
+SRC_DIR = PROJECT_ROOT / "src" / "arb_bot"
+CORE_DIR = SRC_DIR / "core"
 
 
 def _iter_core_python_files() -> list[Path]:
     files = sorted(CORE_DIR.rglob("*.py"))
     assert files, f"No Python files found in {CORE_DIR}"
+    return files
+
+
+def _iter_src_python_files() -> list[Path]:
+    files = sorted(SRC_DIR.rglob("*.py"))
+    assert files, f"No Python files found in {SRC_DIR}"
     return files
 
 
@@ -75,7 +83,7 @@ def test_no_float_literals_in_core() -> None:
 
 
 def test_core_uses_loguru_not_stdlib_logging() -> None:
-    """Confirm src/arb_bot/core/ does not import stdlib logging (AGENTS.md requires loguru)."""
+    """Confirm src/arb_bot/core/ does not import stdlib logging or loguru directly."""
     violations: list[str] = []
 
     for py_file in _iter_core_python_files():
@@ -86,12 +94,112 @@ def test_core_uses_loguru_not_stdlib_logging() -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if alias.name == "logging":
-                        violations.append(f"{rel_path}:{node.lineno} imports stdlib 'logging'")
-            elif isinstance(node, ast.ImportFrom) and node.module == "logging":
-                violations.append(f"{rel_path}:{node.lineno} imports from stdlib 'logging'")
+                    if alias.name in {"logging", "loguru"}:
+                        violations.append(f"{rel_path}:{node.lineno} imports '{alias.name}'")
+            elif isinstance(node, ast.ImportFrom) and node.module in {"logging", "loguru"}:
+                violations.append(f"{rel_path}:{node.lineno} imports from '{node.module}'")
 
     assert not violations, (
-        "Stdlib logging found in src/arb_bot/core/ (use loguru per AGENTS.md):\n"
+        "Forbidden logging imports found in src/arb_bot/core/:\n"
         + "\n".join(violations)
+    )
+
+
+def test_core_hexagonal_import_purity() -> None:
+    """Ensure src/arb_bot/core/ only imports stdlib modules and arb_bot.core.*."""
+    forbidden_stdlib = {"logging", "time", "sqlite3", "urllib", "http", "socket", "subprocess"}
+    allowed_stdlib = set(sys.stdlib_module_names) - forbidden_stdlib
+    violations: list[str] = []
+
+    for py_file in _iter_core_python_files():
+        source = py_file.read_text(encoding="utf-8")
+        rel_path = py_file.relative_to(PROJECT_ROOT)
+        tree = ast.parse(source, filename=str(rel_path))
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    if alias.name.startswith("arb_bot.core"):
+                        continue
+                    if top in allowed_stdlib:
+                        continue
+                    violations.append(f"{rel_path}:{node.lineno} forbidden import '{alias.name}'")
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    continue
+                mod = node.module or ""
+                top = mod.split(".", 1)[0]
+                if mod == "arb_bot.core" or mod.startswith("arb_bot.core."):
+                    continue
+                if top in allowed_stdlib:
+                    continue
+                violations.append(f"{rel_path}:{node.lineno} forbidden import from '{mod}'")
+
+    assert not violations, (
+        "Hexagonal boundary violation in src/arb_bot/core/:\n" + "\n".join(violations)
+    )
+
+
+def test_no_wall_clock_time_in_core() -> None:
+    """Ensure src/arb_bot/core/ receives explicit now_ms instead of calling time.time/monotonic."""
+    violations: list[str] = []
+
+    for py_file in _iter_core_python_files():
+        source = py_file.read_text(encoding="utf-8")
+        rel_path = py_file.relative_to(PROJECT_ROOT)
+        tree = ast.parse(source, filename=str(rel_path))
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "time":
+                        violations.append(f"{rel_path}:{node.lineno} imports 'time'")
+            elif isinstance(node, ast.ImportFrom) and node.module == "time":
+                violations.append(f"{rel_path}:{node.lineno} imports from 'time'")
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "time"
+                and node.func.attr in {"time", "monotonic", "perf_counter", "time_ns"}
+            ):
+                violations.append(f"{rel_path}:{node.lineno} calls time.{node.func.attr}()")
+
+    assert not violations, (
+        "Wall-clock time access found in src/arb_bot/core/:\n" + "\n".join(violations)
+    )
+
+
+def test_no_reflection_port_bypasses_in_src() -> None:
+    """Ensure src/arb_bot/ contains zero getattr() calls or inspect.signature() checks."""
+    violations: list[str] = []
+
+    for py_file in _iter_src_python_files():
+        source = py_file.read_text(encoding="utf-8")
+        rel_path = py_file.relative_to(PROJECT_ROOT)
+        tree = ast.parse(source, filename=str(rel_path))
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id == "getattr":
+                    violations.append(f"{rel_path}:{node.lineno} forbidden call 'getattr(...)'")
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "signature"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "inspect"
+                ):
+                    violations.append(
+                        f"{rel_path}:{node.lineno} forbidden call 'inspect.signature(...)'"
+                    )
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "inspect":
+                        violations.append(f"{rel_path}:{node.lineno} imports 'inspect'")
+            elif isinstance(node, ast.ImportFrom) and node.module == "inspect":
+                violations.append(f"{rel_path}:{node.lineno} imports from 'inspect'")
+
+    assert not violations, (
+        "Reflection / port bypass found in src/arb_bot/:\n" + "\n".join(violations)
     )

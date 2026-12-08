@@ -13,10 +13,10 @@ import pytest
 
 from arb_bot.adapters.exchanges.binance import BinanceFeed
 from arb_bot.adapters.execution.paper_executor import PaperExecutor
+from arb_bot.adapters.execution.rest_simulator import SimulatedRestOrderClient
 from arb_bot.core.market_impact import RealOrderBookFillModel
 from arb_bot.core.market_state import MarketState
 from arb_bot.core.models import OrderBookSnapshot, Quote, TradeSignal
-from arb_bot.core.rest_simulator import SimulatedRestOrderClient
 from arb_bot.core.risk import RiskManager
 from arb_bot.core.strategy import ArbitrageStrategy
 from arb_bot.services.engine import load_config
@@ -246,7 +246,7 @@ def test_inventory_aware_spread_skewing(monkeypatch: pytest.MonkeyPatch) -> None
             timestamp_ms=now_ms,
         )
     )
-    assert strategy.evaluate(state, "SOL/USDT", exchange_balances=balances) is None
+    assert strategy.evaluate(state, "SOL/USDT", now_ms=now_ms, exchange_balances=balances) is None
 
     # Same 0.28% net spread in the REBALANCING direction (bybit->binance) -> ACCEPTED!
     state.update_quote(
@@ -271,9 +271,9 @@ def test_inventory_aware_spread_skewing(monkeypatch: pytest.MonkeyPatch) -> None
             timestamp_ms=now_ms,
         )
     )
-    rebal_sig = strategy.evaluate(state, "SOL/USDT", exchange_balances=balances)
+    rebal_sig = strategy.evaluate(state, "SOL/USDT", now_ms=now_ms, exchange_balances=balances)
     assert rebal_sig is not None
     assert rebal_sig.buy_exchange == "bybit"
     assert rebal_sig.sell_exchange == "binance"
     eff_min = strategy.get_effective_min_spread_pct("SOL/USDT", "bybit", "binance", balances)
-    assert risk.validate(rebal_sig, record_trade=False, effective_min_spread_pct=eff_min) is True
+    assert bool(risk.check(rebal_sig, now_ms=now_ms, effective_min_spread_pct=eff_min)) is True

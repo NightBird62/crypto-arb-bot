@@ -1,43 +1,87 @@
-"""In-memory market state, clock-skew normalization, L2 update rate, and quote freshness."""
+"""In-memory market state, immutable snapshots, clock-skew normalization, and L2 update rate."""
 
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from decimal import Decimal
-import time
+from types import MappingProxyType
 
 from arb_bot.core.models import OrderBookLevel, OrderBookSnapshot, Quote
+from arb_bot.core.types import THOUSAND, ZERO, ExchangeId, Side, to_strict_int
 
-ZERO = Decimal("0")
-THOUSAND = Decimal("1000")
 MAX_L2_UPDATE_WINDOW_SAMPLES = 10_000
 
 
 class _FreshnessCheckDescriptor:
-    """Allows `is_quote_fresh` to be called on both `MarketState` class and instances."""
+    """Allows `is_quote_fresh` to be called on `MarketState`, `MarketSnapshot`, or class."""
 
     def __get__(
         self,
-        instance: "MarketState | None",
-        owner: type["MarketState"],
+        instance: "MarketState | MarketSnapshot | None",
+        owner: type["MarketState | MarketSnapshot"],
     ) -> Callable[..., bool]:
         def _is_quote_fresh(
             quote: Quote,
             max_age_ms: int,
             *,
-            now_ms: int | None = None,
+            now_ms: int,
         ) -> bool:
             if max_age_ms < 0:
                 raise ValueError("max_age_ms must be non-negative.")
-            current_time_ms = now_ms if now_ms is not None else int(time.time() * 1000)
             normalized_ts_ms = (
                 instance.normalize_quote_timestamp_ms(quote)
                 if instance is not None
                 else quote.timestamp_ms
             )
-            age_ms = current_time_ms - normalized_ts_ms
+            age_ms = now_ms - normalized_ts_ms
             return age_ms <= max_age_ms
 
         return _is_quote_fresh
+
+
+@dataclass(frozen=True, slots=True)
+class MarketSnapshot:
+    """Immutable point-in-time market view safe for concurrent MTM & strategy reads."""
+
+    quotes: Mapping[str, Mapping[ExchangeId, Quote]]
+    orderbooks: Mapping[str, Mapping[ExchangeId, OrderBookSnapshot]]
+    clock_offsets_ms: Mapping[ExchangeId, int]
+
+    def get_clock_offset(self, exchange: ExchangeId | str) -> int:
+        """Return calibrated clock offset (ms) for `exchange`, defaulting to 0."""
+        return self.clock_offsets_ms.get(ExchangeId.parse(exchange), 0)
+
+    def normalize_timestamp_ms(self, exchange: ExchangeId | str, timestamp_ms: int) -> int:
+        """Normalize an exchange timestamp into local clock time using calibrated clock offset."""
+        return timestamp_ms - self.get_clock_offset(exchange)
+
+    def normalize_quote_timestamp_ms(self, quote: Quote) -> int:
+        """Normalize a Quote's exchange timestamp into local clock time."""
+        return self.normalize_timestamp_ms(quote.exchange, quote.timestamp_ms)
+
+    def quote_skew_ms(self, quote_a: Quote, quote_b: Quote) -> int:
+        """Compute cross-exchange quote timestamp skew (ms) after clock-offset normalization."""
+        ts_a = self.normalize_quote_timestamp_ms(quote_a)
+        ts_b = self.normalize_quote_timestamp_ms(quote_b)
+        return abs(ts_a - ts_b)
+
+    def get_quote(self, symbol: str, exchange: ExchangeId | str) -> Quote | None:
+        """Retrieve the latest quote for a specific trading pair and exchange."""
+        return self.quotes.get(symbol, {}).get(ExchangeId.parse(exchange))
+
+    def get_orderbook(
+        self,
+        symbol: str,
+        exchange: ExchangeId | str,
+    ) -> OrderBookSnapshot | None:
+        """Retrieve the latest L2 OrderBookSnapshot for a specific trading pair and exchange."""
+        return self.orderbooks.get(symbol, {}).get(ExchangeId.parse(exchange))
+
+    def get_pair_quotes(self, symbol: str) -> Mapping[ExchangeId, Quote]:
+        """Retrieve all exchange quotes stored for a trading pair."""
+        return self.quotes.get(symbol, MappingProxyType({}))
+
+    is_quote_fresh = _FreshnessCheckDescriptor()
 
 
 class MarketState:
@@ -46,31 +90,44 @@ class MarketState:
     def __init__(self, *, update_rate_window_ms: int = 5_000) -> None:
         if update_rate_window_ms <= 0:
             raise ValueError("update_rate_window_ms must be strictly positive.")
-        self._quotes: dict[str, dict[str, Quote]] = {}
-        self._orderbooks: dict[str, dict[str, OrderBookSnapshot]] = {}
-        self._clock_offsets_ms: dict[str, int] = {}
+        self._quotes: dict[str, dict[ExchangeId, Quote]] = {}
+        self._orderbooks: dict[str, dict[ExchangeId, OrderBookSnapshot]] = {}
+        self._clock_offsets_ms: dict[ExchangeId, int] = {}
         self._update_rate_window_ms = update_rate_window_ms
         self._l2_update_timestamps_ms: dict[str, deque[int]] = {}
 
     @property
-    def quotes(self) -> dict[str, dict[str, Quote]]:
+    def quotes(self) -> dict[str, dict[ExchangeId, Quote]]:
         """Return a shallow snapshot of symbol -> exchange -> Quote mappings."""
         return {
             symbol: dict(exchange_map)
             for symbol, exchange_map in self._quotes.items()
         }
 
-    def set_clock_offset(self, exchange: str, offset_ms: int) -> None:
+    def snapshot(self) -> MarketSnapshot:
+        """Capture an immutable MarketSnapshot of quotes, orderbooks, and clock offsets."""
+        frozen_quotes = MappingProxyType(
+            {symbol: MappingProxyType(dict(ex_map)) for symbol, ex_map in self._quotes.items()}
+        )
+        frozen_books = MappingProxyType(
+            {symbol: MappingProxyType(dict(ex_map)) for symbol, ex_map in self._orderbooks.items()}
+        )
+        frozen_offsets = MappingProxyType(dict(self._clock_offsets_ms))
+        return MarketSnapshot(
+            quotes=frozen_quotes,
+            orderbooks=frozen_books,
+            clock_offsets_ms=frozen_offsets,
+        )
+
+    def set_clock_offset(self, exchange: ExchangeId | str, offset_ms: int) -> None:
         """Record calibrated exchange clock offset (server_time - local_time) in milliseconds."""
-        if isinstance(offset_ms, (float, bool)):
-            raise ValueError("offset_ms must be an integer number of milliseconds.")
-        self._clock_offsets_ms[exchange.lower()] = int(offset_ms)
+        self._clock_offsets_ms[ExchangeId.parse(exchange)] = to_strict_int(offset_ms, "offset_ms")
 
-    def get_clock_offset(self, exchange: str) -> int:
+    def get_clock_offset(self, exchange: ExchangeId | str) -> int:
         """Return calibrated clock offset (ms) for `exchange`, defaulting to 0."""
-        return self._clock_offsets_ms.get(exchange.lower(), 0)
+        return self._clock_offsets_ms.get(ExchangeId.parse(exchange), 0)
 
-    def normalize_timestamp_ms(self, exchange: str, timestamp_ms: int) -> int:
+    def normalize_timestamp_ms(self, exchange: ExchangeId | str, timestamp_ms: int) -> int:
         """Normalize an exchange timestamp into local clock time using calibrated clock offset."""
         return timestamp_ms - self.get_clock_offset(exchange)
 
@@ -96,7 +153,7 @@ class MarketState:
     ) -> None:
         """Store or overwrite the latest L2 OrderBookSnapshot and record its update timestamp."""
         self._orderbooks.setdefault(orderbook.symbol, {})[orderbook.exchange] = orderbook
-        ts_ms = received_at_ms if received_at_ms is not None else int(time.time() * 1000)
+        ts_ms = received_at_ms if received_at_ms is not None else orderbook.timestamp_ms
         window = self._l2_update_timestamps_ms.setdefault(
             orderbook.symbol,
             deque(maxlen=MAX_L2_UPDATE_WINDOW_SAMPLES),
@@ -110,14 +167,13 @@ class MarketState:
         self,
         symbol: str,
         *,
-        now_ms: int | None = None,
+        now_ms: int,
     ) -> Decimal:
         """Return rolling L2 update rate (updates/sec) for `symbol` as an exact Decimal."""
         window = self._l2_update_timestamps_ms.get(symbol)
         if not window:
             return ZERO
-        ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
-        cutoff = ts_ms - self._update_rate_window_ms
+        cutoff = now_ms - self._update_rate_window_ms
         while window and window[0] < cutoff:
             window.popleft()
         if not window:
@@ -131,35 +187,41 @@ class MarketState:
         self._clock_offsets_ms.clear()
         self._l2_update_timestamps_ms.clear()
 
-    def get_quote(self, symbol: str, exchange: str) -> Quote | None:
+    def get_quote(self, symbol: str, exchange: ExchangeId | str) -> Quote | None:
         """Retrieve the latest quote for a specific trading pair and exchange."""
-        return self._quotes.get(symbol, {}).get(exchange)
+        return self._quotes.get(symbol, {}).get(ExchangeId.parse(exchange))
 
-    def get_orderbook(self, symbol: str, exchange: str) -> OrderBookSnapshot | None:
+    def get_orderbook(
+        self,
+        symbol: str,
+        exchange: ExchangeId | str,
+    ) -> OrderBookSnapshot | None:
         """Retrieve the latest L2 OrderBookSnapshot for a specific trading pair and exchange."""
-        return self._orderbooks.get(symbol, {}).get(exchange)
+        return self._orderbooks.get(symbol, {}).get(ExchangeId.parse(exchange))
 
-    def get_pair_quotes(self, symbol: str) -> dict[str, Quote]:
+    def get_pair_quotes(self, symbol: str) -> dict[ExchangeId, Quote]:
         """Retrieve all exchange quotes currently stored for a trading pair."""
         return dict(self._quotes.get(symbol, {}))
 
     def consume_liquidity(
         self,
-        exchange: str,
+        exchange: ExchangeId | str,
         symbol: str,
-        side: str,
+        side: Side | str,
         volume: Decimal,
     ) -> None:
         """Subtract simulated filled `volume` from local L2 orderbook and BBO quote."""
-        if volume <= ZERO or side not in {"buy", "sell"}:
+        ex_id = ExchangeId.parse(exchange)
+        parsed_side = Side.parse(side)
+        if volume <= ZERO:
             return
 
-        book = self._orderbooks.get(symbol, {}).get(exchange)
+        book = self._orderbooks.get(symbol, {}).get(ex_id)
         new_top_price: Decimal | None = None
         new_top_vol: Decimal | None = None
 
         if book is not None:
-            raw_levels = book.asks if side == "buy" else book.bids
+            raw_levels = book.asks if parsed_side is Side.BUY else book.bids
             remaining = volume
             updated_levels: list[OrderBookLevel] = []
             for px, vol in raw_levels:
@@ -172,35 +234,50 @@ class MarketState:
                 else:
                     updated_levels.append((px, vol))
 
+            levels_tuple = tuple(updated_levels)
             new_book = (
-                book.model_copy(update={"asks": updated_levels})
-                if side == "buy"
-                else book.model_copy(update={"bids": updated_levels})
+                replace(book, asks=levels_tuple)
+                if parsed_side is Side.BUY
+                else replace(book, bids=levels_tuple)
             )
-            self._orderbooks.setdefault(symbol, {})[exchange] = new_book
-            if updated_levels:
-                new_top_price, new_top_vol = updated_levels[0]
+            self._orderbooks.setdefault(symbol, {})[ex_id] = new_book
+            if levels_tuple:
+                new_top_price, new_top_vol = levels_tuple[0]
             else:
-                new_top_price, new_top_vol = ZERO, ZERO
+                new_top_price, new_top_vol = None, ZERO
 
-        quote = self._quotes.get(symbol, {}).get(exchange)
+        quote = self._quotes.get(symbol, {}).get(ex_id)
         if quote is not None:
-            if side == "buy":
-                if new_top_price is not None and new_top_vol is not None:
-                    updated_quote = quote.model_copy(
-                        update={"ask_price": new_top_price, "ask_volume": new_top_vol}
+            if parsed_side is Side.BUY:
+                if new_top_vol is not None:
+                    updated_ask = (
+                        new_top_price
+                        if new_top_price is not None and new_top_price > quote.bid_price
+                        else quote.ask_price
+                    )
+                    updated_quote = replace(
+                        quote,
+                        ask_price=updated_ask,
+                        ask_volume=new_top_vol,
                     )
                 else:
                     rem_vol = max(ZERO, quote.ask_volume - volume)
-                    updated_quote = quote.model_copy(update={"ask_volume": rem_vol})
+                    updated_quote = replace(quote, ask_volume=rem_vol)
             else:
-                if new_top_price is not None and new_top_vol is not None:
-                    updated_quote = quote.model_copy(
-                        update={"bid_price": new_top_price, "bid_volume": new_top_vol}
+                if new_top_vol is not None:
+                    updated_bid = (
+                        new_top_price
+                        if new_top_price is not None and new_top_price < quote.ask_price
+                        else quote.bid_price
+                    )
+                    updated_quote = replace(
+                        quote,
+                        bid_price=updated_bid,
+                        bid_volume=new_top_vol,
                     )
                 else:
                     rem_vol = max(ZERO, quote.bid_volume - volume)
-                    updated_quote = quote.model_copy(update={"bid_volume": rem_vol})
-            self._quotes.setdefault(symbol, {})[exchange] = updated_quote
+                    updated_quote = replace(quote, bid_volume=rem_vol)
+            self._quotes.setdefault(symbol, {})[ex_id] = updated_quote
 
     is_quote_fresh = _FreshnessCheckDescriptor()

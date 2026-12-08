@@ -7,6 +7,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from decimal import Decimal
 import os
 from pathlib import Path
@@ -21,13 +22,15 @@ import yaml
 from arb_bot.adapters.bus.redis_bus import RedisBus
 from arb_bot.adapters.exchanges.rest_metadata import PublicExchangeRestClient
 from arb_bot.adapters.storage.sqlite_repo import SqliteRepository
+from arb_bot.core.errors import LatencyWarmupError
 from arb_bot.core.exchange_rules import CoinTransferRules, SymbolTradingRules
 from arb_bot.core.execution_pipeline import ExecutionScheduler
 from arb_bot.core.interfaces import MessageBus
 from arb_bot.core.latency import ExchangeLatencyProfile, HybridLatencyModel
 from arb_bot.core.market_state import MarketState
-from arb_bot.core.models import OrderBookSnapshot, Quote, TradeSignal
+from arb_bot.core.models import ExchangeTelemetry, OrderBookSnapshot, Quote, TradeSignal
 from arb_bot.core.strategy import ArbitrageStrategy
+from arb_bot.core.types import ExchangeId
 from arb_bot.services.engine import load_config, run_engine
 from arb_bot.services.ingestor import (
     RestTelemetryTracker,
@@ -134,12 +137,11 @@ async def test_clock_offset_midpoint_math_and_median_filtering() -> None:
 
     telemetry = tracker.get_telemetry("binance")
     assert telemetry is not None
-    assert telemetry["rest_rtt_ms"] == 50
-    assert telemetry["rest_rtt_samples"] == [45, 42, 44, 46, 50]
+    assert telemetry.rest_rtt_ms == 50
+    assert telemetry.rest_rtt_samples == (45, 42, 44, 46, 50)
     # Window offsets are [102, 9500, 104, 98, 101] -> sorted [98, 101, 102, 104, 9500] -> median 102
-    assert telemetry["clock_offset_ms"] == 102
-    assert all(not isinstance(v, float) for v in telemetry.values())
-    assert all(isinstance(v, int) for v in telemetry["rest_rtt_samples"])
+    assert telemetry.clock_offset_ms == 102
+    assert all(isinstance(v, int) for v in telemetry.rest_rtt_samples)
 
     # 4. Publishing WS telemetry merges REST fields without mixing WS network_rtt_ms and REST rest_rtt_ms
     store: dict[str, str] = {}
@@ -157,25 +159,25 @@ async def test_clock_offset_midpoint_math_and_median_filtering() -> None:
     bus = RedisBus(client=mock_redis)
 
     class DummyFeed:
-        def get_latency_metrics(self) -> dict[str, Any]:
-            return {
-                "exchange": "binance",
-                "network_rtt_ms": 22,
-                "feed_delay_ms": 8,
-                "healthy": True,
-                "updated_at_ms": ts + 5000,
-            }
+        def get_latency_metrics(self) -> ExchangeTelemetry:
+            return ExchangeTelemetry(
+                exchange=ExchangeId.BINANCE,
+                network_rtt_ms=22,
+                feed_delay_ms=8,
+                healthy=True,
+                updated_at_ms=ts + 5000,
+            )
 
     await _publish_feed_telemetry_once(
         DummyFeed(),  # type: ignore[arg-type]
         bus,
         shared_rest_telemetry=tracker,
     )
-    fetched = await bus.fetch_exchange_latencies()
-    assert fetched["binance"]["network_rtt_ms"] == 22
-    assert fetched["binance"]["rest_rtt_ms"] == 50
-    assert fetched["binance"]["rest_rtt_samples"] == [45, 42, 44, 46, 50]
-    assert fetched["binance"]["clock_offset_ms"] == 102
+    fetched = await bus.fetch_exchange_telemetries()
+    assert fetched[ExchangeId.BINANCE].network_rtt_ms == 22
+    assert fetched[ExchangeId.BINANCE].rest_rtt_ms == 50
+    assert fetched[ExchangeId.BINANCE].rest_rtt_samples == (45, 42, 44, 46, 50)
+    assert fetched[ExchangeId.BINANCE].clock_offset_ms == 102
 
 
 def test_market_state_clock_skew_normalization_and_l2_update_rate(
@@ -196,8 +198,8 @@ def test_market_state_clock_skew_normalization_and_l2_update_rate(
     # Without normalization, Bybit looks 700ms old and raw skew is 1400ms (> 500ms)
     assert abs(binance_q.timestamp_ms - bybit_q.timestamp_ms) == 1400
     # With normalization, both are 100ms old and skew is 0ms!
-    assert state.is_quote_fresh(binance_q, max_age_ms=200) is True
-    assert state.is_quote_fresh(bybit_q, max_age_ms=200) is True
+    assert state.is_quote_fresh(binance_q, max_age_ms=200, now_ms=now_ms) is True
+    assert state.is_quote_fresh(bybit_q, max_age_ms=200, now_ms=now_ms) is True
     assert state.quote_skew_ms(binance_q, bybit_q) == 0
 
     state.update_quote(binance_q)
@@ -209,7 +211,7 @@ def test_market_state_clock_skew_normalization_and_l2_update_rate(
         trade_size_usdt=Decimal("25.0"),
         default_taker_fee=Decimal("0.001"),
     )
-    signal = strategy.evaluate(state, "SOL/USDT")
+    signal = strategy.evaluate(state, "SOL/USDT", now_ms=now_ms)
     assert signal is not None
     assert signal.buy_exchange == "binance"
     assert signal.sell_exchange == "bybit"
@@ -218,11 +220,11 @@ def test_market_state_clock_skew_normalization_and_l2_update_rate(
     skewed_bybit = _make_quote("bybit", "SOL/USDT", "100.50", "100.60", ts_ms=now_ms - 500 - 600)
     assert state.quote_skew_ms(binance_q, skewed_bybit) == 400
     state.update_quote(skewed_bybit)
-    assert strategy.evaluate(state, "SOL/USDT") is None
+    assert strategy.evaluate(state, "SOL/USDT", now_ms=now_ms) is None
 
     # If Bybit quote is genuinely stale (age 2500ms after normalization), reject
     stale_bybit = _make_quote("bybit", "SOL/USDT", "100.50", "100.60", ts_ms=now_ms - 2500 - 600)
-    assert state.is_quote_fresh(stale_bybit, max_age_ms=2000) is False
+    assert state.is_quote_fresh(stale_bybit, max_age_ms=2000, now_ms=now_ms) is False
 
     # Rolling L2 update-rate counter (updates/sec) in exact Decimal
     for i in range(10):
@@ -260,10 +262,10 @@ def test_live_mode_fail_closed_warmup_and_empirical_jitter() -> None:
 
     # 0..4 samples -> fail-closed
     for count in range(4):
-        ready, reason = model.is_exchange_ready("binance", now_ms=now_ms)
-        assert ready is False
-        assert "warm-up incomplete" in (reason or "")
-        with pytest.raises(RuntimeError, match="warm-up incomplete"):
+        readiness = model.is_exchange_ready("binance", now_ms=now_ms)
+        assert readiness.ready is False
+        assert "warm-up incomplete" in (readiness.reason or "")
+        with pytest.raises(LatencyWarmupError, match="warm-up incomplete"):
             model.sample_leg_latency_ms("binance", leg="order", now_ms=now_ms)
         model.record_measurement(
             "binance",
@@ -274,8 +276,7 @@ def test_live_mode_fail_closed_warmup_and_empirical_jitter() -> None:
         )
 
     # 4th sample still not enough (< 5)
-    ready_4, _ = model.is_exchange_ready("binance", now_ms=now_ms)
-    assert ready_4 is False
+    assert model.is_exchange_ready("binance", now_ms=now_ms).ready is False
 
     # 5th sample completes warm-up; inject known window [100, 100, 100, 100, 160]
     # Median = 100, deviations = [0, 0, 0, 0, +60], latest rest_rtt_ms = 100 -> base RTT/2 = 50, base_proc = 15
@@ -287,9 +288,9 @@ def test_live_mode_fail_closed_warmup_and_empirical_jitter() -> None:
         timestamp_ms=now_ms,
         healthy=True,
     )
-    ready_5, reason_5 = model.is_exchange_ready("binance", now_ms=now_ms + 1000)
-    assert ready_5 is True
-    assert reason_5 is None
+    readiness_5 = model.is_exchange_ready("binance", now_ms=now_ms + 1000)
+    assert readiness_5.ready is True
+    assert readiness_5.reason is None
 
     # Sample 200 times: empirical jitter MUST only produce {65, 125} (50 + 0 + 15, 50 + 60 + 15)
     observed = {
@@ -299,9 +300,9 @@ def test_live_mode_fail_closed_warmup_and_empirical_jitter() -> None:
     assert observed == {65, 125}
 
     # Stale telemetry (> telemetry_ttl_ms) fails closed again
-    stale_ready, stale_reason = model.is_exchange_ready("binance", now_ms=now_ms + 25_000)
-    assert stale_ready is False
-    assert "warm-up incomplete" in (stale_reason or "")
+    stale_readiness = model.is_exchange_ready("binance", now_ms=now_ms + 25_000)
+    assert stale_readiness.ready is False
+    assert "warm-up incomplete" in (stale_readiness.reason or "")
 
 
 def test_dynamic_load_scaling_and_hybrid_tail_spike_scaling() -> None:
@@ -453,39 +454,44 @@ async def test_engine_live_mode_sync_gate_and_sighup_reload(tmp_path: Path) -> N
     now_ms = int(time.time() * 1000)
 
     class LiveTelemetryReloadBus(MessageBus):
+        supports_live_telemetry = True
+        supports_live_wallet_metadata = True
+
         def __init__(self) -> None:
-            self.latencies: dict[str, dict[str, Any]] = {
-                "binance": {
-                    "exchange": "binance",
-                    "network_rtt_ms": 20,
-                    "rest_rtt_ms": 20,
-                    "rest_rtt_samples": [20, 22],  # only 2 samples (< 5 required!)
-                    "clock_offset_ms": 900,
-                    "healthy": True,
-                    "updated_at_ms": now_ms,
-                    "rest_updated_at_ms": now_ms,
-                },
-                "bybit": {
-                    "exchange": "bybit",
-                    "network_rtt_ms": 20,
-                    "rest_rtt_ms": 20,
-                    "rest_rtt_samples": [20, 24],  # only 2 samples (< 5 required!)
-                    "clock_offset_ms": -700,
-                    "healthy": True,
-                    "updated_at_ms": now_ms,
-                    "rest_updated_at_ms": now_ms,
-                },
+            self.latencies: dict[ExchangeId, ExchangeTelemetry] = {
+                ExchangeId.BINANCE: ExchangeTelemetry(
+                    exchange=ExchangeId.BINANCE,
+                    network_rtt_ms=20,
+                    rest_rtt_ms=20,
+                    rest_rtt_samples=(20, 22),  # only 2 samples (< 5 required!)
+                    clock_offset_ms=900,
+                    healthy=True,
+                    updated_at_ms=now_ms,
+                    rest_updated_at_ms=now_ms,
+                ),
+                ExchangeId.BYBIT: ExchangeTelemetry(
+                    exchange=ExchangeId.BYBIT,
+                    network_rtt_ms=20,
+                    rest_rtt_ms=20,
+                    rest_rtt_samples=(20, 24),  # only 2 samples (< 5 required!)
+                    clock_offset_ms=-700,
+                    healthy=True,
+                    updated_at_ms=now_ms,
+                    rest_updated_at_ms=now_ms,
+                ),
             }
 
-        async def publish_quote(self, quote: Quote) -> None:
+        async def publish_quote(
+            self, quote: Quote, *, orderbook: OrderBookSnapshot | None = None
+        ) -> None:
             return None
 
-        async def fetch_exchange_latencies(self) -> dict[str, dict[str, Any]]:
+        async def fetch_exchange_telemetries(self) -> dict[ExchangeId, ExchangeTelemetry]:
             ts = int(time.time() * 1000)
-            for metrics in self.latencies.values():
-                metrics["updated_at_ms"] = ts
-                metrics["rest_updated_at_ms"] = ts
-            return {ex: dict(m) for ex, m in self.latencies.items()}
+            return {
+                ex: replace(telem, updated_at_ms=ts, rest_updated_at_ms=ts)
+                for ex, telem in self.latencies.items()
+            }
 
         async def fetch_exchange_rules(self) -> list[SymbolTradingRules]:
             return [
@@ -501,7 +507,7 @@ async def test_engine_live_mode_sync_gate_and_sighup_reload(tmp_path: Path) -> N
                 CoinTransferRules(exchange="bybit", asset="USDT", deposit_enabled=True, withdraw_enabled=True),
             ]
 
-        async def subscribe_quotes(self) -> AsyncIterator[Quote]:
+        async def subscribe_quotes(self, start_id: str = "$") -> AsyncIterator[Quote]:
             ts = int(time.time() * 1000)
             # Wave 1: blocked by live warm-up gate (only 2/5 REST RTT samples)
             yield _make_quote("binance", "SOL/USDT", "99.90", "100.00", ts_ms=ts + 900)

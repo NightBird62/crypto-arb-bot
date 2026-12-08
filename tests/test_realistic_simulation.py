@@ -27,7 +27,10 @@ from arb_bot.core.market_impact import (
     RealOrderBookFillModel,
 )
 from arb_bot.core.market_state import MarketState
-from arb_bot.core.models import OrderBookSnapshot, Quote, TradeSignal
+from arb_bot.core.models import ExchangeTelemetry, OrderBookSnapshot, Quote, TradeSignal
+from arb_bot.core.types import ExchangeId, ExecutionStatus
+from arb_bot.core.portfolio import SettledRebalanceFee
+from arb_bot.core.types import ExchangeId
 from arb_bot.services.engine import load_config, run_engine
 from arb_bot.services.ingestor import build_feeds
 
@@ -268,13 +271,17 @@ async def test_redis_bus_latency_roundtrip_and_bybit_pong_rtt() -> None:
     mock_client.hgetall.side_effect = _hgetall
 
     bus = RedisBus(client=mock_client)
-    await bus.publish_exchange_latency(
-        "bybit",
-        {"exchange": "bybit", "network_rtt_ms": 64, "feed_delay_ms": 18, "updated_at_ms": 12345},
+    await bus.publish_exchange_telemetry(
+        ExchangeTelemetry(
+            exchange=ExchangeId.BYBIT,
+            network_rtt_ms=64,
+            feed_delay_ms=18,
+            updated_at_ms=12345,
+        )
     )
-    fetched = await bus.fetch_exchange_latencies()
-    assert fetched["bybit"]["network_rtt_ms"] == 64
-    assert fetched["bybit"]["feed_delay_ms"] == 18
+    fetched = await bus.fetch_exchange_telemetries()
+    assert fetched[ExchangeId.BYBIT].network_rtt_ms == 64
+    assert fetched[ExchangeId.BYBIT].feed_delay_ms == 18
 
     # Verify BybitFeed records pong RTT when _last_ping_sent_mono_ms is set
     feed = BybitFeed(pairs=["SOL/USDT"])
@@ -282,8 +289,8 @@ async def test_redis_bus_latency_roundtrip_and_bybit_pong_rtt() -> None:
     assert feed.parse_message(json.dumps({"op": "pong", "ret_msg": "pong"})) is None
     metrics = feed.get_latency_metrics()
     assert metrics is not None
-    assert metrics["exchange"] == "bybit"
-    assert metrics["network_rtt_ms"] >= 40
+    assert metrics.exchange == ExchangeId.BYBIT
+    assert metrics.network_rtt_ms is not None and metrics.network_rtt_ms >= 40
 
 
 @pytest.mark.asyncio
@@ -295,10 +302,12 @@ async def test_run_engine_with_realistic_simulation_flushes_pending_orders(tmp_p
     ]
 
     class SimBus(MessageBus):
-        async def publish_quote(self, quote: Quote) -> None:
+        async def publish_quote(
+            self, quote: Quote, *, orderbook: OrderBookSnapshot | None = None
+        ) -> None:
             return None
 
-        async def subscribe_quotes(self) -> AsyncIterator[Quote]:
+        async def subscribe_quotes(self, start_id: str = "$") -> AsyncIterator[Quote]:
             for q in quotes:
                 yield q
                 await asyncio.sleep(0)
@@ -355,10 +364,10 @@ async def test_l2_feeds_and_redis_orderbook_roundtrip() -> None:
     assert b_quote is not None and b_book is not None
     assert b_quote.symbol == "RUNE/USDT"
     assert b_quote.ask_price == Decimal("0.5800")
-    assert b_book.asks == [
+    assert b_book.asks == (
         (Decimal("0.5800"), Decimal("25.0")),
         (Decimal("0.5810"), Decimal("80.0")),
-    ]
+    )
 
     bybit_l2 = BybitFeed(pairs=["RUNE/USDT"], topic_type="orderbook.50")
     snap_msg = json.dumps(
@@ -390,10 +399,10 @@ async def test_l2_feeds_and_redis_orderbook_roundtrip() -> None:
     y_book = bybit_l2.get_latest_orderbook("RUNE/USDT")
     assert y_quote is not None and y_book is not None
     assert y_quote.bid_price == Decimal("0.5835")
-    assert y_book.bids == [
+    assert y_book.bids == (
         (Decimal("0.5835"), Decimal("35.0")),
         (Decimal("0.5830"), Decimal("100.0")),
-    ]
+    )
 
     # RedisBus L2 roundtrip via xrevrange
     mock_client = AsyncMock()
@@ -496,7 +505,9 @@ async def test_paper_executor_one_leg_market_unwind_and_rebalance_fee_accounting
         sell_book=sell_book,
         now_ms=t0,
     )
-    assert res.success is True
+    assert res.status is ExecutionStatus.ONE_LEG_UNWOUND
+    assert res.success is False
+    assert res.is_executed is True
     # 20*(1.01-1.00) + 30*(0.99-1.00) - fees(0.05 + 0.0202 + 0.0297) = 0.20 - 0.30 - 0.0999 = -0.1999
     assert res.net_pnl_usdt == Decimal("-0.19990000")
     assert res.fees_total_usdt == Decimal("0.09990000")
@@ -508,17 +519,21 @@ async def test_paper_executor_one_leg_market_unwind_and_rebalance_fee_accounting
     # Verify rebalance fee accounting in SqliteRepository profit summary
     repo = SqliteRepository(db_path=tmp_path / "rebal.db")
     await repo.initialize()
-    await repo.save_trade(res, pair="RUNE/USDT")
+    await repo.save_trade(res)
     await repo.save_rebalance_fee(
-        timestamp_ms=t0 + 1000,
-        asset="RUNE",
-        from_exchange="binance",
-        to_exchange="bybit",
-        fee_amount=Decimal("0.1"),
-        fee_usdt=Decimal("0.10"),
+        SettledRebalanceFee(
+            timestamp_ms=t0 + 1000,
+            asset="RUNE",
+            from_exchange=ExchangeId.BINANCE,
+            to_exchange=ExchangeId.BYBIT,
+            fee_amount=Decimal("0.1"),
+            fee_usdt=Decimal("0.10"),
+        )
     )
     summary = await repo.get_profit_summary()
     assert summary.total_trades == 1
+    assert summary.successful_trades == 0
+    assert summary.one_leg_unwound_trades == 1
     assert summary.total_fees_usdt == Decimal("0.19990000")
     assert summary.total_net_pnl_usdt == Decimal("-0.29990000")
     assert summary.total_gross_pnl_usdt == summary.total_net_pnl_usdt + summary.total_fees_usdt
@@ -581,6 +596,6 @@ def test_execution_scheduler_computes_net_spread_and_captures_l2_books() -> None
     settled = scheduler.capture_and_pop_due(t0 + 25, state)
     assert len(settled) == 1
     assert settled[0].effective_signal.spread_net_pct == Decimal("-0.1000")
-    assert settled[0].effective_signal.estimated_profit_usdt == Decimal("-0.05000")
+    assert settled[0].effective_signal.estimated_profit_usdt == Decimal("-0.050050")
     assert settled[0].buy_book == b_book
     assert settled[0].sell_book == y_book

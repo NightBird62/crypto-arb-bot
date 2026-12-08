@@ -70,7 +70,7 @@ def test_reject_stale_quotes_above_threshold(monkeypatch: pytest.MonkeyPatch) ->
         timestamp_ms=now_ms - 150,
     )
 
-    assert MarketState.is_quote_fresh(stale_quote, max_age_ms=2000) is False
+    assert MarketState.is_quote_fresh(stale_quote, max_age_ms=2000, now_ms=now_ms) is False
 
     state = MarketState()
     state.update_quote(stale_quote)
@@ -83,7 +83,7 @@ def test_reject_stale_quotes_above_threshold(monkeypatch: pytest.MonkeyPatch) ->
         default_taker_fee=Decimal("0.001"),
     )
     # Even with 1.00% gross spread, stale buy quote must prevent signal emission
-    assert strategy.evaluate(state, "SOL/USDT") is None
+    assert strategy.evaluate(state, "SOL/USDT", now_ms=now_ms) is None
 
 
 def test_accept_fresh_quotes_within_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -107,8 +107,8 @@ def test_accept_fresh_quotes_within_threshold(monkeypatch: pytest.MonkeyPatch) -
         timestamp_ms=now_ms - 150,
     )
 
-    assert MarketState.is_quote_fresh(binance_quote, max_age_ms=2000) is True
-    assert MarketState.is_quote_fresh(bybit_quote, max_age_ms=2000) is True
+    assert MarketState.is_quote_fresh(binance_quote, max_age_ms=2000, now_ms=now_ms) is True
+    assert MarketState.is_quote_fresh(bybit_quote, max_age_ms=2000, now_ms=now_ms) is True
 
     state = MarketState()
     state.update_quote(binance_quote)
@@ -120,7 +120,7 @@ def test_accept_fresh_quotes_within_threshold(monkeypatch: pytest.MonkeyPatch) -
         trade_size_usdt=Decimal("50.0"),
         default_taker_fee=Decimal("0.001"),
     )
-    signal = strategy.evaluate(state, "SOL/USDT")
+    signal = strategy.evaluate(state, "SOL/USDT", now_ms=now_ms)
     assert signal is not None
     assert signal.buy_exchange == "binance"
     assert signal.sell_exchange == "bybit"
@@ -143,15 +143,17 @@ def test_rate_limiter_blocks_eleventh_trade_within_one_minute(
 
     # First 10 trades spaced 5 seconds apart (total 45s < 60s) must succeed
     for i in range(10):
-        assert risk.validate(signal) is True, f"Trade #{i + 1} should be allowed"
+        now_ms = int(current_s * 1000)
+        assert bool(risk.check(signal, now_ms=now_ms)) is True, f"Trade #{i + 1} should be allowed"
+        risk.commit(now_ms)
         current_s += 5.0
 
     # 11th trade within the same 1-minute window (at t + 50s) must be blocked
-    assert risk.validate(signal) is False
+    assert bool(risk.check(signal, now_ms=int(current_s * 1000))) is False
 
     # Advance past 60s from the first trade (t + 61s) -> slot frees up
     current_s = 1_730_000_161.0
-    assert risk.validate(signal) is True
+    assert bool(risk.check(signal, now_ms=int(current_s * 1000))) is True
 
 
 def test_min_spread_threshold_rejects_004_when_threshold_is_005(
@@ -179,8 +181,8 @@ def test_min_spread_threshold_rejects_004_when_threshold_is_005(
         timestamp_ms=now_ms,
     )
 
-    assert risk.validate(below_threshold_signal) is False
-    assert risk.validate(at_threshold_signal) is True
+    assert bool(risk.check(below_threshold_signal, now_ms=now_ms)) is False
+    assert bool(risk.check(at_threshold_signal, now_ms=now_ms)) is True
 
     # Also verify strategy-level filtering for 0.04% net spread:
     # Gross = (100.24 - 100.00) / 100.00 = 0.0024 (0.24%)
@@ -195,7 +197,7 @@ def test_min_spread_threshold_rejects_004_when_threshold_is_005(
         trade_size_usdt=Decimal("50.0"),
         default_taker_fee=Decimal("0.001"),
     )
-    assert strategy.evaluate(state, "SOL/USDT") is None
+    assert strategy.evaluate(state, "SOL/USDT", now_ms=now_ms) is None
 
 
 def test_risk_manager_respects_configured_negative_test_threshold(
@@ -222,15 +224,15 @@ def test_risk_manager_respects_configured_negative_test_threshold(
         timestamp_ms=now_ms,
     )
 
-    assert test_risk.validate(negative_in_range) is True
-    assert test_risk.validate(negative_below_threshold) is False
+    assert bool(test_risk.check(negative_in_range, now_ms=now_ms)) is True
+    assert bool(test_risk.check(negative_below_threshold, now_ms=now_ms)) is False
 
     prod_risk = RiskManager(
         min_spread_pct=Decimal("0.05"),
         max_trades_per_min=10,
         trade_size_usdt=Decimal("50.0"),
     )
-    assert prod_risk.validate(negative_in_range) is False
+    assert bool(prod_risk.check(negative_in_range, now_ms=now_ms)) is False
 
 
 async def test_process_quote_respects_enforce_wallet_transfer_checks(
@@ -316,6 +318,7 @@ async def test_process_quote_respects_enforce_wallet_transfer_checks(
             repository=repo,
             rules_registry=rules_registry,
             require_open_transfers=True,
+            now_ms=now_ms,
         )
         assert blocked is None
 
@@ -333,6 +336,7 @@ async def test_process_quote_respects_enforce_wallet_transfer_checks(
             repository=repo,
             rules_registry=rules_registry,
             require_open_transfers=True,
+            now_ms=now_ms,
         )
         assert allowed is not None
         assert allowed.success is True
@@ -358,11 +362,11 @@ def test_strategy_rejects_excessive_inter_exchange_quote_skew(
         trade_size_usdt=Decimal("25.0"),
         default_taker_fee=Decimal("0.001"),
     )
-    assert strategy.evaluate(state, "SOL/USDT") is None
+    assert strategy.evaluate(state, "SOL/USDT", now_ms=now_ms) is None
 
     # Refresh binance quote within 200ms skew -> signal is accepted
     state.update_quote(_make_quote("binance", "SOL/USDT", "99.90", "100.00", now_ms - 300))
-    signal = strategy.evaluate(state, "SOL/USDT")
+    signal = strategy.evaluate(state, "SOL/USDT", now_ms=now_ms)
     assert signal is not None
     assert signal.buy_exchange == "binance"
     assert signal.sell_exchange == "bybit"
@@ -410,7 +414,7 @@ def test_strategy_enforces_min_depth_multiplier_l2_cushion(
         trade_size_usdt=Decimal("25.0"),
         default_taker_fee=Decimal("0.001"),
     )
-    assert strategy.evaluate(state, "SOL/USDT") is None
+    assert strategy.evaluate(state, "SOL/USDT", now_ms=now_ms) is None
 
     # Sufficient L2 cushion (0.60 SOL >= 0.50 SOL) -> signal is accepted
     state.update_orderbook(
@@ -422,7 +426,7 @@ def test_strategy_enforces_min_depth_multiplier_l2_cushion(
             timestamp_ms=now_ms,
         )
     )
-    signal = strategy.evaluate(state, "SOL/USDT")
+    signal = strategy.evaluate(state, "SOL/USDT", now_ms=now_ms)
     assert signal is not None
     assert signal.buy_exchange == "binance"
     assert signal.sell_exchange == "bybit"

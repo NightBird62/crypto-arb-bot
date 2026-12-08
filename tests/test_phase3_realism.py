@@ -18,7 +18,8 @@ import pytest
 import yaml
 
 from arb_bot.adapters.execution.paper_executor import PaperExecutor
-from arb_bot.adapters.storage.sqlite_repo import PortfolioSnapshot, SqliteRepository
+from arb_bot.adapters.storage.sqlite_repo import SqliteRepository
+from arb_bot.core.config import AppConfig
 from arb_bot.core.exchange_rules import (
     CoinNetworkInfo,
     CoinTransferRules,
@@ -26,11 +27,12 @@ from arb_bot.core.exchange_rules import (
 )
 from arb_bot.core.interfaces import MessageBus
 from arb_bot.core.market_state import MarketState
-from arb_bot.core.models import ExecutionResult, Quote
+from arb_bot.core.models import ExecutionResult, OrderBookSnapshot, PortfolioSnapshot, Quote
+from arb_bot.core.portfolio import SettledRebalanceFee
+from arb_bot.core.types import ExchangeId, ExecutionStatus
 from arb_bot.services.admin import main as admin_main
 from arb_bot.services.engine import (
     _build_rules_registry,
-    _parse_withdrawal_fee_overrides,
     load_config,
     run_engine,
 )
@@ -50,15 +52,16 @@ def _quote(exchange: str, symbol: str, bid: str, ask: str, ts_ms: int) -> Quote:
 
 def test_bybit_withdrawal_fee_overrides_resolution_and_config_coverage() -> None:
     cfg = load_config("config/config.yaml")
-    overrides = _parse_withdrawal_fee_overrides(cfg["simulation"])
+    app_cfg = AppConfig.from_mapping(cfg)
+    overrides = app_cfg.simulation.withdrawal_fee_overrides
 
     # Every configured pair's base asset + USDT must have a Bybit flat withdrawal fee override
     configured_assets = {"USDT"} | {p.split("/", 1)[0].upper() for p in cfg["pairs"]}
-    bybit_assets = {asset for ex, asset, _net in overrides if ex == "bybit"}
+    bybit_assets = {asset for ex, asset, _net in overrides if ex == ExchangeId.BYBIT}
     assert configured_assets.issubset(bybit_assets)
     assert all(isinstance(v, Decimal) and not isinstance(v, float) for v in overrides.values())
 
-    registry = _build_rules_registry(cfg)
+    registry = _build_rules_registry(app_cfg)
     assert registry is not None
 
     # Bybit public deposit API reports withdraw_fee=0 on ETH and ARBI; override must pick ARBITRUM (0.3) over ETH (4.0)
@@ -150,8 +153,8 @@ def test_mtm_portfolio_valuation_exact_decimal_on_price_drop_and_rise() -> None:
 
     # Stale ARB quote (> max_quote_age_ms) flags ARB in unpriced_assets without fabricating P&L
     t2 = t1 + 5000
-    state.update_quote(_quote("binance", "SOL/USDT", "105.00", "105.00", t2))
-    state.update_quote(_quote("bybit", "SOL/USDT", "105.00", "105.00", t2))
+    state.update_quote(_quote("binance", "SOL/USDT", "104.95", "105.05", t2))
+    state.update_quote(_quote("bybit", "SOL/USDT", "104.95", "105.05", t2))
     v2 = executor.compute_portfolio_valuation(state, max_quote_age_ms=2000, now_ms=t2)
     assert v2.unpriced_assets == ("ARB",)
     # Priced assets: 2000 USDT + 10 SOL * 105 = 3050 vs initial 2000 + 10*100 = 3000 (+50 USDT)
@@ -170,6 +173,7 @@ def test_sqlite_portfolio_snapshots_text_columns_and_admin_profits_reset(
             await repo.save_trade(
                 ExecutionResult(
                     signal_id="SOL/USDT:1",
+                    pair="SOL/USDT",
                     buy_exchange="binance",
                     sell_exchange="bybit",
                     executed_buy_price=Decimal("100.00"),
@@ -177,18 +181,20 @@ def test_sqlite_portfolio_snapshots_text_columns_and_admin_profits_reset(
                     volume=Decimal("1.00000000"),
                     net_pnl_usdt=Decimal("2.50000000"),
                     fees_total_usdt=Decimal("0.20000000"),
-                    success=True,
+                    status=ExecutionStatus.FULL_ARBITRAGE,
                     error_message=None,
                     timestamp_ms=1_730_000_000_000,
                 )
             )
             await repo.save_rebalance_fee(
-                timestamp_ms=1_730_000_001_000,
-                asset="USDT",
-                from_exchange="bybit",
-                to_exchange="binance",
-                fee_amount=Decimal("0.30"),
-                fee_usdt=Decimal("0.30000000"),
+                SettledRebalanceFee(
+                    timestamp_ms=1_730_000_001_000,
+                    asset="USDT",
+                    from_exchange=ExchangeId.BYBIT,
+                    to_exchange=ExchangeId.BINANCE,
+                    fee_amount=Decimal("0.30"),
+                    fee_usdt=Decimal("0.30000000"),
+                )
             )
             await repo.save_portfolio_snapshot(
                 PortfolioSnapshot(
@@ -249,13 +255,15 @@ async def test_engine_periodic_mtm_snapshot_and_sighup_fee_override_reload(
     cfg_file.write_text(yaml.safe_dump(cfg), encoding="utf-8")
 
     class QuietStreamBus(MessageBus):
-        async def publish_quote(self, quote: Quote) -> None:
+        async def publish_quote(
+            self, quote: Quote, *, orderbook: OrderBookSnapshot | None = None
+        ) -> None:
             return None
 
-        async def subscribe_quotes(self) -> AsyncIterator[Quote]:
+        async def subscribe_quotes(self, start_id: str = "$") -> AsyncIterator[Quote]:
             ts = int(time.time() * 1000)
-            yield _quote("binance", "SOL/USDT", "100.00", "100.00", ts)
-            yield _quote("bybit", "SOL/USDT", "100.00", "100.00", ts)
+            yield _quote("binance", "SOL/USDT", "99.95", "100.05", ts)
+            yield _quote("bybit", "SOL/USDT", "99.95", "100.05", ts)
             # Wait > 1s so periodic MTM snapshot task fires at least once
             await asyncio.sleep(1.15)
             # Trigger SIGHUP with updated withdrawal_fee_overrides

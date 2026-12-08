@@ -37,6 +37,8 @@ pairs:
 
 risk:
   min_spread_pct: "0.35"
+  min_profit_threshold_usdt: "0.01"
+  slippage_buffer_bps: "5"
   inventory_skew_max_bps: "15"
   max_quote_age_ms: 2000
   max_quote_skew_ms: 150

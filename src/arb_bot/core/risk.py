@@ -1,32 +1,15 @@
-"""Risk management and sliding-window trade rate limiting."""
+"""Pure risk management (read-only check) and sliding-window trade rate limiting (commit)."""
 
 from collections import deque
 from decimal import Decimal
-import time
-from typing import Any
 
-from loguru import logger
-
+from arb_bot.core.errors import RiskCheckResult, RiskRejectionCode
 from arb_bot.core.models import TradeSignal
-
-ZERO = Decimal("0")
-
-
-def _to_strict_decimal(value: Any, field_name: str) -> Decimal:
-    """Convert str/int/Decimal to Decimal while strictly rejecting float and bool."""
-    if isinstance(value, (float, bool)):
-        msg = f"{field_name} must not be float or bool; use decimal.Decimal or str."
-        raise ValueError(msg)
-    if isinstance(value, Decimal):
-        return value
-    if isinstance(value, (str, int)):
-        return Decimal(value)
-    msg = f"Unsupported type {type(value).__name__} for {field_name}."
-    raise TypeError(msg)
+from arb_bot.core.types import ZERO, to_strict_decimal
 
 
 class RiskManager:
-    """Validates arbitrage TradeSignals against spread, position size, and rate limits."""
+    """Validates arbitrage TradeSignals against spread, profit, size, and rate limits."""
 
     def __init__(
         self,
@@ -36,22 +19,30 @@ class RiskManager:
         max_trade_size_usdt: Decimal | str | None = None,
         window_ms: int = 60_000,
         enforce_wallet_transfer_checks: bool = True,
+        min_profit_threshold_usdt: Decimal | str | None = None,
     ) -> None:
         if max_trades_per_min < 0:
             raise ValueError("max_trades_per_min must be non-negative.")
         if window_ms <= 0:
             raise ValueError("window_ms must be strictly positive.")
 
-        self._min_spread_pct = _to_strict_decimal(min_spread_pct, "min_spread_pct")
+        self._min_spread_pct = to_strict_decimal(min_spread_pct, "min_spread_pct")
         self._max_trades_per_min = max_trades_per_min
-        self._trade_size_usdt = _to_strict_decimal(trade_size_usdt, "trade_size_usdt")
+        self._trade_size_usdt = to_strict_decimal(trade_size_usdt, "trade_size_usdt")
         self._max_trade_size_usdt = (
-            _to_strict_decimal(max_trade_size_usdt, "max_trade_size_usdt")
+            to_strict_decimal(max_trade_size_usdt, "max_trade_size_usdt")
             if max_trade_size_usdt is not None
             else self._trade_size_usdt
         )
         self._window_ms = window_ms
         self._enforce_wallet_transfer_checks = bool(enforce_wallet_transfer_checks)
+        self._min_profit_threshold_usdt = (
+            to_strict_decimal(min_profit_threshold_usdt, "min_profit_threshold_usdt")
+            if min_profit_threshold_usdt is not None
+            else None
+        )
+        if self._min_profit_threshold_usdt is not None and self._min_profit_threshold_usdt < ZERO:
+            raise ValueError("min_profit_threshold_usdt must be non-negative.")
         self._trade_timestamps: deque[int] = deque()
 
     @property
@@ -75,6 +66,11 @@ class RiskManager:
         while self._trade_timestamps and self._trade_timestamps[0] <= cutoff_ms:
             self._trade_timestamps.popleft()
 
+    def _active_trade_count(self, now_ms: int) -> int:
+        """Count active timestamps within `(now_ms - window_ms, now_ms]` without mutating state."""
+        cutoff_ms = now_ms - self._window_ms
+        return sum(1 for ts in self._trade_timestamps if ts > cutoff_ms)
+
     def reset(self) -> None:
         """Clear the sliding-window rate-limit history."""
         self._trade_timestamps.clear()
@@ -87,6 +83,7 @@ class RiskManager:
         trade_size_usdt: Decimal | str | None = None,
         max_trade_size_usdt: Decimal | str | None = None,
         enforce_wallet_transfer_checks: bool | None = None,
+        min_profit_threshold_usdt: Decimal | str | None = None,
     ) -> None:
         """Dynamically update risk parameters during live configuration reload."""
         if max_trades_per_min is not None:
@@ -94,35 +91,42 @@ class RiskManager:
                 raise ValueError("max_trades_per_min must be non-negative.")
             self._max_trades_per_min = max_trades_per_min
         if min_spread_pct is not None:
-            self._min_spread_pct = _to_strict_decimal(min_spread_pct, "min_spread_pct")
+            self._min_spread_pct = to_strict_decimal(min_spread_pct, "min_spread_pct")
         if trade_size_usdt is not None:
-            parsed_size = _to_strict_decimal(trade_size_usdt, "trade_size_usdt")
+            parsed_size = to_strict_decimal(trade_size_usdt, "trade_size_usdt")
             self._trade_size_usdt = parsed_size
             if max_trade_size_usdt is None:
                 self._max_trade_size_usdt = parsed_size
         if max_trade_size_usdt is not None:
-            self._max_trade_size_usdt = _to_strict_decimal(
+            self._max_trade_size_usdt = to_strict_decimal(
                 max_trade_size_usdt,
                 "max_trade_size_usdt",
             )
         if enforce_wallet_transfer_checks is not None:
             self._enforce_wallet_transfer_checks = bool(enforce_wallet_transfer_checks)
+        if min_profit_threshold_usdt is not None:
+            parsed_profit = to_strict_decimal(
+                min_profit_threshold_usdt,
+                "min_profit_threshold_usdt",
+            )
+            if parsed_profit < ZERO:
+                raise ValueError("min_profit_threshold_usdt must be non-negative.")
+            self._min_profit_threshold_usdt = parsed_profit
 
-    def record_trade(self, timestamp_ms: int | None = None) -> None:
-        """Record a successful trade timestamp in the sliding rate-limit window."""
-        ts_ms = timestamp_ms if timestamp_ms is not None else int(time.time() * 1000)
-        self._prune_expired_timestamps(ts_ms)
-        self._trade_timestamps.append(ts_ms)
+    def commit(self, timestamp_ms: int) -> None:
+        """Record a committed trade timestamp in the sliding rate-limit window."""
+        self._prune_expired_timestamps(timestamp_ms)
+        self._trade_timestamps.append(timestamp_ms)
 
-    def validate(
+    def check(
         self,
         signal: TradeSignal,
-        trade_size_usdt: Decimal | str | None = None,
         *,
-        record_trade: bool = True,
+        now_ms: int,
+        trade_size_usdt: Decimal | str | None = None,
         effective_min_spread_pct: Decimal | None = None,
-    ) -> bool:
-        """Validate spread threshold, position size, and sliding-window rate limit."""
+    ) -> RiskCheckResult:
+        """Pure validation of spread, profit, position size, and rate limit (no state mutation)."""
         min_spread = (
             effective_min_spread_pct
             if effective_min_spread_pct is not None
@@ -131,57 +135,79 @@ class RiskManager:
         if signal.spread_net_pct < min_spread or (
             min_spread > ZERO and signal.spread_net_pct <= ZERO
         ):
-            logger.warning(
-                "Signal rejected (spread below threshold) | pair={} | spread_net_pct={} | min={}",
-                signal.pair,
-                signal.spread_net_pct,
-                min_spread,
+            return RiskCheckResult(
+                allowed=False,
+                code=RiskRejectionCode.SPREAD_BELOW_THRESHOLD,
+                reason=(
+                    f"spread_net_pct={signal.spread_net_pct}% < min={min_spread}% "
+                    f"on {signal.pair}"
+                ),
             )
-            return False
 
         if signal.buy_price <= ZERO or signal.sell_price <= ZERO:
-            logger.warning(
-                "Signal rejected (non-positive prices) | pair={} | buy={} | sell={}",
-                signal.pair,
-                signal.buy_price,
-                signal.sell_price,
+            return RiskCheckResult(
+                allowed=False,
+                code=RiskRejectionCode.NON_POSITIVE_PRICES,
+                reason=(
+                    f"non-positive prices buy={signal.buy_price}, sell={signal.sell_price} "
+                    f"on {signal.pair}"
+                ),
             )
-            return False
 
-        if self._min_spread_pct > ZERO and signal.estimated_profit_usdt <= ZERO:
-            logger.warning(
-                "Signal rejected (non-positive estimated profit) | pair={} | profit={}",
-                signal.pair,
-                signal.estimated_profit_usdt,
+        if signal.sell_price <= signal.buy_price:
+            return RiskCheckResult(
+                allowed=False,
+                code=RiskRejectionCode.ZERO_OR_NEGATIVE_SPREAD,
+                reason=(
+                    f"zero or negative spread buy={signal.buy_price}, sell={signal.sell_price} "
+                    f"on {signal.pair}"
+                ),
             )
-            return False
+
+        if self._min_profit_threshold_usdt is not None:
+            if signal.estimated_profit_usdt <= self._min_profit_threshold_usdt:
+                return RiskCheckResult(
+                    allowed=False,
+                    code=RiskRejectionCode.PROFIT_BELOW_THRESHOLD,
+                    reason=(
+                        f"estimated_profit_usdt={signal.estimated_profit_usdt} <= "
+                        f"min={self._min_profit_threshold_usdt} on {signal.pair}"
+                    ),
+                )
+        elif self._min_spread_pct > ZERO and signal.estimated_profit_usdt <= ZERO:
+            return RiskCheckResult(
+                allowed=False,
+                code=RiskRejectionCode.PROFIT_BELOW_THRESHOLD,
+                reason=(
+                    f"non-positive estimated_profit_usdt={signal.estimated_profit_usdt} "
+                    f"on {signal.pair}"
+                ),
+            )
 
         effective_size = (
-            _to_strict_decimal(trade_size_usdt, "trade_size_usdt")
+            to_strict_decimal(trade_size_usdt, "trade_size_usdt")
             if trade_size_usdt is not None
             else self._trade_size_usdt
         )
         if effective_size <= ZERO or effective_size > self._max_trade_size_usdt:
-            logger.warning(
-                "Signal rejected (invalid trade_size_usdt) | pair={} | size={} | max={}",
-                signal.pair,
-                effective_size,
-                self._max_trade_size_usdt,
+            return RiskCheckResult(
+                allowed=False,
+                code=RiskRejectionCode.INVALID_TRADE_SIZE,
+                reason=(
+                    f"invalid trade_size_usdt={effective_size} (max={self._max_trade_size_usdt}) "
+                    f"on {signal.pair}"
+                ),
             )
-            return False
 
-        now_ms = int(time.time() * 1000)
-        self._prune_expired_timestamps(now_ms)
-
-        if len(self._trade_timestamps) >= self._max_trades_per_min:
-            logger.warning(
-                "Signal rejected (rate limit exceeded) | pair={} | trades_in_window={}/{}",
-                signal.pair,
-                len(self._trade_timestamps),
-                self._max_trades_per_min,
+        active_trades = self._active_trade_count(now_ms)
+        if active_trades >= self._max_trades_per_min:
+            return RiskCheckResult(
+                allowed=False,
+                code=RiskRejectionCode.RATE_LIMIT_EXCEEDED,
+                reason=(
+                    f"rate limit exceeded ({active_trades}/{self._max_trades_per_min}) "
+                    f"on {signal.pair}"
+                ),
             )
-            return False
 
-        if record_trade:
-            self._trade_timestamps.append(now_ms)
-        return True
+        return RiskCheckResult(allowed=True)

@@ -14,7 +14,7 @@ from arb_bot.adapters.execution.paper_executor import PaperExecutor
 from arb_bot.adapters.storage.sqlite_repo import SqliteRepository
 from arb_bot.core.interfaces import MessageBus
 from arb_bot.core.market_state import MarketState
-from arb_bot.core.models import Quote, TradeSignal
+from arb_bot.core.models import OrderBookSnapshot, Quote, TradeSignal
 from arb_bot.core.risk import RiskManager
 from arb_bot.core.strategy import ArbitrageStrategy
 from arb_bot.services.engine import load_config, process_quote, run_engine
@@ -53,35 +53,41 @@ def test_strategy_picks_higher_net_profit_when_both_routes_exceed_threshold(
         min_spread_pct=Decimal("0.05"),
         max_quote_age_ms=2000,
         trade_size_usdt=Decimal("100.0"),
-        taker_fees={"binance": Decimal("0.00075"), "bybit": Decimal("0.00100")},
-        exchanges=("Binance", "Bybit"),
+        taker_fees={
+            "binance": Decimal("0.00075"),
+            "bybit": Decimal("0.00100"),
+            "okx": Decimal("0.00100"),
+        },
+        exchanges=("Binance", "Bybit", "OKX"),
     )
 
     state = MarketState()
     # Route 1 (Binance -> Bybit): ask=100.00, bid=100.30 -> gross=0.0030, fees=0.00175, net=0.00125 (0.125%)
-    # Route 2 (Bybit -> Binance): ask=100.00, bid=100.50 -> gross=0.0050, fees=0.00175, net=0.00325 (0.325%)
-    state.update_quote(_make_quote("binance", "SOL/USDT", bid="100.50", ask="100.00", ts_ms=now_ms))
-    state.update_quote(_make_quote("bybit", "SOL/USDT", bid="100.30", ask="100.00", ts_ms=now_ms))
+    # Route 2 (Binance -> OKX): ask=100.00, bid=100.50 -> gross=0.0050, fees=0.00175, net=0.00325 (0.325%)
+    state.update_quote(_make_quote("binance", "SOL/USDT", bid="99.90", ask="100.00", ts_ms=now_ms))
+    state.update_quote(_make_quote("bybit", "SOL/USDT", bid="100.30", ask="100.40", ts_ms=now_ms))
+    state.update_quote(_make_quote("okx", "SOL/USDT", bid="100.50", ask="100.60", ts_ms=now_ms))
 
-    signal = strategy.evaluate(state, "SOL/USDT")
+    signal = strategy.evaluate(state, "SOL/USDT", now_ms=now_ms)
     assert signal is not None
-    assert signal.buy_exchange == "bybit"
-    assert signal.sell_exchange == "binance"
+    assert signal.buy_exchange == "binance"
+    assert signal.sell_exchange == "okx"
     assert signal.buy_price == Decimal("100.00")
     assert signal.sell_price == Decimal("100.50")
     assert signal.spread_net_pct == Decimal("0.32500")
-    assert signal.estimated_profit_usdt == Decimal("0.32500")
+    assert signal.estimated_profit_usdt == Decimal("0.3245000")
 
-    # Flip so Binance -> Bybit yields higher net profit than Bybit -> Binance
-    state.update_quote(_make_quote("bybit", "SOL/USDT", bid="100.60", ask="100.00", ts_ms=now_ms))
-    signal_r1 = strategy.evaluate(state, "SOL/USDT")
+    # Flip so Bybit -> Binance yields highest net profit (0.42500%)
+    state.update_quote(_make_quote("bybit", "SOL/USDT", bid="99.90", ask="100.00", ts_ms=now_ms))
+    state.update_quote(_make_quote("binance", "SOL/USDT", bid="100.60", ask="100.70", ts_ms=now_ms))
+    signal_r1 = strategy.evaluate(state, "SOL/USDT", now_ms=now_ms)
     assert signal_r1 is not None
-    assert signal_r1.buy_exchange == "binance"
-    assert signal_r1.sell_exchange == "bybit"
+    assert signal_r1.buy_exchange == "bybit"
+    assert signal_r1.sell_exchange == "binance"
     assert signal_r1.buy_price == Decimal("100.00")
     assert signal_r1.sell_price == Decimal("100.60")
     assert signal_r1.spread_net_pct == Decimal("0.42500")
-    assert signal_r1.estimated_profit_usdt == Decimal("0.42500")
+    assert signal_r1.estimated_profit_usdt == Decimal("0.424550")
 
 
 def test_strategy_independent_freshness_and_side_liquidity_per_route(
@@ -102,7 +108,7 @@ def test_strategy_independent_freshness_and_side_liquidity_per_route(
     )
     state_3ex = MarketState()
     state_3ex.update_quote(
-        _make_quote("binance", "LINK/USDT", bid="20.50", ask="19.50", ts_ms=now_ms - 2500)
+        _make_quote("binance", "LINK/USDT", bid="19.45", ask="19.50", ts_ms=now_ms - 2500)
     )
     state_3ex.update_quote(
         _make_quote("bybit", "LINK/USDT", bid="19.95", ask="20.00", ts_ms=now_ms - 100)
@@ -111,7 +117,7 @@ def test_strategy_independent_freshness_and_side_liquidity_per_route(
         _make_quote("okx", "LINK/USDT", bid="20.10", ask="20.15", ts_ms=now_ms - 100)
     )
 
-    sig = strategy_3ex.evaluate(state_3ex, "LINK/USDT")
+    sig = strategy_3ex.evaluate(state_3ex, "LINK/USDT", now_ms=now_ms)
     assert sig is not None
     assert sig.buy_exchange == "bybit"
     assert sig.sell_exchange == "okx"
@@ -125,13 +131,13 @@ def test_strategy_independent_freshness_and_side_liquidity_per_route(
     )
     state_2ex = MarketState()
     state_2ex.update_quote(
-        _make_quote("binance", "ARB/USDT", bid="1.0050", ask="1.0000", ts_ms=now_ms, ask_vol="0")
+        _make_quote("binance", "ARB/USDT", bid="1.0050", ask="1.0060", ts_ms=now_ms, ask_vol="0")
     )
     state_2ex.update_quote(
-        _make_quote("bybit", "ARB/USDT", bid="1.0100", ask="1.0000", ts_ms=now_ms, ask_vol="50")
+        _make_quote("bybit", "ARB/USDT", bid="0.9990", ask="1.0000", ts_ms=now_ms, ask_vol="50")
     )
 
-    sig_reverse = strategy_2ex.evaluate(state_2ex, "ARB/USDT")
+    sig_reverse = strategy_2ex.evaluate(state_2ex, "ARB/USDT", now_ms=now_ms)
     assert sig_reverse is not None
     assert sig_reverse.buy_exchange == "bybit"
     assert sig_reverse.sell_exchange == "binance"
@@ -292,10 +298,12 @@ async def test_engine_logs_routes_and_sqlite_persists_both_directions(
     ]
 
     class InMemoryBus(MessageBus):
-        async def publish_quote(self, quote: Quote) -> None:
+        async def publish_quote(
+            self, quote: Quote, *, orderbook: OrderBookSnapshot | None = None
+        ) -> None:
             quotes.append(quote)
 
-        async def subscribe_quotes(self) -> AsyncIterator[Quote]:
+        async def subscribe_quotes(self, start_id: str = "$") -> AsyncIterator[Quote]:
             for item in quotes:
                 yield item
 
@@ -361,7 +369,7 @@ async def test_engine_logs_routes_and_sqlite_persists_both_directions(
     assert "route=binance->bybit" in joined_logs
     assert "route=bybit->binance" in joined_logs
     assert "Paper trade executed & saved" in joined_logs
-    assert "Paper trade failed & recorded" in joined_logs
+    assert "Paper trade rejected pre-trade & recorded" in joined_logs
     assert joined_logs.count("route=bybit->binance") >= 3
 
     # Verify process_quote directly for Bybit -> Binance as well

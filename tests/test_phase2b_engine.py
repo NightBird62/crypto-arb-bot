@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 import time
@@ -13,7 +14,7 @@ from arb_bot.adapters.execution.paper_executor import PaperExecutor
 from arb_bot.adapters.storage.sqlite_repo import SqliteRepository
 from arb_bot.core.interfaces import MessageBus
 from arb_bot.core.market_state import MarketState
-from arb_bot.core.models import Quote, TradeSignal
+from arb_bot.core.models import OrderBookSnapshot, Quote, TradeSignal
 from arb_bot.core.risk import RiskManager
 from arb_bot.core.strategy import ArbitrageStrategy
 from arb_bot.services.engine import (
@@ -62,9 +63,9 @@ def test_market_state_update_and_freshness(monkeypatch: pytest.MonkeyPatch) -> N
 
     assert state.quotes["SOL/USDT"]["binance"] == fresh_quote
     assert state.quotes["SOL/USDT"]["bybit"] == boundary_quote
-    assert state.is_quote_fresh(fresh_quote, max_age_ms=2000) is True
-    assert state.is_quote_fresh(boundary_quote, max_age_ms=2000) is True
-    assert state.is_quote_fresh(stale_quote, max_age_ms=2000) is False
+    assert state.is_quote_fresh(fresh_quote, max_age_ms=2000, now_ms=now_ms) is True
+    assert state.is_quote_fresh(boundary_quote, max_age_ms=2000, now_ms=now_ms) is True
+    assert state.is_quote_fresh(stale_quote, max_age_ms=2000, now_ms=now_ms) is False
 
 
 def test_arbitrage_strategy_both_directions_and_stale_or_low_spread(
@@ -84,24 +85,24 @@ def test_arbitrage_strategy_both_directions_and_stale_or_low_spread(
 
     # Only single exchange quote -> no signal
     state.update_quote(_make_quote("binance", "SOL/USDT", "99.90", "100.00", ts_ms=now_ms))
-    assert strategy.evaluate(state, "SOL/USDT") is None
+    assert strategy.evaluate(state, "SOL/USDT", now_ms=now_ms) is None
 
     # Gross spread = (100.30 - 100.00) / 100.00 = 0.0030 (0.30%)
     # Net spread = 0.0030 - (0.001 + 0.001) = 0.0010 (0.10% >= 0.05%)
     state.update_quote(_make_quote("bybit", "SOL/USDT", "100.30", "100.40", ts_ms=now_ms))
-    sig1 = strategy.evaluate(state, "SOL/USDT")
+    sig1 = strategy.evaluate(state, "SOL/USDT", now_ms=now_ms)
     assert sig1 is not None
     assert sig1.buy_exchange == "binance"
     assert sig1.sell_exchange == "bybit"
     assert sig1.buy_price == Decimal("100.00")
     assert sig1.sell_price == Decimal("100.30")
     assert sig1.spread_net_pct == Decimal("0.10")
-    assert sig1.estimated_profit_usdt == Decimal("0.0500")
+    assert sig1.estimated_profit_usdt == Decimal("0.049850")
 
     # Reverse direction: Bybit ask 100.00 -> Binance bid 100.35 (net 0.15%)
     state.update_quote(_make_quote("bybit", "SOL/USDT", "99.90", "100.00", ts_ms=now_ms))
     state.update_quote(_make_quote("binance", "SOL/USDT", "100.35", "100.45", ts_ms=now_ms))
-    sig2 = strategy.evaluate(state, "SOL/USDT")
+    sig2 = strategy.evaluate(state, "SOL/USDT", now_ms=now_ms)
     assert sig2 is not None
     assert sig2.buy_exchange == "bybit"
     assert sig2.sell_exchange == "binance"
@@ -109,13 +110,13 @@ def test_arbitrage_strategy_both_directions_and_stale_or_low_spread(
 
     # Spread below threshold: gross 0.24% - 0.20% fees = 0.04% < 0.05%
     state.update_quote(_make_quote("binance", "SOL/USDT", "100.24", "100.30", ts_ms=now_ms))
-    assert strategy.evaluate(state, "SOL/USDT") is None
+    assert strategy.evaluate(state, "SOL/USDT", now_ms=now_ms) is None
 
     # Stale quote on one exchange -> no signal even with large spread
     state.update_quote(
         _make_quote("binance", "SOL/USDT", "101.00", "101.10", ts_ms=now_ms - 2500)
     )
-    assert strategy.evaluate(state, "SOL/USDT") is None
+    assert strategy.evaluate(state, "SOL/USDT", now_ms=now_ms) is None
 
     # Float rejection in constructor
     with pytest.raises(ValueError):
@@ -145,23 +146,35 @@ def test_risk_manager_spread_size_and_sliding_window(
         estimated_profit_usdt=Decimal("0.05"),
         timestamp_ms=1_730_000_100_000,
     )
-    low_spread_signal = valid_signal.model_copy(update={"spread_net_pct": Decimal("0.04")})
+    low_spread_signal = replace(valid_signal, spread_net_pct=Decimal("0.04"))
 
     # Rejected signal must NOT consume rate limit quota
-    assert risk.validate(low_spread_signal) is False
-    assert risk.validate(valid_signal, trade_size_usdt=Decimal("150.0")) is False
+    assert bool(risk.check(low_spread_signal, now_ms=int(current_s * 1000))) is False
+    assert (
+        bool(
+            risk.check(
+                valid_signal,
+                now_ms=int(current_s * 1000),
+                trade_size_usdt=Decimal("150.0"),
+            )
+        )
+        is False
+    )
 
     # 2 valid signals within 60s succeed; 3rd is blocked by rate limiter
-    assert risk.validate(valid_signal) is True
+    assert bool(risk.check(valid_signal, now_ms=int(current_s * 1000))) is True
+    risk.commit(int(current_s * 1000))
     current_s += 10.0
-    assert risk.validate(valid_signal) is True
+    assert bool(risk.check(valid_signal, now_ms=int(current_s * 1000))) is True
+    risk.commit(int(current_s * 1000))
     current_s += 10.0
-    assert risk.validate(valid_signal) is False
+    assert bool(risk.check(valid_signal, now_ms=int(current_s * 1000))) is False
 
     # Advance past 60s from first trade -> 1 slot opens up
     current_s += 41.0  # 61s after first trade, 51s after second
-    assert risk.validate(valid_signal) is True
-    assert risk.validate(valid_signal) is False
+    assert bool(risk.check(valid_signal, now_ms=int(current_s * 1000))) is True
+    risk.commit(int(current_s * 1000))
+    assert bool(risk.check(valid_signal, now_ms=int(current_s * 1000))) is False
 
 
 @pytest.mark.asyncio
@@ -259,10 +272,12 @@ async def test_engine_pipeline_and_graceful_shutdown(tmp_path: Path) -> None:
     ]
 
     class InMemoryBus(MessageBus):
-        async def publish_quote(self, quote: Quote) -> None:
+        async def publish_quote(
+            self, quote: Quote, *, orderbook: OrderBookSnapshot | None = None
+        ) -> None:
             quotes.append(quote)
 
-        async def subscribe_quotes(self) -> AsyncIterator[Quote]:
+        async def subscribe_quotes(self, start_id: str = "$") -> AsyncIterator[Quote]:
             for item in quotes:
                 yield item
 
@@ -316,7 +331,9 @@ async def test_engine_bootstraps_market_state_and_resumes_stream_id(tmp_path: Pa
         def __init__(self) -> None:
             self.resumed_start_id: str | None = None
 
-        async def publish_quote(self, quote: Quote) -> None:
+        async def publish_quote(
+            self, quote: Quote, *, orderbook: OrderBookSnapshot | None = None
+        ) -> None:
             return None
 
         async def fetch_latest_quotes(self, count: int = 500) -> tuple[list[Quote], str | None]:
@@ -401,6 +418,7 @@ async def test_failed_execution_does_not_starve_other_pairs_and_cooldown_dedups(
             executor,
             repo,
             cooldown_tracker=tracker,
+            now_ms=now_ms,
         )
         res_rune_fail = await process_quote(
             _make_quote("binance", "RUNE/USDT", "0.5790", "0.5800", ts_ms=now_ms),
@@ -410,6 +428,7 @@ async def test_failed_execution_does_not_starve_other_pairs_and_cooldown_dedups(
             executor,
             repo,
             cooldown_tracker=tracker,
+            now_ms=now_ms,
         )
         assert res_rune_fail is not None
         assert res_rune_fail.success is False
@@ -423,6 +442,7 @@ async def test_failed_execution_does_not_starve_other_pairs_and_cooldown_dedups(
             executor,
             repo,
             cooldown_tracker=tracker,
+            now_ms=now_ms + 500,
         )
         assert res_rune_suppressed is None
 
@@ -435,6 +455,7 @@ async def test_failed_execution_does_not_starve_other_pairs_and_cooldown_dedups(
             executor,
             repo,
             cooldown_tracker=tracker,
+            now_ms=now_ms,
         )
         res_sol = await process_quote(
             _make_quote("binance", "SOL/USDT", "99.90", "100.00", ts_ms=now_ms),
@@ -444,6 +465,7 @@ async def test_failed_execution_does_not_starve_other_pairs_and_cooldown_dedups(
             executor,
             repo,
             cooldown_tracker=tracker,
+            now_ms=now_ms,
         )
         assert res_sol is not None
         assert res_sol.success is True
@@ -459,6 +481,7 @@ async def test_failed_execution_does_not_starve_other_pairs_and_cooldown_dedups(
             executor,
             repo,
             cooldown_tracker=tracker,
+            now_ms=now_ms,
         )
         assert res_sol_dup is None
 

@@ -1,5 +1,6 @@
 """Paper trading portfolio simulation tests for PaperExecutor (Phase 3)."""
 
+from dataclasses import asdict
 from decimal import Decimal
 import time
 
@@ -93,7 +94,7 @@ async def test_virtual_arbitrage_execution_and_usdt_balance_with_taker_fees() ->
     assert executor.get_balance("bybit", "SOL") == Decimal("9.50000000")
 
     # Verify no float types leak into ExecutionResult
-    for val in result.model_dump().values():
+    for val in asdict(result).values():
         assert not isinstance(val, float)
 
 

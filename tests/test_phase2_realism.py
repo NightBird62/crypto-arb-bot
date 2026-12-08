@@ -23,6 +23,7 @@ from arb_bot.core.latency import ExchangeLatencyProfile, HybridLatencyModel
 from arb_bot.core.market_impact import RealOrderBookFillModel
 from arb_bot.core.market_state import MarketState
 from arb_bot.core.models import OrderBookSnapshot, Quote, TradeSignal
+from arb_bot.core.types import ExecutionStatus
 from arb_bot.services.engine import load_config, run_engine
 
 
@@ -248,7 +249,9 @@ async def test_delayed_one_leg_unwind_executes_against_later_l2_book_and_locks_p
     assert after_book is not None and after_book.bids[0] == (Decimal("98.00"), Decimal("4"))
 
     # Bought 1 SOL @ 100.00 (fee 0.10), unwound 1 SOL @ 98.00 (fee 0.098) -> net PnL = -2.198 USDT!
-    assert final_res.success is True
+    assert final_res.status is ExecutionStatus.ONE_LEG_UNWOUND
+    assert final_res.success is False
+    assert final_res.is_executed is True
     assert final_res.net_pnl_usdt == Decimal("-2.19800000")
     assert final_res.fees_total_usdt == Decimal("0.19800000")
 
@@ -265,6 +268,8 @@ async def test_engine_delayed_one_leg_unwind_and_sighup_reload(tmp_path: Path) -
     cfg["risk"]["enforce_wallet_transfer_checks"] = False
     cfg["simulation"]["latency_mode"] = "static"
     cfg["simulation"]["delayed_one_leg_unwind"] = True
+    cfg["simulation"]["rest_transient_5xx_bps"] = 0
+    cfg["simulation"]["rest_timeout_bps"] = 0
     cfg["simulation"]["top_of_book_liquidity_ratio"] = "0.50"
     cfg["simulation"]["order_type"] = "limit_ioc"
     cfg["simulation"]["ioc_slippage_bps"] = "0"
@@ -346,6 +351,8 @@ async def test_engine_delayed_one_leg_unwind_and_sighup_reload(tmp_path: Path) -
 
     # Only 1 combined trade persisted (overlapping order blocked while unwind was in flight)
     assert len(saved) == 1
-    assert saved[0].success is True
+    assert saved[0].status is ExecutionStatus.ONE_LEG_UNWOUND
+    assert saved[0].success is False
+    assert saved[0].is_executed is True
     # Adverse unwind at 98.50 produces loss worse than -1.50 USDT (vs synchronous 99.90 which would be ~ -0.30)
     assert saved[0].net_pnl_usdt < Decimal("-1.50")

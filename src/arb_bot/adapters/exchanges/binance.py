@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 import json
 import time
@@ -12,10 +13,11 @@ import websockets
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import WebSocketException
 
+from arb_bot.core.errors import ModelValidationError
 from arb_bot.core.interfaces import ExchangeFeed
-from arb_bot.core.models import OrderBookLevel, OrderBookSnapshot, Quote
+from arb_bot.core.models import ExchangeTelemetry, OrderBookLevel, OrderBookSnapshot, Quote
+from arb_bot.core.types import ZERO, ExchangeId
 
-ZERO = Decimal("0")
 SUPPORTED_STREAM_TYPES = frozenset({"bookTicker", "depth20"})
 
 
@@ -125,10 +127,10 @@ class BinanceFeed(ExchangeFeed):
         raw_levels: list[Any],
         *,
         descending: bool,
-    ) -> list[OrderBookLevel]:
+    ) -> tuple[OrderBookLevel, ...]:
         if not isinstance(raw_levels, (list, tuple)):
-            return []
-        parsed: list[OrderBookLevel] = []
+            return ()
+        agg: dict[Decimal, Decimal] = {}
         for level in raw_levels:
             if not isinstance(level, (list, tuple)) or len(level) < 2:
                 continue
@@ -140,12 +142,11 @@ class BinanceFeed(ExchangeFeed):
             if not price.is_finite() or not volume.is_finite():
                 continue
             if price > ZERO and volume > ZERO:
-                parsed.append((price, volume))
-        parsed.sort(key=lambda lvl: lvl[0], reverse=descending)
-        return parsed
+                agg[price] = agg.get(price, ZERO) + volume
+        return tuple(sorted(agg.items(), key=lambda lvl: lvl[0], reverse=descending))
 
     def parse_message(self, raw_message: str | bytes) -> Quote | None:
-        """Parse a Binance bookTicker or depth20 JSON payload into a normalized Quote."""
+        """Parse a Binance bookTicker or depth20 JSON payload into a validated Quote."""
         try:
             if isinstance(raw_message, bytes):
                 raw_message = raw_message.decode("utf-8")
@@ -179,19 +180,6 @@ class BinanceFeed(ExchangeFeed):
             if not bids or not asks:
                 return None
 
-            best_bid_price, best_bid_vol = bids[0]
-            best_ask_price, best_ask_vol = asks[0]
-            if best_bid_price >= best_ask_price:
-                logger.warning(
-                    "Crossed/locked Binance L2 orderbook rejected | symbol={} | bid={} >= ask={}",
-                    symbol,
-                    best_bid_price,
-                    best_ask_price,
-                )
-                self._last_orderbooks.pop(symbol, None)
-                self._last_quotes.pop(symbol, None)
-                return None
-
             has_server_ts = "E" in payload and payload["E"] is not None
             try:
                 timestamp_ms = (
@@ -203,22 +191,36 @@ class BinanceFeed(ExchangeFeed):
                 has_server_ts = False
                 timestamp_ms = time.time_ns() // 1_000_000
             self._last_quote_had_server_ts = has_server_ts
-            self._last_orderbooks[symbol] = OrderBookSnapshot(
-                exchange="binance",
-                symbol=symbol,
-                bids=bids,
-                asks=asks,
-                timestamp_ms=timestamp_ms,
-            )
-            return Quote(
-                exchange="binance",
-                symbol=symbol,
-                bid_price=best_bid_price,
-                bid_volume=best_bid_vol,
-                ask_price=best_ask_price,
-                ask_volume=best_ask_vol,
-                timestamp_ms=timestamp_ms,
-            )
+
+            try:
+                snapshot = OrderBookSnapshot(
+                    exchange=ExchangeId.BINANCE,
+                    symbol=symbol,
+                    bids=bids,
+                    asks=asks,
+                    timestamp_ms=timestamp_ms,
+                )
+                quote = Quote(
+                    exchange=ExchangeId.BINANCE,
+                    symbol=symbol,
+                    bid_price=bids[0][0],
+                    bid_volume=bids[0][1],
+                    ask_price=asks[0][0],
+                    ask_volume=asks[0][1],
+                    timestamp_ms=timestamp_ms,
+                )
+            except ModelValidationError as exc:
+                logger.warning(
+                    "Crossed/locked Binance L2 orderbook rejected | symbol={} | err={}",
+                    symbol,
+                    exc,
+                )
+                self._last_orderbooks.pop(symbol, None)
+                self._last_quotes.pop(symbol, None)
+                return None
+
+            self._last_orderbooks[symbol] = snapshot
+            return quote
 
         # Ignore subscription ack messages (e.g. {"result": null, "id": 1})
         if (
@@ -231,30 +233,6 @@ class BinanceFeed(ExchangeFeed):
             return None
 
         symbol = self.map_symbol(str(payload["s"]))
-        try:
-            bid_price = Decimal(str(payload["b"]))
-            bid_volume = Decimal(str(payload["B"]))
-            ask_price = Decimal(str(payload["a"]))
-            ask_volume = Decimal(str(payload["A"]))
-        except (KeyError, TypeError, ValueError, InvalidOperation):
-            return None
-        if not (
-            bid_price.is_finite()
-            and bid_volume.is_finite()
-            and ask_price.is_finite()
-            and ask_volume.is_finite()
-        ):
-            return None
-        if bid_price <= ZERO or ask_price <= ZERO or bid_price >= ask_price:
-            logger.warning(
-                "Invalid/crossed Binance BBO rejected | symbol={} | bid={} | ask={}",
-                symbol,
-                bid_price,
-                ask_price,
-            )
-            self._last_quotes.pop(symbol, None)
-            return None
-
         has_server_ts = "E" in payload and payload["E"] is not None
         try:
             timestamp_ms = (
@@ -265,33 +243,45 @@ class BinanceFeed(ExchangeFeed):
         except (TypeError, ValueError):
             has_server_ts = False
             timestamp_ms = time.time_ns() // 1_000_000
+
+        try:
+            quote = Quote(
+                exchange=ExchangeId.BINANCE,
+                symbol=symbol,
+                bid_price=str(payload["b"]),  # type: ignore[arg-type]
+                bid_volume=str(payload["B"]),  # type: ignore[arg-type]
+                ask_price=str(payload["a"]),  # type: ignore[arg-type]
+                ask_volume=str(payload["A"]),  # type: ignore[arg-type]
+                timestamp_ms=timestamp_ms,
+            )
+        except (ModelValidationError, KeyError, TypeError) as exc:
+            logger.warning(
+                "Invalid/crossed Binance BBO rejected | symbol={} | err={}",
+                symbol,
+                exc,
+            )
+            self._last_quotes.pop(symbol, None)
+            return None
+
         self._last_quote_had_server_ts = has_server_ts
 
         if self._enable_realtime_bbo and symbol in self._last_orderbooks:
             cached_book = self._last_orderbooks[symbol]
-            overlaid_bids: list[OrderBookLevel] = [(bid_price, bid_volume)] + [
-                lvl for lvl in cached_book.bids if lvl[0] < bid_price
-            ]
-            overlaid_asks: list[OrderBookLevel] = [(ask_price, ask_volume)] + [
-                lvl for lvl in cached_book.asks if lvl[0] > ask_price
-            ]
+            overlaid_bids = ((quote.bid_price, quote.bid_volume),) + tuple(
+                lvl for lvl in cached_book.bids if lvl[0] < quote.bid_price
+            )
+            overlaid_asks = ((quote.ask_price, quote.ask_volume),) + tuple(
+                lvl for lvl in cached_book.asks if lvl[0] > quote.ask_price
+            )
             self._last_orderbooks[symbol] = OrderBookSnapshot(
-                exchange="binance",
+                exchange=ExchangeId.BINANCE,
                 symbol=symbol,
                 bids=overlaid_bids,
                 asks=overlaid_asks,
                 timestamp_ms=timestamp_ms,
             )
 
-        return Quote(
-            exchange="binance",
-            symbol=symbol,
-            bid_price=bid_price,
-            bid_volume=bid_volume,
-            ask_price=ask_price,
-            ask_volume=ask_volume,
-            timestamp_ms=timestamp_ms,
-        )
+        return quote
 
     @property
     def is_healthy(self) -> bool:
@@ -318,13 +308,14 @@ class BinanceFeed(ExchangeFeed):
                 continue
             self._last_emitted_ms[symbol] = now_mono_ms
             if symbol in self._last_orderbooks:
-                self._last_orderbooks[symbol] = self._last_orderbooks[symbol].model_copy(
-                    update={"timestamp_ms": now_wall_ms}
+                self._last_orderbooks[symbol] = replace(
+                    self._last_orderbooks[symbol],
+                    timestamp_ms=now_wall_ms,
                 )
-            refreshed.append(last_quote.model_copy(update={"timestamp_ms": now_wall_ms}))
+            refreshed.append(replace(last_quote, timestamp_ms=now_wall_ms))
         return refreshed
 
-    def get_latency_metrics(self) -> dict[str, Any] | None:
+    def get_latency_metrics(self) -> ExchangeTelemetry | None:
         """Return latest measured WebSocket RTT / feed latency and health telemetry for Binance."""
         if (
             self._last_rtt_ms is None
@@ -334,19 +325,18 @@ class BinanceFeed(ExchangeFeed):
         ):
             return None
         updated_ms = self._latency_updated_ms or (time.time_ns() // 1_000_000)
-        return {
-            "exchange": "binance",
-            "network_rtt_ms": self._last_rtt_ms,
-            "feed_delay_ms": self._last_feed_delay_ms,
-            "healthy": self._healthy,
-            "unhealthy_reason": self._unhealthy_reason,
-            "updated_at_ms": updated_ms,
-        }
+        return ExchangeTelemetry(
+            exchange=ExchangeId.BINANCE,
+            network_rtt_ms=self._last_rtt_ms,
+            feed_delay_ms=self._last_feed_delay_ms,
+            healthy=self._healthy,
+            unhealthy_reason=self._unhealthy_reason,
+            updated_at_ms=updated_ms,
+        )
 
     async def _rtt_probe_loop(self, ws: ClientConnection) -> None:
         """Measure real Binance WebSocket RTT and trip circuit breaker on stall/high RTT."""
-        ping_fn = getattr(ws, "ping", None)
-        if not callable(ping_fn):
+        if not hasattr(ws, "ping") or not callable(ws.ping):
             return
         delay_s = 1
         while self._running:
@@ -356,7 +346,7 @@ class BinanceFeed(ExchangeFeed):
                 break
             try:
                 sent_mono_ms = time.monotonic_ns() // 1_000_000
-                pong_waiter = await ping_fn()
+                pong_waiter = await ws.ping()
                 if pong_waiter is not None:
                     await asyncio.wait_for(pong_waiter, timeout=self._rtt_probe_timeout_s)
                     rtt = (time.monotonic_ns() // 1_000_000) - sent_mono_ms
@@ -371,7 +361,7 @@ class BinanceFeed(ExchangeFeed):
                         )
                         try:
                             await asyncio.wait_for(ws.close(), timeout=5)
-                        except Exception:
+                        except (WebSocketException, OSError, TimeoutError):
                             pass
                         return
                     self._healthy = True
@@ -388,15 +378,15 @@ class BinanceFeed(ExchangeFeed):
                 )
                 try:
                     await ws.close()
-                except Exception:
+                except (WebSocketException, OSError, TimeoutError):
                     pass
                 return
-            except Exception as exc:
+            except (WebSocketException, OSError, RuntimeError) as exc:
                 self._mark_unhealthy(f"ws_probe_error({type(exc).__name__})")
                 logger.warning("Binance WebSocket RTT probe failed ({}); forcing reconnect", exc)
                 try:
                     await ws.close()
-                except Exception:
+                except (WebSocketException, OSError, TimeoutError):
                     pass
                 return
 
@@ -450,7 +440,7 @@ class BinanceFeed(ExchangeFeed):
                 await self._ping_task
             except asyncio.CancelledError:
                 pass
-            except Exception:
+            except (WebSocketException, OSError, TimeoutError, RuntimeError):
                 pass
             finally:
                 self._ping_task = None
@@ -458,7 +448,7 @@ class BinanceFeed(ExchangeFeed):
         if self._ws is not None:
             try:
                 await self._ws.close()
-            except Exception as exc:
+            except (WebSocketException, OSError, TimeoutError) as exc:
                 logger.warning("Error closing Binance WebSocket: {}", exc)
             finally:
                 self._ws = None
@@ -523,7 +513,7 @@ class BinanceFeed(ExchangeFeed):
                     self._last_rx_monotonic_ms = now_mono_ms
                     try:
                         quote = self.parse_message(raw_message)
-                    except Exception as exc:
+                    except (ValueError, KeyError, TypeError, InvalidOperation, ModelValidationError) as exc:
                         preview = repr(raw_message)[:256]
                         logger.warning(
                             "Failed to parse Binance message: {} | error={}",
@@ -546,11 +536,12 @@ class BinanceFeed(ExchangeFeed):
                                     )
                         if not self._healthy:
                             continue
-                        live_quote = quote.model_copy(update={"timestamp_ms": local_ts_ms})
+                        live_quote = replace(quote, timestamp_ms=local_ts_ms)
                         if live_quote.symbol in self._last_orderbooks:
-                            self._last_orderbooks[live_quote.symbol] = self._last_orderbooks[
-                                live_quote.symbol
-                            ].model_copy(update={"timestamp_ms": local_ts_ms})
+                            self._last_orderbooks[live_quote.symbol] = replace(
+                                self._last_orderbooks[live_quote.symbol],
+                                timestamp_ms=local_ts_ms,
+                            )
                         self._last_quotes[live_quote.symbol] = live_quote
                         self._last_emitted_ms[live_quote.symbol] = now_mono_ms
                         if live_quote.symbol not in self._seen_symbols:

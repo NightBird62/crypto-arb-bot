@@ -14,15 +14,10 @@ import uuid
 from loguru import logger
 
 from arb_bot.core.exchange_rules import ExchangeRulesRegistry
-
-ZERO = Decimal("0")
-
-
-def _to_exchange_symbol(pair: str) -> str:
-    return pair.replace("/", "").upper()
+from arb_bot.core.types import ExchangeId, OrderType, Side, to_exchange_symbol
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ExchangeRestLimitConfig:
     """Sliding-window REST order rate limit for an exchange."""
 
@@ -35,29 +30,29 @@ class RestRateLimiter:
 
     def __init__(
         self,
-        limits: Mapping[str, ExchangeRestLimitConfig] | None = None,
+        limits: Mapping[ExchangeId | str, ExchangeRestLimitConfig] | None = None,
         default_limit: ExchangeRestLimitConfig | None = None,
     ) -> None:
-        self._limits: dict[str, ExchangeRestLimitConfig] = {
-            ex.lower(): cfg for ex, cfg in (limits or {}).items()
+        self._limits: dict[ExchangeId, ExchangeRestLimitConfig] = {
+            ExchangeId.parse(ex): cfg for ex, cfg in (limits or {}).items()
         }
         self._default_limit = default_limit or ExchangeRestLimitConfig()
-        self._history: dict[str, deque[int]] = {}
+        self._history: dict[ExchangeId, deque[int]] = {}
 
     def reset(self) -> None:
         """Clear all recorded REST request timestamps."""
         self._history.clear()
 
-    def _prune(self, ex_key: str, now_ms: int, window_ms: int) -> deque[int]:
+    def _prune(self, ex_key: ExchangeId, now_ms: int, window_ms: int) -> deque[int]:
         bucket = self._history.setdefault(ex_key, deque())
         cutoff = now_ms - window_ms
         while bucket and bucket[0] <= cutoff:
             bucket.popleft()
         return bucket
 
-    def try_acquire(self, exchange: str, now_ms: int) -> tuple[bool, str | None]:
+    def try_acquire(self, exchange: ExchangeId | str, now_ms: int) -> tuple[bool, str | None]:
         """Attempt to consume one REST order slot for `exchange` at `now_ms`."""
-        ex_key = exchange.lower()
+        ex_key = ExchangeId.parse(exchange)
         cfg = self._limits.get(ex_key, self._default_limit)
         if cfg.max_orders <= 0:
             return False, f"REST order placement disabled on {ex_key} (max_orders=0)."
@@ -72,12 +67,12 @@ class RestRateLimiter:
         return True, None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SimulatedRestOrderAck:
     """Result of dry-run REST order validation and dispatch simulation."""
 
     accepted: bool
-    exchange: str
+    exchange: ExchangeId
     endpoint: str
     client_order_id: str
     payload: dict[str, str]
@@ -95,20 +90,15 @@ class SimulatedRestOrderClient:
         *,
         rules_registry: ExchangeRulesRegistry | None = None,
         rate_limiter: RestRateLimiter | None = None,
-        order_type: str = "limit_ioc",
+        order_type: OrderType | str = OrderType.LIMIT_IOC,
         transient_5xx_bps: int = 0,
         timeout_bps: int = 0,
         timeout_fill_prob_bps: int = 5_000,
         seed: int | None = None,
     ) -> None:
-        normalized_type = order_type.strip().lower()
-        if normalized_type not in {"market", "limit_ioc"}:
-            raise ValueError(
-                f"Unsupported REST order_type '{order_type}'; expected 'market' or 'limit_ioc'."
-            )
         self._rules = rules_registry
         self._rate_limiter = rate_limiter or RestRateLimiter()
-        self._order_type = normalized_type
+        self._order_type = OrderType.parse(order_type)
         self._transient_5xx_bps = self._validate_bps(transient_5xx_bps, "transient_5xx_bps")
         self._timeout_bps = self._validate_bps(timeout_bps, "timeout_bps")
         self._timeout_fill_prob_bps = self._validate_bps(
@@ -128,19 +118,14 @@ class SimulatedRestOrderClient:
     def update_parameters(
         self,
         *,
-        order_type: str | None = None,
+        order_type: OrderType | str | None = None,
         transient_5xx_bps: int | None = None,
         timeout_bps: int | None = None,
         timeout_fill_prob_bps: int | None = None,
     ) -> None:
         """Dynamically update REST fault-injection parameters during SIGHUP reload."""
         if order_type is not None:
-            norm = order_type.strip().lower()
-            if norm not in {"market", "limit_ioc"}:
-                raise ValueError(
-                    f"Unsupported REST order_type '{order_type}'; expected 'market' or 'limit_ioc'."
-                )
-            self._order_type = norm
+            self._order_type = OrderType.parse(order_type)
         if transient_5xx_bps is not None:
             self._transient_5xx_bps = self._validate_bps(transient_5xx_bps, "transient_5xx_bps")
         if timeout_bps is not None:
@@ -162,32 +147,33 @@ class SimulatedRestOrderClient:
         return self._rng.randint(1, 10_000) <= self._timeout_fill_prob_bps
 
     @property
-    def order_type(self) -> str:
-        """Configured REST order type ('market' or 'limit_ioc')."""
+    def order_type(self) -> OrderType:
+        """Configured REST order type (MARKET or LIMIT_IOC)."""
         return self._order_type
 
     @staticmethod
     def build_payload(
         *,
-        exchange: str,
+        exchange: ExchangeId | str,
         pair: str,
-        side: str,
+        side: Side | str,
         qty: Decimal,
         price: Decimal,
-        order_type: str,
+        order_type: OrderType | str,
         client_order_id: str,
     ) -> tuple[str, dict[str, str]]:
         """Build exchange-accurate dry-run REST endpoint and JSON parameters."""
-        ex_key = exchange.lower()
-        ex_symbol = _to_exchange_symbol(pair)
-        side_up = side.upper()
-        is_limit = order_type == "limit_ioc"
+        ex_key = ExchangeId.parse(exchange)
+        ex_symbol = to_exchange_symbol(pair)
+        parsed_side = Side.parse(side)
+        side_up = parsed_side.value.upper()
+        is_limit = OrderType.parse(order_type) is OrderType.LIMIT_IOC
 
-        if ex_key == "bybit":
+        if ex_key is ExchangeId.BYBIT:
             payload: dict[str, str] = {
                 "category": "spot",
                 "symbol": ex_symbol,
-                "side": "Buy" if side_up == "BUY" else "Sell",
+                "side": "Buy" if parsed_side is Side.BUY else "Sell",
                 "orderType": "Limit" if is_limit else "Market",
                 "qty": str(qty),
                 "orderLinkId": client_order_id,
@@ -199,7 +185,6 @@ class SimulatedRestOrderClient:
                 payload["marketUnit"] = "baseCoin"
             return "POST /v5/order/create", payload
 
-        # Default / Binance Spot REST v3
         payload = {
             "symbol": ex_symbol,
             "side": side_up,
@@ -215,17 +200,17 @@ class SimulatedRestOrderClient:
     def dispatch_shadow_order(
         self,
         *,
-        exchange: str,
+        exchange: ExchangeId | str,
         pair: str,
-        side: str,
+        side: Side | str,
         qty: Decimal,
         price: Decimal,
         now_ms: int,
-        order_type: str | None = None,
+        order_type: OrderType | str | None = None,
     ) -> SimulatedRestOrderAck:
         """Validate rate limits and symbol filters, then emit a Shadow Mode REST ack."""
-        ex_key = exchange.lower()
-        eff_type = (order_type or self._order_type).strip().lower()
+        ex_key = ExchangeId.parse(exchange)
+        eff_type = OrderType.parse(order_type) if order_type is not None else self._order_type
         client_id = f"shadow-{uuid.uuid4().hex[:20]}"
         endpoint, payload = self.build_payload(
             exchange=ex_key,

@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 import yaml
-from pydantic import ValidationError
 
+from arb_bot.core.errors import ModelValidationError
 from arb_bot.core.interfaces import (
     ExchangeFeed,
     ExecutionEngine,
@@ -20,6 +20,7 @@ from arb_bot.core.models import (
     Quote,
     TradeSignal,
 )
+from arb_bot.core.types import ExecutionStatus
 
 
 def test_quote_accepts_decimal_and_str_but_rejects_float() -> None:
@@ -36,7 +37,7 @@ def test_quote_accepts_decimal_and_str_but_rejects_float() -> None:
     assert isinstance(quote.bid_volume, Decimal)
     assert quote.bid_volume == Decimal("12.5")
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ModelValidationError):
         Quote(
             exchange="binance",
             symbol="SOL/USDT",
@@ -63,6 +64,7 @@ def test_trade_signal_and_execution_result_reject_float() -> None:
 
     result = ExecutionResult(
         signal_id="sig-001",
+        pair="ARB/USDT",
         buy_exchange="binance",
         sell_exchange="bybit",
         executed_buy_price=Decimal("1.0500"),
@@ -70,16 +72,17 @@ def test_trade_signal_and_execution_result_reject_float() -> None:
         volume=Decimal("47.61904762"),
         net_pnl_usdt=Decimal("0.0666"),
         fees_total_usdt=Decimal("0.1000"),
-        success=True,
+        status=ExecutionStatus.FULL_ARBITRAGE,
         error_message=None,
         timestamp_ms=1700000000150,
     )
     assert result.success is True
     assert result.error_message is None
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ModelValidationError):
         ExecutionResult(
             signal_id="sig-002",
+            pair="ARB/USDT",
             buy_exchange="binance",
             sell_exchange="bybit",
             executed_buy_price=Decimal("1.0500"),
@@ -87,7 +90,7 @@ def test_trade_signal_and_execution_result_reject_float() -> None:
             volume=Decimal("47.6"),
             net_pnl_usdt=0.0666,  # type: ignore[arg-type]
             fees_total_usdt=Decimal("0.1000"),
-            success=True,
+            status=ExecutionStatus.FULL_ARBITRAGE,
             error_message=None,
             timestamp_ms=1700000000150,
         )
@@ -103,7 +106,7 @@ def test_order_book_snapshot_levels() -> None:
     )
     assert snapshot.bids[1] == (Decimal("18.19"), Decimal("250.5"))
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ModelValidationError):
         OrderBookSnapshot(
             exchange="bybit",
             symbol="LINK/USDT",
@@ -122,10 +125,15 @@ async def test_port_interfaces_contract() -> None:
         def __init__(self) -> None:
             self.items: list[Quote] = []
 
-        async def publish_quote(self, quote: Quote) -> None:
+        async def publish_quote(
+            self,
+            quote: Quote,
+            *,
+            orderbook: OrderBookSnapshot | None = None,
+        ) -> None:
             self.items.append(quote)
 
-        async def subscribe_quotes(self) -> AsyncIterator[Quote]:
+        async def subscribe_quotes(self, start_id: str = "$") -> AsyncIterator[Quote]:
             for item in self.items:
                 yield item
 

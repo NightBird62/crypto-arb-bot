@@ -1,5 +1,6 @@
 """Tests for real-market fidelity: exchange rounding, suspended wallets, and Shadow REST dispatch."""
 
+from dataclasses import replace
 from decimal import Decimal
 import json
 from unittest.mock import AsyncMock
@@ -9,6 +10,11 @@ import pytest
 from arb_bot.adapters.bus.redis_bus import RedisBus
 from arb_bot.adapters.exchanges.rest_metadata import PublicExchangeRestClient
 from arb_bot.adapters.execution.paper_executor import PaperExecutor
+from arb_bot.adapters.execution.rest_simulator import (
+    ExchangeRestLimitConfig,
+    RestRateLimiter,
+    SimulatedRestOrderClient,
+)
 from arb_bot.core.exchange_rules import (
     CoinNetworkInfo,
     CoinTransferRules,
@@ -18,11 +24,7 @@ from arb_bot.core.exchange_rules import (
 from arb_bot.core.latency import ExchangeLatencyProfile, HybridLatencyModel
 from arb_bot.core.market_impact import RealOrderBookFillModel
 from arb_bot.core.models import OrderBookSnapshot, Quote, TradeSignal
-from arb_bot.core.rest_simulator import (
-    ExchangeRestLimitConfig,
-    RestRateLimiter,
-    SimulatedRestOrderClient,
-)
+from arb_bot.core.types import ExecutionStatus
 
 
 def _rune_signal(buy: str = "0.577", sell: str = "0.582", ts_ms: int = 1_730_000_000_000) -> TradeSignal:
@@ -32,7 +34,6 @@ def _rune_signal(buy: str = "0.577", sell: str = "0.582", ts_ms: int = 1_730_000
         sell_exchange="bybit",
         buy_price=Decimal(buy),
         sell_price=Decimal(sell),
-        spread_gross_pct=Decimal("0.8665"),
         spread_net_pct=Decimal("0.6665"),
         estimated_profit_usdt=Decimal("0.3332"),
         timestamp_ms=ts_ms,
@@ -139,13 +140,13 @@ def test_suspended_wallet_and_cross_exchange_network_matching() -> None:
     assert blocked.allowed is False
     assert "suspended" in (blocked.reason or "").lower()
 
-    ok_pair, reason = registry.is_pair_transferable(
+    pair_check = registry.is_pair_transferable(
         pair="RUNE/USDT",
         buy_exchange="binance",
         sell_exchange="bybit",
     )
-    assert ok_pair is False
-    assert reason is not None
+    assert pair_check.allowed is False
+    assert pair_check.reason is not None
 
     # Active USDT transfer matches ARBITRUM <-> ARBI and uses real withdrawFee 0.3 USDT
     registry.update_wallet_rules(
@@ -348,7 +349,9 @@ async def test_limit_ioc_miss_triggers_unwind_and_rest_rate_limiter() -> None:
         submitted_sell_price=Decimal("0.582"),
         now_ms=10_100,
     )
-    assert res.success is True
+    assert res.status is ExecutionStatus.ONE_LEG_UNWOUND
+    assert res.success is False
+    assert res.is_executed is True
     # Bought @ 0.577 and unwound @ 0.576 + fees -> loss!
     assert res.net_pnl_usdt < Decimal("0")
 
@@ -463,14 +466,14 @@ def test_fail_closed_unknown_wallets_and_arb_min_withdraw_pair_check() -> None:
     registry = ExchangeRulesRegistry(block_on_suspended_transfers=True)
 
     # Cold-start fail-closed when require_known_wallets=True and metadata hasn't arrived yet
-    ok_cold, reason_cold = registry.is_pair_transferable(
+    cold_check = registry.is_pair_transferable(
         pair="RUNE/USDT",
         buy_exchange="binance",
         sell_exchange="bybit",
         require_known_wallets=True,
     )
-    assert ok_cold is False
-    assert "not yet synced" in (reason_cold or "")
+    assert cold_check.allowed is False
+    assert "not yet synced" in (cold_check.reason or "")
 
     # ARB/USDT has min_withdraw=3.42 ARB (> default sample_base_amount=1): pair check must NOT false-block
     registry.update_wallet_rules(
@@ -530,14 +533,14 @@ def test_fail_closed_unknown_wallets_and_arb_min_withdraw_pair_check() -> None:
         )
     )
 
-    ok_arb, reason_arb = registry.is_pair_transferable(
+    arb_check = registry.is_pair_transferable(
         pair="ARB/USDT",
         buy_exchange="binance",
         sell_exchange="bybit",
         require_known_wallets=True,
     )
-    assert ok_arb is True
-    assert reason_arb is None
+    assert arb_check.allowed is True
+    assert arb_check.reason is None
 
     # Actual rebalance transfer below min_withdraw (2 ARB < 3.42 ARB) is still blocked with clear reason
     small_xfer = registry.check_transfer(
@@ -635,7 +638,7 @@ async def test_rebalance_fee_guard_prevents_negative_balance_and_l2_strategy_vwa
             timestamp_ms=now_ms,
         )
     )
-    assert strategy.evaluate(state, "RUNE/USDT") is None
+    assert strategy.evaluate(state, "RUNE/USDT", now_ms=now_ms) is None
 
     # Profitable L2 second ask level (0.5720) -> accepted with worst_ask_px = 0.5720
     state.update_orderbook(
@@ -647,7 +650,7 @@ async def test_rebalance_fee_guard_prevents_negative_balance_and_l2_strategy_vwa
             timestamp_ms=now_ms,
         )
     )
-    accepted = strategy.evaluate(state, "RUNE/USDT")
+    accepted = strategy.evaluate(state, "RUNE/USDT", now_ms=now_ms)
     assert accepted is not None
     assert accepted.buy_price == Decimal("0.572")
     assert accepted.sell_price == Decimal("0.5764")
@@ -698,7 +701,11 @@ async def test_sighup_reloads_config_and_blocks_suspended_pairs_without_db_spam(
     stop_ev = asyncio.Event()
 
     class ReloadBus(MessageBus):
-        async def publish_quote(self, quote: Quote) -> None:
+        supports_live_wallet_metadata = True
+
+        async def publish_quote(
+            self, quote: Quote, *, orderbook: OrderBookSnapshot | None = None
+        ) -> None:
             return None
 
         async def fetch_exchange_rules(self) -> list[SymbolTradingRules]:
@@ -712,7 +719,7 @@ async def test_sighup_reloads_config_and_blocks_suspended_pairs_without_db_spam(
         async def fetch_wallet_statuses(self) -> list[CoinTransferRules]:
             return wallets
 
-        async def subscribe_quotes(self):  # type: ignore[override]
+        async def subscribe_quotes(self, start_id: str = "$"):  # type: ignore[override]
             # Enable strict transfer checks on disk and trigger SIGHUP before RUNE quotes arrive
             cfg["risk"]["enforce_wallet_transfer_checks"] = True
             cfg_file.write_text(yaml.safe_dump(cfg), encoding="utf-8")
@@ -734,7 +741,7 @@ async def test_sighup_reloads_config_and_blocks_suspended_pairs_without_db_spam(
     await repo.initialize()
 
     class SigTermReloadBus(ReloadBus):
-        async def subscribe_quotes(self):  # type: ignore[override]
+        async def subscribe_quotes(self, start_id: str = "$"):  # type: ignore[override]
             cfg["risk"]["enforce_wallet_transfer_checks"] = True
             cfg_file.write_text(yaml.safe_dump(cfg), encoding="utf-8")
             os.kill(os.getpid(), sig_mod.SIGHUP)
@@ -842,7 +849,7 @@ def test_feeds_disable_fake_refresh_by_default_and_validate_orderbook_integrity(
     assert bybit_l2.parse_message(json.dumps({"op": "pong", "ret_msg": "pong"})) is None
     assert bybit_l2.is_healthy is False
     metrics = bybit_l2.get_latency_metrics()
-    assert metrics is not None and metrics["healthy"] is False
+    assert metrics is not None and metrics.healthy is False
 
 
 @pytest.mark.asyncio
@@ -869,14 +876,14 @@ async def test_circuit_breaker_liquidity_consumption_and_standing_leg_cooldown()
         timestamp_ms=0,
         rest_timestamp_ms=now_ms,
     )
-    ok_ws, reason_ws = latency.is_exchange_ready(
+    ws_ready = latency.is_exchange_ready(
         "binance",
         now_ms=now_ms,
         require_live_telemetry=True,
         max_rtt_ms=1500,
     )
-    assert ok_ws is False
-    assert "missing or stale" in (reason_ws or "")
+    assert ws_ready.ready is False
+    assert "missing or stale" in (ws_ready.reason or "")
 
     # 2. High WS RTT (> 1500ms) or explicit healthy=False blocks route
     latency.record_measurement(
@@ -885,14 +892,14 @@ async def test_circuit_breaker_liquidity_consumption_and_standing_leg_cooldown()
         timestamp_ms=now_ms,
         healthy=True,
     )
-    ok_rtt, reason_rtt = latency.is_exchange_ready(
+    rtt_ready = latency.is_exchange_ready(
         "binance",
         now_ms=now_ms,
         require_live_telemetry=True,
         max_rtt_ms=1500,
     )
-    assert ok_rtt is False
-    assert "exceeds limit" in (reason_rtt or "")
+    assert rtt_ready.ready is False
+    assert "exceeds limit" in (rtt_ready.reason or "")
 
     latency.record_measurement(
         "binance",
@@ -901,25 +908,25 @@ async def test_circuit_breaker_liquidity_consumption_and_standing_leg_cooldown()
         healthy=False,
         unhealthy_reason="ws_ping_timeout",
     )
-    ok_unhealthy, _ = latency.is_exchange_ready(
+    unhealthy_ready = latency.is_exchange_ready(
         "binance",
         now_ms=now_ms,
         require_live_telemetry=True,
         max_rtt_ms=1500,
     )
-    assert ok_unhealthy is False
+    assert unhealthy_ready.ready is False
 
     # 3. EWMA hysteresis keeps route blocked right after 5260ms spike; after clean reset
     #    healthy telemetry allows first trade, depletes local L2 liquidity, and
     #    standing-leg cooldown blocks farming frozen sell_price when only buy_price ticks!
     latency.record_measurement("binance", network_rtt_ms=280, timestamp_ms=now_ms, healthy=True)
-    ok_hysteresis, _ = latency.is_exchange_ready(
+    hysteresis_ready = latency.is_exchange_ready(
         "binance",
         now_ms=now_ms,
         require_live_telemetry=True,
         max_rtt_ms=1500,
     )
-    assert ok_hysteresis is False  # EWMA still > 1500ms immediately after 5260ms spike
+    assert hysteresis_ready.ready is False  # EWMA still > 1500ms immediately after 5260ms spike
 
     latency.reset()
     latency.record_measurement("binance", network_rtt_ms=280, timestamp_ms=now_ms, healthy=True)
@@ -981,6 +988,7 @@ async def test_circuit_breaker_liquidity_consumption_and_standing_leg_cooldown()
             latency_model=latency,
             require_live_feed_health=True,
             max_ws_rtt_ms=1500,
+            now_ms=now_ms,
         )
         res1 = await process_quote(
             Quote(
@@ -1002,6 +1010,7 @@ async def test_circuit_breaker_liquidity_consumption_and_standing_leg_cooldown()
             latency_model=latency,
             require_live_feed_health=True,
             max_ws_rtt_ms=1500,
+            now_ms=now_ms,
         )
         assert res1 is not None and res1.success is True
 
@@ -1012,7 +1021,7 @@ async def test_circuit_breaker_liquidity_consumption_and_standing_leg_cooldown()
 
         # Even if Binance book were re-emitted unchanged at 3.901 while Bybit ticked to 3.873,
         # standing-leg cooldown blocks repeating the same 3.901 sell leg within 30s!
-        state.update_orderbook(binance_book.model_copy(update={"timestamp_ms": now_ms + 1500}))
+        state.update_orderbook(replace(binance_book, timestamp_ms=now_ms + 1500))
         state.update_quote(
             Quote(
                 exchange="binance",
@@ -1054,14 +1063,14 @@ async def test_circuit_breaker_liquidity_consumption_and_standing_leg_cooldown()
             executor,
             repo,
             cooldown_tracker=cooldown,
-            orderbook=bybit_book.model_copy(
-                update={
-                    "asks": [(Decimal("3.873"), Decimal("20"))],
-                    "timestamp_ms": now_ms + 1500,
-                }
+            orderbook=replace(
+                bybit_book,
+                asks=((Decimal("3.873"), Decimal("20")),),
+                timestamp_ms=now_ms + 1500,
             ),
             latency_model=latency,
             require_live_feed_health=True,
             max_ws_rtt_ms=1500,
+            now_ms=now_ms + 1500,
         )
         assert res2 is None

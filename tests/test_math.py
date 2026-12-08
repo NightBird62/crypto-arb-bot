@@ -1,5 +1,6 @@
 """Math and Decimal precision tests for ArbitrageStrategy (Phase 3)."""
 
+from dataclasses import asdict
 from decimal import Decimal
 import time
 
@@ -151,7 +152,7 @@ def test_strategy_calculations_never_return_float(monkeypatch: pytest.MonkeyPatc
         )
     )
 
-    signal = strategy.evaluate(state, "SOL/USDT")
+    signal = strategy.evaluate(state, "SOL/USDT", now_ms=now_ms)
     assert isinstance(signal, TradeSignal)
 
     numeric_fields = (
@@ -165,7 +166,7 @@ def test_strategy_calculations_never_return_float(monkeypatch: pytest.MonkeyPatc
         assert not isinstance(field_value, float)
 
     # Ensure every dumped field has no float anywhere
-    for value in signal.model_dump().values():
+    for value in asdict(signal).values():
         assert not isinstance(value, float)
 
 

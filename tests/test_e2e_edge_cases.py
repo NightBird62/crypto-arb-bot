@@ -22,7 +22,8 @@ from arb_bot.core.exchange_rules import (
     SymbolTradingRules,
 )
 from arb_bot.core.interfaces import MessageBus
-from arb_bot.core.models import OrderBookSnapshot, Quote
+from arb_bot.core.models import ExchangeTelemetry, OrderBookSnapshot, Quote
+from arb_bot.core.types import ExchangeId
 from arb_bot.services.admin import print_profits, reset_program
 from arb_bot.services.engine import load_config, run_engine
 
@@ -78,41 +79,46 @@ async def test_whole_app_edge_cases_and_profitability_with_production_config(
     cfg["simulation"]["mtm_snapshot_interval_sec"] = 1
 
     class FullAppEdgeCaseBus(MessageBus):
+        supports_live_telemetry = True
+        supports_live_wallet_metadata = True
+
         def __init__(self) -> None:
             self.warmed_up = False
             self.ws_healthy = True
 
-        async def publish_quote(self, quote: Quote) -> None:
+        async def publish_quote(
+            self, quote: Quote, *, orderbook: OrderBookSnapshot | None = None
+        ) -> None:
             return None
 
-        async def subscribe_quotes(self) -> AsyncIterator[Quote]:
+        async def subscribe_quotes(self, start_id: str = "$") -> AsyncIterator[Quote]:
             return
             yield  # pragma: no cover
 
-        async def fetch_exchange_latencies(self) -> dict[str, dict[str, Any]]:
+        async def fetch_exchange_telemetries(self) -> dict[ExchangeId, ExchangeTelemetry]:
             ts = int(time.time() * 1000)
-            samples = [20, 22, 21, 24, 23] if self.warmed_up else [20, 22]
+            samples = (20, 22, 21, 24, 23) if self.warmed_up else (20, 22)
             return {
-                "binance": {
-                    "exchange": "binance",
-                    "network_rtt_ms": 20,
-                    "rest_rtt_ms": 22,
-                    "rest_rtt_samples": samples,
-                    "clock_offset_ms": 1200,  # +1.2s clock ahead
-                    "healthy": self.ws_healthy,
-                    "updated_at_ms": ts,
-                    "rest_updated_at_ms": ts,
-                },
-                "bybit": {
-                    "exchange": "bybit",
-                    "network_rtt_ms": 24,
-                    "rest_rtt_ms": 24,
-                    "rest_rtt_samples": samples,
-                    "clock_offset_ms": -900,  # -0.9s clock behind
-                    "healthy": self.ws_healthy,
-                    "updated_at_ms": ts,
-                    "rest_updated_at_ms": ts,
-                },
+                ExchangeId.BINANCE: ExchangeTelemetry(
+                    exchange=ExchangeId.BINANCE,
+                    network_rtt_ms=20,
+                    rest_rtt_ms=22,
+                    rest_rtt_samples=samples,
+                    clock_offset_ms=1200,  # +1.2s clock ahead
+                    healthy=self.ws_healthy,
+                    updated_at_ms=ts,
+                    rest_updated_at_ms=ts,
+                ),
+                ExchangeId.BYBIT: ExchangeTelemetry(
+                    exchange=ExchangeId.BYBIT,
+                    network_rtt_ms=24,
+                    rest_rtt_ms=24,
+                    rest_rtt_samples=samples,
+                    clock_offset_ms=-900,  # -0.9s clock behind
+                    healthy=self.ws_healthy,
+                    updated_at_ms=ts,
+                    rest_updated_at_ms=ts,
+                ),
             }
 
         async def fetch_exchange_rules(self) -> list[SymbolTradingRules]:

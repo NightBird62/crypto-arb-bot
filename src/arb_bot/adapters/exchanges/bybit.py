@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 import json
 import time
@@ -12,10 +13,11 @@ import websockets
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import WebSocketException
 
+from arb_bot.core.errors import ModelValidationError
 from arb_bot.core.interfaces import ExchangeFeed
-from arb_bot.core.models import OrderBookLevel, OrderBookSnapshot, Quote
+from arb_bot.core.models import ExchangeTelemetry, OrderBookLevel, OrderBookSnapshot, Quote
+from arb_bot.core.types import ZERO, ExchangeId
 
-ZERO = Decimal("0")
 SUPPORTED_TOPIC_TYPES = frozenset({"tickers", "orderbook.1", "orderbook.50"})
 MAX_L2_CACHE_LEVELS = 200
 
@@ -110,7 +112,7 @@ class BybitFeed(ExchangeFeed):
         self._unhealthy_reason = reason
         self._latency_updated_ms = time.time_ns() // 1_000_000
 
-    def get_latency_metrics(self) -> dict[str, Any] | None:
+    def get_latency_metrics(self) -> ExchangeTelemetry | None:
         """Return latest measured Bybit WebSocket RTT, feed latency, and health telemetry."""
         if (
             self._last_rtt_ms is None
@@ -120,14 +122,14 @@ class BybitFeed(ExchangeFeed):
         ):
             return None
         updated_ms = self._latency_updated_ms or (time.time_ns() // 1_000_000)
-        return {
-            "exchange": "bybit",
-            "network_rtt_ms": self._last_rtt_ms,
-            "feed_delay_ms": self._last_feed_delay_ms,
-            "healthy": self._healthy,
-            "unhealthy_reason": self._unhealthy_reason,
-            "updated_at_ms": updated_ms,
-        }
+        return ExchangeTelemetry(
+            exchange=ExchangeId.BYBIT,
+            network_rtt_ms=self._last_rtt_ms,
+            feed_delay_ms=self._last_feed_delay_ms,
+            healthy=self._healthy,
+            unhealthy_reason=self._unhealthy_reason,
+            updated_at_ms=updated_ms,
+        )
 
     async def _ping_loop(self, ws: ClientConnection) -> None:
         """Send periodic application-level ping and enforce strict pong deadline."""
@@ -144,14 +146,14 @@ class BybitFeed(ExchangeFeed):
                 await asyncio.wait_for(ws.send(ping_payload), timeout=self._ping_timeout_s)
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except (WebSocketException, OSError, TimeoutError, RuntimeError) as exc:
                 reason = f"ws_ping_send_error({type(exc).__name__})"
                 self._mark_unhealthy(reason)
                 self._force_reconnect_reason = reason
                 logger.warning("Bybit WebSocket ping send failed ({}); forcing reconnect", exc)
                 try:
                     await asyncio.wait_for(ws.close(), timeout=5)
-                except Exception:
+                except (WebSocketException, OSError, TimeoutError):
                     pass
                 return
             logger.debug("Sent Bybit WebSocket ping")
@@ -169,7 +171,7 @@ class BybitFeed(ExchangeFeed):
                     )
                     try:
                         await ws.close()
-                    except Exception:
+                    except (WebSocketException, OSError, TimeoutError):
                         pass
                     return
                 await asyncio.sleep(0.1)
@@ -290,7 +292,6 @@ class BybitFeed(ExchangeFeed):
         if not isinstance(payload, dict):
             return None
 
-        # Handle control / subscription frames
         op = payload.get("op")
         if op == "subscribe":
             if payload.get("success") is False:
@@ -373,20 +374,46 @@ class BybitFeed(ExchangeFeed):
                 if not l2_book["bids"] or not l2_book["asks"]:
                     return None
 
-            sorted_bids: list[OrderBookLevel] = sorted(
-                l2_book["bids"].items(),
-                key=lambda lvl: lvl[0],
-                reverse=True,
-            )[:50]
-            sorted_asks: list[OrderBookLevel] = sorted(
-                l2_book["asks"].items(),
-                key=lambda lvl: lvl[0],
-            )[:50]
+            sorted_bids: tuple[OrderBookLevel, ...] = tuple(
+                sorted(l2_book["bids"].items(), key=lambda lvl: lvl[0], reverse=True)[:50]
+            )
+            sorted_asks: tuple[OrderBookLevel, ...] = tuple(
+                sorted(l2_book["asks"].items(), key=lambda lvl: lvl[0])[:50]
+            )
             if len(l2_book["bids"]) > MAX_L2_CACHE_LEVELS:
                 l2_book["bids"] = dict(sorted_bids)
             if len(l2_book["asks"]) > MAX_L2_CACHE_LEVELS:
                 l2_book["asks"] = dict(sorted_asks)
-            if sorted_bids[0][0] >= sorted_asks[0][0]:
+
+            has_server_ts = "ts" in payload and payload["ts"] is not None
+            try:
+                timestamp_ms = (
+                    int(payload["ts"])
+                    if has_server_ts
+                    else time.time_ns() // 1_000_000
+                )
+            except (TypeError, ValueError):
+                has_server_ts = False
+                timestamp_ms = time.time_ns() // 1_000_000
+
+            try:
+                snapshot = OrderBookSnapshot(
+                    exchange=ExchangeId.BYBIT,
+                    symbol=symbol,
+                    bids=sorted_bids,
+                    asks=sorted_asks,
+                    timestamp_ms=timestamp_ms,
+                )
+                quote = Quote(
+                    exchange=ExchangeId.BYBIT,
+                    symbol=symbol,
+                    bid_price=sorted_bids[0][0],
+                    bid_volume=sorted_bids[0][1],
+                    ask_price=sorted_asks[0][0],
+                    ask_volume=sorted_asks[0][1],
+                    timestamp_ms=timestamp_ms,
+                )
+            except ModelValidationError:
                 reason = (
                     f"crossed_l2_book({symbol}:{sorted_bids[0][0]}>={sorted_asks[0][0]})"
                 )
@@ -404,36 +431,11 @@ class BybitFeed(ExchangeFeed):
                 self._force_reconnect_reason = reason
                 return None
 
+            self._last_quote_had_server_ts = has_server_ts
             state["bid"] = sorted_bids[0]
             state["ask"] = sorted_asks[0]
-
-            has_server_ts = "ts" in payload and payload["ts"] is not None
-            try:
-                timestamp_ms = (
-                    int(payload["ts"])
-                    if has_server_ts
-                    else time.time_ns() // 1_000_000
-                )
-            except (TypeError, ValueError):
-                has_server_ts = False
-                timestamp_ms = time.time_ns() // 1_000_000
-            self._last_quote_had_server_ts = has_server_ts
-            self._last_orderbooks[symbol] = OrderBookSnapshot(
-                exchange="bybit",
-                symbol=symbol,
-                bids=sorted_bids,
-                asks=sorted_asks,
-                timestamp_ms=timestamp_ms,
-            )
-            return Quote(
-                exchange="bybit",
-                symbol=symbol,
-                bid_price=sorted_bids[0][0],
-                bid_volume=sorted_bids[0][1],
-                ask_price=sorted_asks[0][0],
-                ask_volume=sorted_asks[0][1],
-                timestamp_ms=timestamp_ms,
-            )
+            self._last_orderbooks[symbol] = snapshot
+            return quote
 
         if topic.startswith("tickers."):
             updated = self._apply_ticker_snapshot(state, data)
@@ -463,17 +465,6 @@ class BybitFeed(ExchangeFeed):
 
         bid_price, bid_volume = state["bid"]
         ask_price, ask_volume = state["ask"]
-        if bid_price <= ZERO or ask_price <= ZERO or bid_price >= ask_price:
-            logger.warning(
-                "Crossed/invalid Bybit BBO rejected | symbol={} | bid={} | ask={}",
-                symbol,
-                bid_price,
-                ask_price,
-            )
-            state.clear()
-            self._has_snapshot.discard(raw_symbol)
-            self._last_seq_u.pop(raw_symbol, None)
-            return None
         has_server_ts = "ts" in payload and payload["ts"] is not None
         try:
             timestamp_ms = (
@@ -484,17 +475,30 @@ class BybitFeed(ExchangeFeed):
         except (TypeError, ValueError):
             has_server_ts = False
             timestamp_ms = time.time_ns() // 1_000_000
-        self._last_quote_had_server_ts = has_server_ts
 
-        return Quote(
-            exchange="bybit",
-            symbol=symbol,
-            bid_price=bid_price,
-            bid_volume=bid_volume,
-            ask_price=ask_price,
-            ask_volume=ask_volume,
-            timestamp_ms=timestamp_ms,
-        )
+        try:
+            quote = Quote(
+                exchange=ExchangeId.BYBIT,
+                symbol=symbol,
+                bid_price=bid_price,
+                bid_volume=bid_volume,
+                ask_price=ask_price,
+                ask_volume=ask_volume,
+                timestamp_ms=timestamp_ms,
+            )
+        except ModelValidationError as exc:
+            logger.warning(
+                "Crossed/invalid Bybit BBO rejected | symbol={} | err={}",
+                symbol,
+                exc,
+            )
+            state.clear()
+            self._has_snapshot.discard(raw_symbol)
+            self._last_seq_u.pop(raw_symbol, None)
+            return None
+
+        self._last_quote_had_server_ts = has_server_ts
+        return quote
 
     def _build_refresh_quotes(self, now_mono_ms: int) -> list[Quote]:
         """Re-emit standing BBO quotes only when explicitly configured and feed is healthy."""
@@ -519,20 +523,24 @@ class BybitFeed(ExchangeFeed):
             ask_price, ask_volume = state["ask"]
             self._last_emitted_ms[symbol] = now_mono_ms
             if symbol in self._last_orderbooks:
-                self._last_orderbooks[symbol] = self._last_orderbooks[symbol].model_copy(
-                    update={"timestamp_ms": now_wall_ms}
-                )
-            refreshed.append(
-                Quote(
-                    exchange="bybit",
-                    symbol=symbol,
-                    bid_price=bid_price,
-                    bid_volume=bid_volume,
-                    ask_price=ask_price,
-                    ask_volume=ask_volume,
+                self._last_orderbooks[symbol] = replace(
+                    self._last_orderbooks[symbol],
                     timestamp_ms=now_wall_ms,
                 )
-            )
+            try:
+                refreshed.append(
+                    Quote(
+                        exchange=ExchangeId.BYBIT,
+                        symbol=symbol,
+                        bid_price=bid_price,
+                        bid_volume=bid_volume,
+                        ask_price=ask_price,
+                        ask_volume=ask_volume,
+                        timestamp_ms=now_wall_ms,
+                    )
+                )
+            except ModelValidationError:
+                continue
         return refreshed
 
     async def connect(self) -> None:
@@ -583,7 +591,7 @@ class BybitFeed(ExchangeFeed):
                 await self._ping_task
             except asyncio.CancelledError:
                 pass
-            except Exception as exc:
+            except (WebSocketException, OSError, TimeoutError, RuntimeError) as exc:
                 logger.debug("Bybit ping task ended with error: {}", exc)
             finally:
                 self._ping_task = None
@@ -591,7 +599,7 @@ class BybitFeed(ExchangeFeed):
         if self._ws is not None:
             try:
                 await self._ws.close()
-            except Exception as exc:
+            except (WebSocketException, OSError, TimeoutError) as exc:
                 logger.warning("Error closing Bybit WebSocket: {}", exc)
             finally:
                 self._ws = None
@@ -660,7 +668,7 @@ class BybitFeed(ExchangeFeed):
 
                     try:
                         quote = self.parse_message(raw_message)
-                    except Exception as exc:
+                    except (ValueError, KeyError, TypeError, InvalidOperation, ModelValidationError) as exc:
                         preview = repr(raw_message)[:256]
                         logger.warning(
                             "Failed to parse Bybit message: {} | error={}",
@@ -689,11 +697,12 @@ class BybitFeed(ExchangeFeed):
                                     )
                         if not self._healthy:
                             continue
-                        live_quote = quote.model_copy(update={"timestamp_ms": local_ts_ms})
+                        live_quote = replace(quote, timestamp_ms=local_ts_ms)
                         if live_quote.symbol in self._last_orderbooks:
-                            self._last_orderbooks[live_quote.symbol] = self._last_orderbooks[
-                                live_quote.symbol
-                            ].model_copy(update={"timestamp_ms": local_ts_ms})
+                            self._last_orderbooks[live_quote.symbol] = replace(
+                                self._last_orderbooks[live_quote.symbol],
+                                timestamp_ms=local_ts_ms,
+                            )
                         self._last_emitted_ms[live_quote.symbol] = now_mono_ms
                         if live_quote.symbol not in self._seen_symbols:
                             self._seen_symbols.add(live_quote.symbol)

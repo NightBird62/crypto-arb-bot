@@ -1,21 +1,19 @@
 """Non-blocking event-driven execution scheduler for realistic latency simulation."""
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from decimal import Decimal
-import time
-from typing import Any
-import uuid
 
+from arb_bot.core.errors import LatencyWarmupError
 from arb_bot.core.latency import LatencyModel
 from arb_bot.core.market_state import MarketState
 from arb_bot.core.models import OrderBookSnapshot, Quote, TradeSignal
+from arb_bot.core.portfolio import DeferredUnwindContext
+from arb_bot.core.strategy import ArbitrageStrategy
+from arb_bot.core.types import HUNDRED, ZERO, ExchangeId, LatencyLeg, Side
 
-ZERO = Decimal("0")
-HUNDRED = Decimal("100")
 
-
-@dataclass
+@dataclass(slots=True)
 class PendingArbitrageOrder:
     """In-flight arbitrage order awaiting independent leg arrival timestamps."""
 
@@ -37,7 +35,7 @@ class PendingArbitrageOrder:
         return max(self.buy_arrival_ms, self.sell_arrival_ms)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SettledArbitrageOrder:
     """In-flight order whose legs have both reached their respective exchanges."""
 
@@ -56,14 +54,14 @@ class SettledArbitrageOrder:
     sell_arrival_ms: int = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class PendingUnwindOrder:
     """In-flight delayed one-leg market unwind awaiting exchange flight + response latency."""
 
     order_id: str
     pair: str
-    exchange: str
-    side: str
+    exchange: ExchangeId
+    side: Side
     volume: Decimal
     original_signal: TradeSignal
     scheduled_at_ms: int
@@ -72,17 +70,17 @@ class PendingUnwindOrder:
     unwind_arrival_ms: int
     buy_latency_ms: int
     sell_latency_ms: int
-    context: Any = None
+    context: DeferredUnwindContext
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SettledUnwindOrder:
     """Delayed one-leg unwind whose arrival timestamp has elapsed with fresh book snapshot."""
 
     order_id: str
     pair: str
-    exchange: str
-    side: str
+    exchange: ExchangeId
+    side: Side
     volume: Decimal
     original_signal: TradeSignal
     scheduled_at_ms: int
@@ -93,8 +91,8 @@ class SettledUnwindOrder:
     buy_latency_ms: int
     sell_latency_ms: int
     unwind_quote: Quote | None
-    unwind_book: OrderBookSnapshot | None = None
-    context: Any = None
+    unwind_book: OrderBookSnapshot | None
+    context: DeferredUnwindContext
 
 
 class ExecutionScheduler:
@@ -106,25 +104,64 @@ class ExecutionScheduler:
         *,
         max_pending_orders: int = 32,
         default_taker_fee: Decimal = ZERO,
-        taker_fees: Mapping[str, Decimal] | None = None,
+        taker_fees: Mapping[ExchangeId | str, Decimal] | None = None,
         trade_size_usdt: Decimal = Decimal("50.0"),
         market_state: MarketState | None = None,
+        slippage_buffer_bps: Decimal = ZERO,
+        id_generator: Callable[[str], str] | None = None,
     ) -> None:
         if max_pending_orders <= 0:
             raise ValueError("max_pending_orders must be strictly positive.")
+        if slippage_buffer_bps < ZERO:
+            raise ValueError("slippage_buffer_bps must be non-negative.")
         self._latency_model = latency_model
         self._max_pending_orders = max_pending_orders
         self._default_taker_fee = default_taker_fee
-        self._taker_fees: dict[str, Decimal] = {
-            ex.lower(): fee for ex, fee in (taker_fees or {}).items()
+        self._taker_fees: dict[ExchangeId, Decimal] = {
+            ExchangeId.parse(ex): fee for ex, fee in (taker_fees or {}).items()
         }
         self._trade_size_usdt = trade_size_usdt
         self._market_state = market_state
+        self._slippage_buffer_bps = slippage_buffer_bps
+        self._id_generator = id_generator
+        self._order_seq = 0
         self._pending: list[PendingArbitrageOrder] = []
         self._pending_unwinds: list[PendingUnwindOrder] = []
 
-    def _get_taker_fee(self, exchange: str) -> Decimal:
-        return self._taker_fees.get(exchange.lower(), self._default_taker_fee)
+    def _next_order_id(self, pair: str) -> str:
+        if self._id_generator is not None:
+            return self._id_generator(pair)
+        self._order_seq += 1
+        return f"{pair}:{self._order_seq:08d}"
+
+    def update_parameters(
+        self,
+        *,
+        trade_size_usdt: Decimal | None = None,
+        default_taker_fee: Decimal | None = None,
+        taker_fees: Mapping[ExchangeId | str, Decimal] | None = None,
+        slippage_buffer_bps: Decimal | None = None,
+    ) -> None:
+        """Dynamically update scheduler fee and sizing parameters during config reload."""
+        if trade_size_usdt is not None:
+            if trade_size_usdt <= ZERO:
+                raise ValueError("trade_size_usdt must be strictly positive.")
+            self._trade_size_usdt = trade_size_usdt
+        if default_taker_fee is not None:
+            if default_taker_fee < ZERO:
+                raise ValueError("default_taker_fee must be non-negative.")
+            self._default_taker_fee = default_taker_fee
+        if taker_fees is not None:
+            self._taker_fees = {
+                ExchangeId.parse(ex): fee for ex, fee in taker_fees.items()
+            }
+        if slippage_buffer_bps is not None:
+            if slippage_buffer_bps < ZERO:
+                raise ValueError("slippage_buffer_bps must be non-negative.")
+            self._slippage_buffer_bps = slippage_buffer_bps
+
+    def _get_taker_fee(self, exchange: ExchangeId) -> Decimal:
+        return self._taker_fees.get(exchange, self._default_taker_fee)
 
     @property
     def pending_count(self) -> int:
@@ -160,7 +197,7 @@ class ExecutionScheduler:
     def submit(
         self,
         signal: TradeSignal,
-        now_ms: int | None = None,
+        now_ms: int,
         *,
         market_state: MarketState | None = None,
     ) -> PendingArbitrageOrder | None:
@@ -168,34 +205,33 @@ class ExecutionScheduler:
         if len(self._pending) >= self._max_pending_orders:
             return None
 
-        ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
         state = market_state if market_state is not None else self._market_state
         update_rate = (
-            state.get_l2_update_rate(signal.pair, now_ms=ts_ms)
+            state.get_l2_update_rate(signal.pair, now_ms=now_ms)
             if state is not None
             else None
         )
         buy_latency_ms = self._latency_model.sample_leg_latency_ms(
             signal.buy_exchange,
-            leg="order",
-            now_ms=ts_ms,
+            leg=LatencyLeg.ORDER,
+            now_ms=now_ms,
             update_rate=update_rate,
         )
         sell_latency_ms = self._latency_model.sample_leg_latency_ms(
             signal.sell_exchange,
-            leg="order",
-            now_ms=ts_ms,
+            leg=LatencyLeg.ORDER,
+            now_ms=now_ms,
             update_rate=update_rate,
         )
 
         order = PendingArbitrageOrder(
-            order_id=f"{signal.pair}:{uuid.uuid4().hex}",
+            order_id=self._next_order_id(signal.pair),
             signal=signal,
-            submitted_at_ms=ts_ms,
+            submitted_at_ms=now_ms,
             buy_latency_ms=buy_latency_ms,
             sell_latency_ms=sell_latency_ms,
-            buy_arrival_ms=ts_ms + buy_latency_ms,
-            sell_arrival_ms=ts_ms + sell_latency_ms,
+            buy_arrival_ms=now_ms + buy_latency_ms,
+            sell_arrival_ms=now_ms + sell_latency_ms,
         )
         self._pending.append(order)
         return order
@@ -261,20 +297,29 @@ class ExecutionScheduler:
                     else order.signal.sell_price
                 )
             )
+            buy_fee_rate = self._get_taker_fee(order.signal.buy_exchange)
+            sell_fee_rate = self._get_taker_fee(order.signal.sell_exchange)
             gross_spread = (sell_price - buy_price) / buy_price
-            fee_sum = (
-                self._get_taker_fee(order.signal.buy_exchange)
-                + self._get_taker_fee(order.signal.sell_exchange)
-            )
-            net_spread = gross_spread - fee_sum
-            effective_signal = order.signal.model_copy(
-                update={
-                    "buy_price": buy_price,
-                    "sell_price": sell_price,
-                    "spread_net_pct": net_spread * HUNDRED,
-                    "estimated_profit_usdt": self._trade_size_usdt * net_spread,
-                    "timestamp_ms": now_ms,
-                }
+            net_spread = gross_spread - (buy_fee_rate + sell_fee_rate)
+            if buy_price > ZERO and sell_price > ZERO:
+                volume = self._trade_size_usdt / buy_price
+                _, _, estimated_profit_usdt = ArbitrageStrategy.calculate_expected_net_pnl(
+                    buy_price=buy_price,
+                    sell_price=sell_price,
+                    volume=volume,
+                    buy_fee_rate=buy_fee_rate,
+                    sell_fee_rate=sell_fee_rate,
+                    slippage_buffer_bps=self._slippage_buffer_bps,
+                )
+            else:
+                estimated_profit_usdt = self._trade_size_usdt * net_spread
+            effective_signal = replace(
+                order.signal,
+                buy_price=buy_price,
+                sell_price=sell_price,
+                spread_net_pct=net_spread * HUNDRED,
+                estimated_profit_usdt=estimated_profit_usdt,
+                timestamp_ms=now_ms,
             )
             settled.append(
                 SettledArbitrageOrder(
@@ -302,29 +347,30 @@ class ExecutionScheduler:
         *,
         order_id: str,
         pair: str,
-        exchange: str,
-        side: str,
+        exchange: ExchangeId | str,
+        side: Side | str,
         volume: Decimal,
         original_signal: TradeSignal,
         buy_arrival_ms: int,
         sell_arrival_ms: int,
         buy_latency_ms: int,
         sell_latency_ms: int,
-        context: Any = None,
-        now_ms: int | None = None,
+        context: DeferredUnwindContext,
+        now_ms: int,
         market_state: MarketState | None = None,
     ) -> PendingUnwindOrder:
         """Schedule a non-blocking delayed one-leg market unwind on `exchange`."""
-        ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+        ex_id = ExchangeId.parse(exchange)
+        parsed_side = Side.parse(side)
         state = market_state if market_state is not None else self._market_state
         update_rate = (
-            state.get_l2_update_rate(pair, now_ms=ts_ms)
+            state.get_l2_update_rate(pair, now_ms=now_ms)
             if state is not None
             else None
         )
         snap = self._latency_model.get_snapshot(
-            exchange,
-            now_ms=ts_ms,
+            ex_id,
+            now_ms=now_ms,
             update_rate=update_rate,
         )
         effective_rtt = (
@@ -335,12 +381,12 @@ class ExecutionScheduler:
         response_half_rtt_ms = effective_rtt // 2
         try:
             new_leg_latency_ms = self._latency_model.sample_leg_latency_ms(
-                exchange,
-                leg="order",
-                now_ms=ts_ms,
+                ex_id,
+                leg=LatencyLeg.ORDER,
+                now_ms=now_ms,
                 update_rate=update_rate,
             )
-        except RuntimeError:
+        except LatencyWarmupError:
             new_leg_latency_ms = (effective_rtt // 2) + snap.order_processing_ms
 
         base_ready_ms = max(buy_arrival_ms, sell_arrival_ms)
@@ -348,11 +394,11 @@ class ExecutionScheduler:
         pending_unwind = PendingUnwindOrder(
             order_id=order_id,
             pair=pair,
-            exchange=exchange,
-            side=side,
+            exchange=ex_id,
+            side=parsed_side,
             volume=volume,
             original_signal=original_signal,
-            scheduled_at_ms=ts_ms,
+            scheduled_at_ms=now_ms,
             response_half_rtt_ms=response_half_rtt_ms,
             unwind_leg_latency_ms=new_leg_latency_ms,
             unwind_arrival_ms=unwind_arrival_ms,
