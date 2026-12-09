@@ -1,10 +1,10 @@
 """Unit tests verifying static-audit resilience, memory bounds, and cross-platform fixes."""
 
 import asyncio
-from collections.abc import AsyncIterator
-from decimal import Decimal
 import json
 import signal
+from collections.abc import AsyncIterator
+from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -12,7 +12,7 @@ import pytest
 
 from arb_bot.adapters.bus.redis_bus import RedisBus
 from arb_bot.adapters.exchanges.binance import BinanceFeed
-from arb_bot.adapters.exchanges.bybit import BybitFeed, MAX_L2_CACHE_LEVELS
+from arb_bot.adapters.exchanges.bybit import MAX_L2_CACHE_LEVELS, BybitFeed
 from arb_bot.core.interfaces import ExchangeFeed
 from arb_bot.core.market_state import MAX_L2_UPDATE_WINDOW_SAMPLES, MarketState
 from arb_bot.core.models import OrderBookSnapshot, Quote

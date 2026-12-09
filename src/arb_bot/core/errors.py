@@ -20,6 +20,14 @@ class LatencyWarmupError(DomainError):
     """Raised when live latency sampling is requested before warm-up completes."""
 
 
+class BusError(DomainError):
+    """Raised when the message bus transport fails."""
+
+
+class RepositoryError(DomainError):
+    """Raised when the trade persistence repository fails."""
+
+
 class RiskRejectionCode(StrEnum):
     """Typed rejection reasons emitted by RiskManager.check."""
 
@@ -70,8 +78,6 @@ class TransferBlockCode(StrEnum):
     BELOW_MIN_WITHDRAW = "below_min_withdraw"
     NO_COMMON_NETWORK = "no_common_network"
     INVALID_PAIR = "invalid_pair"
-    INSUFFICIENT_TOTAL_BALANCE = "insufficient_total_balance"
-    TRANSFER_IN_TRANSIT = "transfer_in_transit"
 
 
 class ExchangeReadinessCode(StrEnum):

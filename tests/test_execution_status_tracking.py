@@ -1,11 +1,11 @@
 """Comprehensive tests for explicit ExecutionStatus classification, SQLite migration, and CLI reports."""
 
 import asyncio
+import sqlite3
+import time
 from collections.abc import AsyncIterator
 from decimal import Decimal
 from pathlib import Path
-import sqlite3
-import time
 
 import pytest
 
@@ -20,8 +20,9 @@ from arb_bot.core.errors import ExecutionErrorCode
 from arb_bot.core.interfaces import MessageBus
 from arb_bot.core.market_impact import RealOrderBookFillModel
 from arb_bot.core.models import ExecutionResult, OrderBookSnapshot, Quote, TradeSignal
-from arb_bot.core.types import ExchangeId, ExecutionStatus
-from arb_bot.services.admin import main as admin_main, print_profits, print_trades
+from arb_bot.core.types import ExecutionStatus
+from arb_bot.services.admin import main as admin_main
+from arb_bot.services.admin import print_profits, print_trades
 from arb_bot.services.engine import load_config, run_engine
 
 
@@ -269,7 +270,20 @@ async def test_sqlite_legacy_schema_migration_and_status_aggregation(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             [
-                ("SOL/USDT:1", 1000, "SOL/USDT", "binance", "bybit", "100.00", "100.50", "0.5", "0.15", "0.10", 1, None),
+                (
+                    "SOL/USDT:1",
+                    1000,
+                    "SOL/USDT",
+                    "binance",
+                    "bybit",
+                    "100.00",
+                    "100.50",
+                    "0.5",
+                    "0.15",
+                    "0.10",
+                    1,
+                    None,
+                ),
                 (
                     "RUNE/USDT:2",
                     2000,
@@ -284,7 +298,20 @@ async def test_sqlite_legacy_schema_migration_and_status_aggregation(
                     1,
                     "One-leg market unwind (sell 50 @ 0.99)",
                 ),
-                ("ARB/USDT:3", 3000, "ARB/USDT", "binance", "bybit", "1.00", "1.01", "0", "0", "0", 0, "Insufficient USDT"),
+                (
+                    "ARB/USDT:3",
+                    3000,
+                    "ARB/USDT",
+                    "binance",
+                    "bybit",
+                    "1.00",
+                    "1.01",
+                    "0",
+                    "0",
+                    "0",
+                    0,
+                    "Insufficient USDT",
+                ),
             ],
         )
         conn.commit()

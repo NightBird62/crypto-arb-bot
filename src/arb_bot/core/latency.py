@@ -1,11 +1,11 @@
 """Latency models and live-plus-synthetic telemetry abstractions (no float, no time, no sleep)."""
 
+import random
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
-import random
+from decimal import ROUND_HALF_UP, Decimal
 
 from arb_bot.core.errors import (
     ExchangeReadinessCode,
@@ -81,14 +81,16 @@ class ExchangeLatencySnapshot:
     unhealthy_reason: str | None = None
 
     @property
+    def effective_rtt_ms(self) -> int:
+        """Return measured REST RTT if available, otherwise WebSocket/profile network RTT."""
+        if self.has_measured_rest_rtt and self.rest_rtt_ms is not None:
+            return self.rest_rtt_ms
+        return self.network_rtt_ms
+
+    @property
     def expected_order_latency_ms(self) -> int:
         """Expected one-way order arrival latency: RTT/2 + order processing + half jitter."""
-        effective_rtt = (
-            self.rest_rtt_ms
-            if self.has_measured_rest_rtt and self.rest_rtt_ms is not None
-            else self.network_rtt_ms
-        )
-        return (effective_rtt // 2) + self.order_processing_ms + (self.jitter_ms // 2)
+        return (self.effective_rtt_ms // 2) + self.order_processing_ms + (self.jitter_ms // 2)
 
 
 class LatencyModel(ABC):
@@ -112,7 +114,23 @@ class LatencyModel(ABC):
 
     def record_telemetry(self, telemetry: ExchangeTelemetry, *, now_ms: int | None = None) -> None:
         """Ingest a typed ExchangeTelemetry frame."""
-        ts_ms = telemetry.updated_at_ms if telemetry.updated_at_ms > 0 else (now_ms or 0)
+        has_ws_payload = (
+            telemetry.updated_at_ms > 0
+            or telemetry.network_rtt_ms is not None
+            or telemetry.feed_delay_ms is not None
+            or telemetry.unhealthy_reason is not None
+            or not telemetry.healthy
+        )
+        ts_ms = (
+            telemetry.updated_at_ms
+            if telemetry.updated_at_ms > 0
+            else ((now_ms or 0) if has_ws_payload else 0)
+        )
+        rest_ts_ms = (
+            telemetry.rest_updated_at_ms
+            if telemetry.rest_updated_at_ms is not None
+            else (ts_ms if ts_ms > 0 else (now_ms or 0))
+        )
         self.record_measurement(
             telemetry.exchange,
             network_rtt_ms=telemetry.network_rtt_ms,
@@ -120,9 +138,9 @@ class LatencyModel(ABC):
             rest_rtt_ms=telemetry.rest_rtt_ms,
             rest_rtt_samples=telemetry.rest_rtt_samples or None,
             timestamp_ms=ts_ms,
-            rest_timestamp_ms=telemetry.rest_updated_at_ms,
-            healthy=telemetry.healthy,
-            unhealthy_reason=telemetry.unhealthy_reason,
+            rest_timestamp_ms=rest_ts_ms,
+            healthy=telemetry.healthy if has_ws_payload else None,
+            unhealthy_reason=telemetry.unhealthy_reason if has_ws_payload else None,
         )
 
     def is_exchange_ready(
@@ -236,7 +254,11 @@ class SyntheticLatencyModel(LatencyModel):
 
     def __init__(
         self,
-        profiles: Mapping[ExchangeId | str, ExchangeLatencyProfile] | None = None,
+        profiles: (
+            Mapping[ExchangeId, ExchangeLatencyProfile]
+            | Mapping[str, ExchangeLatencyProfile]
+            | None
+        ) = None,
         default_profile: ExchangeLatencyProfile | None = None,
         seed: int | None = None,
     ) -> None:
@@ -305,7 +327,7 @@ class SyntheticLatencyModel(LatencyModel):
         return None
 
 
-@dataclass
+@dataclass(slots=True)
 class _ExchangeTelemetryState:
     rtt_ewma: Decimal | None = None
     rtt_updated_ms: int = 0
@@ -333,7 +355,11 @@ class HybridLatencyModel(LatencyModel):
 
     def __init__(
         self,
-        profiles: Mapping[ExchangeId | str, ExchangeLatencyProfile] | None = None,
+        profiles: (
+            Mapping[ExchangeId, ExchangeLatencyProfile]
+            | Mapping[str, ExchangeLatencyProfile]
+            | None
+        ) = None,
         default_profile: ExchangeLatencyProfile | None = None,
         *,
         telemetry_ttl_ms: int = 60_000,
@@ -394,7 +420,11 @@ class HybridLatencyModel(LatencyModel):
     def update_parameters(
         self,
         *,
-        profiles: Mapping[ExchangeId | str, ExchangeLatencyProfile] | None = None,
+        profiles: (
+            Mapping[ExchangeId, ExchangeLatencyProfile]
+            | Mapping[str, ExchangeLatencyProfile]
+            | None
+        ) = None,
         telemetry_ttl_ms: int | None = None,
         latency_mode: LatencyMode | str | None = None,
         min_live_rtt_samples: int | None = None,
@@ -440,6 +470,13 @@ class HybridLatencyModel(LatencyModel):
     def _quantize_ms(value: Decimal) -> int:
         return int(value.quantize(ONE, rounding=ROUND_HALF_UP))
 
+    @staticmethod
+    def _update_ewma(prev: Decimal | None, sample: int, alpha: Decimal) -> Decimal:
+        val = Decimal(sample)
+        if prev is None:
+            return val
+        return (alpha * val) + ((ONE - alpha) * prev)
+
     def _effective_order_processing_ms(
         self,
         profile: ExchangeLatencyProfile,
@@ -455,11 +492,38 @@ class HybridLatencyModel(LatencyModel):
             )
             return self._quantize_ms(scaled)
 
-        if self._latency_mode is LatencyMode.LIVE:
-            return self._quantize_ms(profile.effective_base_order_processing_ms)
-        if update_rate is not None and profile.base_order_processing_ms is not None:
-            return self._quantize_ms(profile.base_order_processing_ms)
-        return profile.order_processing_ms
+        match self._latency_mode:
+            case LatencyMode.LIVE:
+                return self._quantize_ms(profile.effective_base_order_processing_ms)
+            case LatencyMode.HYBRID:
+                if update_rate is not None and profile.base_order_processing_ms is not None:
+                    return self._quantize_ms(profile.base_order_processing_ms)
+                return profile.order_processing_ms
+            case LatencyMode.STATIC:
+                return profile.order_processing_ms
+
+    def _compute_observed_jitter_ms(
+        self,
+        *,
+        profile: ExchangeLatencyProfile,
+        state: _ExchangeTelemetryState | None,
+        has_rtt: bool,
+        has_rest_rtt: bool,
+    ) -> int:
+        if (
+            has_rest_rtt
+            and state is not None
+            and state.rest_rtt_samples
+            and len(state.rest_rtt_samples) >= 2
+        ):
+            observed_spread = max(state.rest_rtt_samples) - min(state.rest_rtt_samples)
+            if self._latency_mode is LatencyMode.LIVE:
+                return observed_spread
+            return max(observed_spread, profile.fallback_jitter_ms // 2)
+        if has_rtt and state is not None and state.rtt_samples and len(state.rtt_samples) >= 2:
+            observed_spread = max(state.rtt_samples) - min(state.rtt_samples)
+            return max(observed_spread, profile.fallback_jitter_ms // 2)
+        return profile.fallback_jitter_ms
 
     def record_measurement(
         self,
@@ -487,24 +551,14 @@ class HybridLatencyModel(LatencyModel):
             state.ws_health_updated_ms = timestamp_ms
 
         if network_rtt_ms is not None and network_rtt_ms >= 0 and timestamp_ms > 0:
-            val = Decimal(network_rtt_ms)
-            state.rtt_ewma = (
-                val
-                if state.rtt_ewma is None
-                else (self._ewma_alpha * val) + (self._one_minus_alpha * state.rtt_ewma)
-            )
+            state.rtt_ewma = self._update_ewma(state.rtt_ewma, network_rtt_ms, self._ewma_alpha)
             state.rtt_updated_ms = timestamp_ms
             if state.rtt_samples is not None:
                 state.rtt_samples.append(network_rtt_ms)
             state.sample_count += 1
 
         if feed_delay_ms is not None and feed_delay_ms >= 0 and timestamp_ms > 0:
-            val = Decimal(feed_delay_ms)
-            state.feed_ewma = (
-                val
-                if state.feed_ewma is None
-                else (self._ewma_alpha * val) + (self._one_minus_alpha * state.feed_ewma)
-            )
+            state.feed_ewma = self._update_ewma(state.feed_ewma, feed_delay_ms, self._ewma_alpha)
             state.feed_updated_ms = timestamp_ms
             state.sample_count += 1
 
@@ -518,19 +572,15 @@ class HybridLatencyModel(LatencyModel):
                 trimmed = valid_samples[-self._rtt_window_size :]
                 state.rest_rtt_samples = deque(trimmed, maxlen=self._rtt_window_size)
                 state.rest_rtt_updated_ms = rest_ts_ms
-                latest_val = (
+                state.rest_rtt_ewma = (
                     Decimal(rest_rtt_ms)
                     if rest_rtt_ms is not None and rest_rtt_ms >= 0
-                    else Decimal(trimmed[-1])
+                    else Decimal(median_int(trimmed))
                 )
-                state.rest_rtt_ewma = latest_val
                 state.sample_count += 1
         elif rest_rtt_ms is not None and rest_rtt_ms >= 0 and rest_ts_ms > 0:
-            val = Decimal(rest_rtt_ms)
-            state.rest_rtt_ewma = (
-                val
-                if state.rest_rtt_ewma is None
-                else (self._ewma_alpha * val) + (self._one_minus_alpha * state.rest_rtt_ewma)
+            state.rest_rtt_ewma = self._update_ewma(
+                state.rest_rtt_ewma, rest_rtt_ms, self._ewma_alpha
             )
             state.rest_rtt_updated_ms = rest_ts_ms
             if state.rest_rtt_samples is not None:
@@ -606,21 +656,12 @@ class HybridLatencyModel(LatencyModel):
             else None
         )
 
-        jitter_ms = profile.fallback_jitter_ms
-        if (
-            has_rest_rtt
-            and state is not None
-            and state.rest_rtt_samples
-            and len(state.rest_rtt_samples) >= 2
-        ):
-            observed_spread = max(state.rest_rtt_samples) - min(state.rest_rtt_samples)
-            if self._latency_mode is LatencyMode.LIVE:
-                jitter_ms = observed_spread
-            else:
-                jitter_ms = max(observed_spread, profile.fallback_jitter_ms // 2)
-        elif has_rtt and state is not None and state.rtt_samples and len(state.rtt_samples) >= 2:
-            observed_spread = max(state.rtt_samples) - min(state.rtt_samples)
-            jitter_ms = max(observed_spread, profile.fallback_jitter_ms // 2)
+        jitter_ms = self._compute_observed_jitter_ms(
+            profile=profile,
+            state=state,
+            has_rtt=has_rtt,
+            has_rest_rtt=has_rest_rtt,
+        )
 
         updated_at_ms = now_ms
         if state is not None and (has_rtt or has_feed or has_rest_rtt):
@@ -676,19 +717,18 @@ class HybridLatencyModel(LatencyModel):
                 reason=f"{ex_key} WebSocket unhealthy ({snap.unhealthy_reason or 'degraded'})",
             )
 
-        if self._latency_mode is LatencyMode.LIVE:
-            if (
-                not snap.has_measured_rest_rtt
-                or snap.rest_rtt_sample_count < self._min_live_rtt_samples
-            ):
-                return ExchangeReadinessResult(
-                    ready=False,
-                    code=ExchangeReadinessCode.WARMUP_INCOMPLETE,
-                    reason=(
-                        f"{ex_key} live REST RTT warm-up incomplete "
-                        f"({snap.rest_rtt_sample_count}/{self._min_live_rtt_samples} fresh samples)"
-                    ),
-                )
+        if self._latency_mode is LatencyMode.LIVE and (
+            not snap.has_measured_rest_rtt
+            or snap.rest_rtt_sample_count < self._min_live_rtt_samples
+        ):
+            return ExchangeReadinessResult(
+                ready=False,
+                code=ExchangeReadinessCode.WARMUP_INCOMPLETE,
+                reason=(
+                    f"{ex_key} live REST RTT warm-up incomplete "
+                    f"({snap.rest_rtt_sample_count}/{self._min_live_rtt_samples} fresh samples)"
+                ),
+            )
 
         if require_live_telemetry:
             has_fresh_ws_health = (
@@ -736,50 +776,60 @@ class HybridLatencyModel(LatencyModel):
         parsed_leg = LatencyLeg.parse(leg)
         snap = self.get_snapshot(ex_key, now_ms=now_ms, update_rate=update_rate)
 
-        if self._latency_mode is LatencyMode.STATIC:
-            jitter = _sample_bounded_jitter_ms(self._rng, snap.jitter_ms)
-            if parsed_leg is LatencyLeg.FEED:
-                return snap.feed_delay_ms + (jitter // 2)
-            return (snap.network_rtt_ms // 2) + snap.order_processing_ms + jitter
+        match self._latency_mode:
+            case LatencyMode.STATIC:
+                jitter = _sample_bounded_jitter_ms(self._rng, snap.jitter_ms)
+                if parsed_leg is LatencyLeg.FEED:
+                    return snap.feed_delay_ms + (jitter // 2)
+                return (snap.network_rtt_ms // 2) + snap.order_processing_ms + jitter
+            case LatencyMode.LIVE:
+                state = self._telemetry.get(ex_key)
+                if parsed_leg is LatencyLeg.FEED:
+                    if (
+                        snap.has_measured_rest_rtt
+                        and state is not None
+                        and state.rest_rtt_samples is not None
+                        and len(state.rest_rtt_samples) >= self._min_live_rtt_samples
+                    ):
+                        samples = list(state.rest_rtt_samples)
+                        median_rtt = median_int(samples)
+                        deviations = [sample_rtt - median_rtt for sample_rtt in samples]
+                        empirical_jitter = self._rng.choice(deviations)
+                        return max(0, snap.feed_delay_ms + (empirical_jitter // 2))
+                    jitter = _sample_bounded_jitter_ms(self._rng, snap.jitter_ms)
+                    return max(0, snap.feed_delay_ms + (jitter // 2))
 
-        if self._latency_mode is LatencyMode.LIVE:
-            state = self._telemetry.get(ex_key)
-            if (
-                not snap.has_measured_rest_rtt
-                or state is None
-                or state.rest_rtt_samples is None
-                or len(state.rest_rtt_samples) < self._min_live_rtt_samples
-            ):
-                raise LatencyWarmupError(
-                    f"{ex_key} live REST RTT warm-up incomplete "
-                    f"({snap.rest_rtt_sample_count}/{self._min_live_rtt_samples} fresh samples)"
+                if (
+                    not snap.has_measured_rest_rtt
+                    or state is None
+                    or state.rest_rtt_samples is None
+                    or len(state.rest_rtt_samples) < self._min_live_rtt_samples
+                ):
+                    raise LatencyWarmupError(
+                        f"{ex_key} live REST RTT warm-up incomplete "
+                        f"({snap.rest_rtt_sample_count}/{self._min_live_rtt_samples} fresh samples)"
+                    )
+                samples = list(state.rest_rtt_samples)
+                median_rtt = median_int(samples)
+                deviations = [sample_rtt - median_rtt for sample_rtt in samples]
+                empirical_jitter = self._rng.choice(deviations)
+                effective_rtt = snap.rest_rtt_ms if snap.rest_rtt_ms is not None else median_rtt
+                network_one_way = max(0, (effective_rtt // 2) + empirical_jitter)
+                return network_one_way + snap.order_processing_ms
+            case LatencyMode.HYBRID:
+                tail_spike_pct = (
+                    min(50, 5 + int(update_rate))
+                    if update_rate is not None and update_rate > ZERO
+                    else 5
                 )
-            samples = list(state.rest_rtt_samples)
-            median_rtt = median_int(samples)
-            deviations = [sample_rtt - median_rtt for sample_rtt in samples]
-            empirical_jitter = self._rng.choice(deviations)
-            if parsed_leg is LatencyLeg.FEED:
-                return max(0, snap.feed_delay_ms + (empirical_jitter // 2))
-            effective_rtt = snap.rest_rtt_ms if snap.rest_rtt_ms is not None else median_rtt
-            network_one_way = max(0, (effective_rtt // 2) + empirical_jitter)
-            return network_one_way + snap.order_processing_ms
-
-        tail_spike_pct = 5
-        if update_rate is not None and update_rate > ZERO:
-            tail_spike_pct = min(50, 5 + int(update_rate))
-        jitter = _sample_bounded_jitter_ms(
-            self._rng,
-            snap.jitter_ms,
-            tail_spike_pct=tail_spike_pct,
-        )
-        if parsed_leg is LatencyLeg.FEED:
-            return snap.feed_delay_ms + (jitter // 2)
-        effective_rtt = (
-            snap.rest_rtt_ms
-            if snap.has_measured_rest_rtt and snap.rest_rtt_ms is not None
-            else snap.network_rtt_ms
-        )
-        return (effective_rtt // 2) + snap.order_processing_ms + jitter
+                jitter = _sample_bounded_jitter_ms(
+                    self._rng,
+                    snap.jitter_ms,
+                    tail_spike_pct=tail_spike_pct,
+                )
+                if parsed_leg is LatencyLeg.FEED:
+                    return snap.feed_delay_ms + (jitter // 2)
+                return (snap.effective_rtt_ms // 2) + snap.order_processing_ms + jitter
 
     def reset(self) -> None:
         self._telemetry.clear()

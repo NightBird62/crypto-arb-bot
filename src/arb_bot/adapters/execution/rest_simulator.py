@@ -4,12 +4,12 @@ Strictly Shadow Mode: constructs realistic exchange REST payloads and validates
 rate limits and filters in memory without API keys, signatures, or network calls.
 """
 
+import random
+import uuid
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
-import random
-import uuid
 
 from loguru import logger
 
@@ -30,7 +30,11 @@ class RestRateLimiter:
 
     def __init__(
         self,
-        limits: Mapping[ExchangeId | str, ExchangeRestLimitConfig] | None = None,
+        limits: (
+            Mapping[ExchangeId, ExchangeRestLimitConfig]
+            | Mapping[str, ExchangeRestLimitConfig]
+            | None
+        ) = None,
         default_limit: ExchangeRestLimitConfig | None = None,
     ) -> None:
         self._limits: dict[ExchangeId, ExchangeRestLimitConfig] = {
@@ -185,17 +189,20 @@ class SimulatedRestOrderClient:
                 payload["marketUnit"] = "baseCoin"
             return "POST /v5/order/create", payload
 
-        payload = {
-            "symbol": ex_symbol,
-            "side": side_up,
-            "type": "LIMIT" if is_limit else "MARKET",
-            "quantity": str(qty),
-            "newClientOrderId": client_order_id,
-        }
-        if is_limit:
-            payload["price"] = str(price)
-            payload["timeInForce"] = "IOC"
-        return "POST /api/v3/order", payload
+        if ex_key is ExchangeId.BINANCE:
+            payload = {
+                "symbol": ex_symbol,
+                "side": side_up,
+                "type": "LIMIT" if is_limit else "MARKET",
+                "quantity": str(qty),
+                "newClientOrderId": client_order_id,
+            }
+            if is_limit:
+                payload["price"] = str(price)
+                payload["timeInForce"] = "IOC"
+            return "POST /api/v3/order", payload
+
+        raise ValueError(f"Unsupported exchange for REST order payload: '{ex_key}'.")
 
     def dispatch_shadow_order(
         self,

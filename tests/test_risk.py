@@ -1,8 +1,8 @@
 """Risk management and market data filtration tests (Phase 3)."""
 
+import time
 from decimal import Decimal
 from pathlib import Path
-import time
 
 import pytest
 
@@ -70,7 +70,7 @@ def test_reject_stale_quotes_above_threshold(monkeypatch: pytest.MonkeyPatch) ->
         timestamp_ms=now_ms - 150,
     )
 
-    assert MarketState.is_quote_fresh(stale_quote, max_age_ms=2000, now_ms=now_ms) is False
+    assert MarketState.is_quote_fresh_raw(stale_quote, max_age_ms=2000, now_ms=now_ms) is False
 
     state = MarketState()
     state.update_quote(stale_quote)
@@ -107,8 +107,8 @@ def test_accept_fresh_quotes_within_threshold(monkeypatch: pytest.MonkeyPatch) -
         timestamp_ms=now_ms - 150,
     )
 
-    assert MarketState.is_quote_fresh(binance_quote, max_age_ms=2000, now_ms=now_ms) is True
-    assert MarketState.is_quote_fresh(bybit_quote, max_age_ms=2000, now_ms=now_ms) is True
+    assert MarketState.is_quote_fresh_raw(binance_quote, max_age_ms=2000, now_ms=now_ms) is True
+    assert MarketState.is_quote_fresh_raw(bybit_quote, max_age_ms=2000, now_ms=now_ms) is True
 
     state = MarketState()
     state.update_quote(binance_quote)

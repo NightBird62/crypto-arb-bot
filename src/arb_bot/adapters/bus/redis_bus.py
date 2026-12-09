@@ -1,16 +1,19 @@
-"""Redis Streams adapter for the MessageBus port."""
+"""Redis Streams adapter for the MessageBus port with Pydantic v2 wire validation."""
 
 import asyncio
-from collections.abc import AsyncIterator, Mapping, Sequence
-from decimal import Decimal
 import json
-from typing import Any
+import random
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from decimal import Decimal
+from typing import Annotated, Any, TypeVar
 
-from loguru import logger
 import redis.asyncio as aioredis
+from loguru import logger
+from pydantic import BaseModel, BeforeValidator, ConfigDict, ValidationError
 from redis.exceptions import RedisError
 
-from arb_bot.core.errors import DomainError
+from arb_bot.core.errors import BusError, DomainError
 from arb_bot.core.exchange_rules import (
     DEFAULT_STEP_SIZE,
     DEFAULT_TICK_SIZE,
@@ -20,7 +23,97 @@ from arb_bot.core.exchange_rules import (
 )
 from arb_bot.core.interfaces import MessageBus
 from arb_bot.core.models import ExchangeTelemetry, OrderBookSnapshot, Quote
-from arb_bot.core.types import ExchangeId
+from arb_bot.core.types import ZERO, ExchangeId, to_strict_decimal, to_strict_int
+
+
+def _decode_str(raw: object) -> str:
+    return raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+
+
+def _wire_decimal(v: object) -> Decimal:
+    return to_strict_decimal(v, "wire.decimal", require_finite=True)
+
+
+def _wire_int(v: object) -> int:
+    return to_strict_int(v, "wire.int")
+
+
+def _wire_exchange(v: object) -> ExchangeId:
+    return ExchangeId.parse(v if isinstance(v, ExchangeId) else str(v))
+
+
+_WireDecimal = Annotated[Decimal, BeforeValidator(_wire_decimal)]
+_WireInt = Annotated[int, BeforeValidator(_wire_int)]
+_WireExchange = Annotated[ExchangeId, BeforeValidator(_wire_exchange)]
+_T = TypeVar("_T")
+
+
+class _WireModel(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore", arbitrary_types_allowed=True)
+
+
+class _QuotePayload(_WireModel):
+    exchange: _WireExchange
+    symbol: str
+    bid_price: _WireDecimal
+    bid_volume: _WireDecimal
+    ask_price: _WireDecimal
+    ask_volume: _WireDecimal
+    timestamp_ms: _WireInt
+
+
+class _OrderBookPayload(_WireModel):
+    exchange: _WireExchange
+    symbol: str
+    bids: list[tuple[_WireDecimal, _WireDecimal]] = []
+    asks: list[tuple[_WireDecimal, _WireDecimal]] = []
+    timestamp_ms: _WireInt
+
+
+class _SymbolRulesPayload(_WireModel):
+    exchange: _WireExchange
+    symbol: str
+    status: str = "TRADING"
+    tick_size: _WireDecimal = DEFAULT_TICK_SIZE
+    step_size: _WireDecimal = DEFAULT_STEP_SIZE
+    quote_precision: _WireDecimal = DEFAULT_STEP_SIZE
+    min_qty: _WireDecimal = ZERO
+    max_qty: _WireDecimal | None = None
+    min_notional: _WireDecimal = ZERO
+    max_notional: _WireDecimal | None = None
+    updated_at_ms: _WireInt = 0
+
+
+class _CoinNetworkPayload(_WireModel):
+    network: str = ""
+    deposit_enabled: bool = True
+    withdraw_enabled: bool = True
+    withdraw_fee: _WireDecimal = ZERO
+    min_withdraw: _WireDecimal = ZERO
+    min_confirm: _WireInt = 1
+
+
+class _WalletRulesPayload(_WireModel):
+    exchange: _WireExchange
+    asset: str
+    deposit_enabled: bool = True
+    withdraw_enabled: bool = True
+    withdraw_status_known: bool = True
+    updated_at_ms: _WireInt = 0
+    networks: list[_CoinNetworkPayload] = []
+
+
+class _TelemetryPayload(_WireModel):
+    exchange: _WireExchange
+    network_rtt_ms: _WireInt | None = None
+    feed_delay_ms: _WireInt | None = None
+    rest_rtt_ms: _WireInt | None = None
+    rest_rtt_samples: tuple[_WireInt, ...] = ()
+    clock_offset_ms: _WireInt | None = None
+    healthy: bool = True
+    unhealthy_reason: str | None = None
+    updated_at_ms: _WireInt = 0
+    rest_updated_at_ms: _WireInt | None = None
 
 
 def serialize_symbol_rules(rules: SymbolTradingRules) -> dict[str, object]:
@@ -41,21 +134,20 @@ def serialize_symbol_rules(rules: SymbolTradingRules) -> dict[str, object]:
 
 
 def deserialize_symbol_rules(payload: Mapping[str, object]) -> SymbolTradingRules:
-    """Reconstruct `SymbolTradingRules` from JSON-deserialized mapping."""
-    max_qty_raw = payload.get("max_qty")
-    max_notional_raw = payload.get("max_notional")
+    """Reconstruct `SymbolTradingRules` from JSON-deserialized mapping via Pydantic."""
+    parsed = _SymbolRulesPayload.model_validate(payload)
     return SymbolTradingRules(
-        exchange=ExchangeId.parse(str(payload["exchange"])),
-        symbol=str(payload["symbol"]).upper(),
-        status=str(payload.get("status", "TRADING")),
-        tick_size=Decimal(str(payload.get("tick_size", DEFAULT_TICK_SIZE))),
-        step_size=Decimal(str(payload.get("step_size", DEFAULT_STEP_SIZE))),
-        quote_precision=Decimal(str(payload.get("quote_precision", DEFAULT_STEP_SIZE))),
-        min_qty=Decimal(str(payload.get("min_qty", "0"))),
-        max_qty=Decimal(str(max_qty_raw)) if max_qty_raw is not None else None,
-        min_notional=Decimal(str(payload.get("min_notional", "0"))),
-        max_notional=Decimal(str(max_notional_raw)) if max_notional_raw is not None else None,
-        updated_at_ms=int(str(payload.get("updated_at_ms", 0))),
+        exchange=parsed.exchange,
+        symbol=parsed.symbol.upper(),
+        status=parsed.status,
+        tick_size=parsed.tick_size,
+        step_size=parsed.step_size,
+        quote_precision=parsed.quote_precision,
+        min_qty=parsed.min_qty,
+        max_qty=parsed.max_qty,
+        min_notional=parsed.min_notional,
+        max_notional=parsed.max_notional,
+        updated_at_ms=parsed.updated_at_ms,
     )
 
 
@@ -83,31 +175,26 @@ def serialize_wallet_rules(rules: CoinTransferRules) -> dict[str, object]:
 
 
 def deserialize_wallet_rules(payload: Mapping[str, object]) -> CoinTransferRules:
-    """Reconstruct `CoinTransferRules` from JSON-deserialized mapping."""
-    raw_nets = payload.get("networks")
-    networks: list[CoinNetworkInfo] = []
-    if isinstance(raw_nets, Sequence) and not isinstance(raw_nets, (str, bytes)):
-        for item in raw_nets:
-            if not isinstance(item, Mapping):
-                continue
-            networks.append(
-                CoinNetworkInfo(
-                    network=str(item.get("network", "")),
-                    deposit_enabled=bool(item.get("deposit_enabled", True)),
-                    withdraw_enabled=bool(item.get("withdraw_enabled", True)),
-                    withdraw_fee=Decimal(str(item.get("withdraw_fee", "0"))),
-                    min_withdraw=Decimal(str(item.get("min_withdraw", "0"))),
-                    min_confirm=int(str(item.get("min_confirm", 1))),
-                )
-            )
+    """Reconstruct `CoinTransferRules` from JSON-deserialized mapping via Pydantic."""
+    parsed = _WalletRulesPayload.model_validate(payload)
     return CoinTransferRules(
-        exchange=ExchangeId.parse(str(payload["exchange"])),
-        asset=str(payload["asset"]).upper(),
-        deposit_enabled=bool(payload.get("deposit_enabled", True)),
-        withdraw_enabled=bool(payload.get("withdraw_enabled", True)),
-        withdraw_status_known=bool(payload.get("withdraw_status_known", True)),
-        updated_at_ms=int(str(payload.get("updated_at_ms", 0))),
-        networks=tuple(networks),
+        exchange=parsed.exchange,
+        asset=parsed.asset.upper(),
+        deposit_enabled=parsed.deposit_enabled,
+        withdraw_enabled=parsed.withdraw_enabled,
+        withdraw_status_known=parsed.withdraw_status_known,
+        updated_at_ms=parsed.updated_at_ms,
+        networks=tuple(
+            CoinNetworkInfo(
+                network=net.network,
+                deposit_enabled=net.deposit_enabled,
+                withdraw_enabled=net.withdraw_enabled,
+                withdraw_fee=net.withdraw_fee,
+                min_withdraw=net.min_withdraw,
+                min_confirm=net.min_confirm,
+            )
+            for net in parsed.networks
+        ),
     )
 
 
@@ -128,42 +215,31 @@ def serialize_telemetry(telemetry: ExchangeTelemetry) -> dict[str, Any]:
 
 
 def deserialize_telemetry(payload: Mapping[str, Any]) -> ExchangeTelemetry:
-    """Reconstruct `ExchangeTelemetry` from JSON-deserialized mapping."""
-    raw_samples = payload.get("rest_rtt_samples")
-    samples: tuple[int, ...] = ()
-    if isinstance(raw_samples, list):
-        samples = tuple(
-            int(s)
-            for s in raw_samples
-            if not isinstance(s, bool) and isinstance(s, (int, str))
-        )
-    net_rtt = payload.get("network_rtt_ms")
-    feed_delay = payload.get("feed_delay_ms")
-    rest_rtt = payload.get("rest_rtt_ms")
-    clock_off = payload.get("clock_offset_ms")
-    updated_raw = payload.get("updated_at_ms")
-    rest_updated_raw = payload.get("rest_updated_at_ms")
-    healthy_raw = payload.get("healthy", True)
-    unhealthy_reason = payload.get("unhealthy_reason")
+    """Reconstruct `ExchangeTelemetry` from JSON-deserialized mapping via Pydantic."""
+    parsed = _TelemetryPayload.model_validate(payload)
     return ExchangeTelemetry(
-        exchange=ExchangeId.parse(str(payload["exchange"])),
-        network_rtt_ms=int(net_rtt) if net_rtt is not None and not isinstance(net_rtt, bool) else None,
-        feed_delay_ms=int(feed_delay) if feed_delay is not None and not isinstance(feed_delay, bool) else None,
-        rest_rtt_ms=int(rest_rtt) if rest_rtt is not None and not isinstance(rest_rtt, bool) else None,
-        rest_rtt_samples=samples,
-        clock_offset_ms=int(clock_off) if clock_off is not None and not isinstance(clock_off, bool) else None,
-        healthy=bool(healthy_raw) if healthy_raw is not None else True,
-        unhealthy_reason=str(unhealthy_reason) if unhealthy_reason is not None else None,
-        updated_at_ms=int(updated_raw) if updated_raw is not None and not isinstance(updated_raw, bool) else 0,
-        rest_updated_at_ms=(
-            int(rest_updated_raw)
-            if rest_updated_raw is not None and not isinstance(rest_updated_raw, bool)
-            else None
-        ),
+        exchange=parsed.exchange,
+        network_rtt_ms=parsed.network_rtt_ms,
+        feed_delay_ms=parsed.feed_delay_ms,
+        rest_rtt_ms=parsed.rest_rtt_ms,
+        rest_rtt_samples=parsed.rest_rtt_samples,
+        clock_offset_ms=parsed.clock_offset_ms,
+        healthy=parsed.healthy,
+        unhealthy_reason=parsed.unhealthy_reason,
+        updated_at_ms=parsed.updated_at_ms,
+        rest_updated_at_ms=parsed.rest_updated_at_ms,
     )
 
 
-_PARSE_ERRORS = (json.JSONDecodeError, UnicodeDecodeError, ValueError, KeyError, TypeError, DomainError)
+_PARSE_ERRORS = (
+    json.JSONDecodeError,
+    UnicodeDecodeError,
+    ValidationError,
+    ValueError,
+    KeyError,
+    TypeError,
+    DomainError,
+)
 
 
 class RedisBus(MessageBus):
@@ -224,19 +300,15 @@ class RedisBus(MessageBus):
     @staticmethod
     def deserialize_quote(raw_json: str | bytes) -> Quote:
         """Deserialize JSON payload back into a validated Quote."""
-        if isinstance(raw_json, bytes):
-            raw_json = raw_json.decode("utf-8")
-        data = json.loads(raw_json)
-        if not isinstance(data, dict):
-            raise ValueError("Quote JSON payload must be an object.")
+        parsed = _QuotePayload.model_validate_json(_decode_str(raw_json))
         return Quote(
-            exchange=ExchangeId.parse(data["exchange"]),
-            symbol=data["symbol"],
-            bid_price=data["bid_price"],
-            bid_volume=data["bid_volume"],
-            ask_price=data["ask_price"],
-            ask_volume=data["ask_volume"],
-            timestamp_ms=data["timestamp_ms"],
+            exchange=parsed.exchange,
+            symbol=parsed.symbol,
+            bid_price=parsed.bid_price,
+            bid_volume=parsed.bid_volume,
+            ask_price=parsed.ask_price,
+            ask_volume=parsed.ask_volume,
+            timestamp_ms=parsed.timestamp_ms,
         )
 
     @staticmethod
@@ -254,22 +326,21 @@ class RedisBus(MessageBus):
     @staticmethod
     def deserialize_orderbook(raw_json: str | bytes) -> OrderBookSnapshot:
         """Deserialize JSON payload back into a validated OrderBookSnapshot."""
-        if isinstance(raw_json, bytes):
-            raw_json = raw_json.decode("utf-8")
-        data = json.loads(raw_json)
-        if not isinstance(data, dict):
-            raise ValueError("OrderBookSnapshot JSON payload must be an object.")
-        raw_bids = data.get("bids", [])
-        raw_asks = data.get("asks", [])
-        if not isinstance(raw_bids, list) or not isinstance(raw_asks, list):
-            raise ValueError("OrderBookSnapshot bids/asks must be lists.")
+        parsed = _OrderBookPayload.model_validate_json(_decode_str(raw_json))
         return OrderBookSnapshot(
-            exchange=ExchangeId.parse(data["exchange"]),
-            symbol=data["symbol"],
-            bids=tuple((lvl[0], lvl[1]) for lvl in raw_bids),
-            asks=tuple((lvl[0], lvl[1]) for lvl in raw_asks),
-            timestamp_ms=data["timestamp_ms"],
+            exchange=parsed.exchange,
+            symbol=parsed.symbol,
+            bids=tuple(parsed.bids),
+            asks=tuple(parsed.asks),
+            timestamp_ms=parsed.timestamp_ms,
         )
+
+    @contextmanager
+    def _wrap_redis_error(self, operation: str) -> Iterator[None]:
+        try:
+            yield
+        except RedisError as exc:
+            raise BusError(f"Redis {operation} failed: {exc}") from exc
 
     async def publish_quote(
         self,
@@ -278,20 +349,23 @@ class RedisBus(MessageBus):
         orderbook: OrderBookSnapshot | None = None,
     ) -> None:
         """Publish a normalized quote event (and optional L2 orderbook) onto Redis."""
-        fields: dict[str, str] = {"quote": self.serialize_quote(quote)}
+        fields: dict[Any, Any] = {"quote": self.serialize_quote(quote)}
         if orderbook is not None:
             fields["orderbook"] = self.serialize_orderbook(orderbook)
-        await self._client.xadd(
-            name=self._stream,
-            fields=fields,
-            maxlen=self._maxlen,
-            approximate=True,
-        )
+        with self._wrap_redis_error("xadd(publish_quote)"):
+            await self._client.xadd(
+                name=self._stream,
+                fields=fields,
+                maxlen=self._maxlen,
+                approximate=True,
+            )
 
     def _parse_stream_fields(
         self,
-        fields: dict[Any, Any],
+        fields: Mapping[Any, Any] | None,
     ) -> tuple[Quote, OrderBookSnapshot | None] | None:
+        if not fields:
+            return None
         raw_quote = fields.get("quote") or fields.get(b"quote")
         if raw_quote is None:
             return None
@@ -313,17 +387,12 @@ class RedisBus(MessageBus):
         if count <= 0:
             return [], None
 
-        entries = await self._client.xrevrange(self._stream, max="+", min="-", count=count)
+        with self._wrap_redis_error("xrevrange(fetch_latest_market_events)"):
+            entries = await self._client.xrevrange(self._stream, max="+", min="-", count=count)
         if not entries:
             return [], None
 
-        latest_id_raw = entries[0][0]
-        latest_id = (
-            latest_id_raw.decode("utf-8")
-            if isinstance(latest_id_raw, bytes)
-            else str(latest_id_raw)
-        )
-
+        latest_id = _decode_str(entries[0][0])
         latest_by_key: dict[tuple[str, ExchangeId], tuple[Quote, OrderBookSnapshot | None]] = {}
         for message_id, fields in entries:
             try:
@@ -358,7 +427,7 @@ class RedisBus(MessageBus):
         backoff_s = 0.5
         while True:
             try:
-                entries = await self._client.xread(
+                entries: Any = await self._client.xread(
                     streams={self._stream: last_id},
                     count=100,
                     block=self._block_ms,
@@ -367,13 +436,14 @@ class RedisBus(MessageBus):
             except asyncio.CancelledError:
                 raise
             except (RedisError, OSError, TimeoutError) as exc:
+                jitter_delay = min(10.0, backoff_s * random.uniform(0.75, 1.25))
                 logger.warning(
-                    "Redis XREAD error on stream '{}': {}. Retrying in {}s...",
+                    "Redis XREAD error on stream '{}': {}. Retrying in {:.2f}s...",
                     self._stream,
                     exc,
-                    backoff_s,
+                    jitter_delay,
                 )
-                await asyncio.sleep(backoff_s)
+                await asyncio.sleep(jitter_delay)
                 backoff_s = min(backoff_s * 2, 10.0)
                 continue
 
@@ -382,11 +452,7 @@ class RedisBus(MessageBus):
 
             for _stream_name, messages in entries:
                 for message_id, fields in messages:
-                    last_id = (
-                        message_id.decode("utf-8")
-                        if isinstance(message_id, bytes)
-                        else message_id
-                    )
+                    last_id = _decode_str(message_id)
                     try:
                         parsed = self._parse_stream_fields(fields)
                     except _PARSE_ERRORS as exc:
@@ -409,93 +475,96 @@ class RedisBus(MessageBus):
         async for quote, _ in self.subscribe_market_events(start_id=start_id):
             yield quote
 
+    async def _fetch_hash_entries(
+        self,
+        hash_key: str,
+        parser: Callable[[dict[str, Any]], _T],
+        label: str,
+        *,
+        inject_exchange_key: bool = False,
+    ) -> list[_T]:
+        with self._wrap_redis_error(f"hgetall({hash_key})"):
+            raw_map = await self._client.hgetall(hash_key)
+        if not raw_map:
+            return []
+        parsed: list[_T] = []
+        for key_raw, val_raw in raw_map.items():
+            key_str = _decode_str(key_raw)
+            val_str = _decode_str(val_raw)
+            try:
+                payload = json.loads(val_str)
+                if isinstance(payload, dict):
+                    if inject_exchange_key:
+                        payload.setdefault("exchange", key_str)
+                    parsed.append(parser(payload))
+            except _PARSE_ERRORS as exc:
+                logger.debug("Skipping malformed {} {}: {}", label, key_str, exc)
+        return parsed
+
     async def publish_exchange_telemetry(self, telemetry: ExchangeTelemetry) -> None:
         """Publish typed exchange telemetry into Redis hash."""
-        await self._client.hset(
-            self._latency_hash,
-            telemetry.exchange.value,
-            json.dumps(serialize_telemetry(telemetry)),
-        )
+        with self._wrap_redis_error("hset(publish_exchange_telemetry)"):
+            await self._client.hset(
+                self._latency_hash,
+                telemetry.exchange.value,
+                json.dumps(serialize_telemetry(telemetry)),
+            )
 
     async def fetch_exchange_telemetries(self) -> dict[ExchangeId, ExchangeTelemetry]:
         """Fetch latest typed per-exchange telemetry from Redis hash."""
-        raw_map = await self._client.hgetall(self._latency_hash)
-        parsed: dict[ExchangeId, ExchangeTelemetry] = {}
-        if not raw_map:
-            return parsed
-        for ex_raw, val_raw in raw_map.items():
-            ex_str = ex_raw.decode("utf-8") if isinstance(ex_raw, bytes) else str(ex_raw)
-            val_str = val_raw.decode("utf-8") if isinstance(val_raw, bytes) else str(val_raw)
-            try:
-                data = json.loads(val_str)
-                if isinstance(data, dict):
-                    data.setdefault("exchange", ex_str)
-                    telem = deserialize_telemetry(data)
-                    parsed[telem.exchange] = telem
-            except _PARSE_ERRORS as exc:
-                logger.debug("Skipping malformed latency telemetry for {}: {}", ex_str, exc)
-                continue
-        return parsed
+        entries = await self._fetch_hash_entries(
+            self._latency_hash,
+            deserialize_telemetry,
+            "latency telemetry",
+            inject_exchange_key=True,
+        )
+        return {entry.exchange: entry for entry in entries}
 
     async def publish_exchange_rules(self, rules: Sequence[SymbolTradingRules]) -> None:
         """Publish per-(exchange, symbol) trading filters into Redis hash."""
         if not rules:
             return
-        mapping = {
+        mapping: dict[Any, Any] = {
             f"{r.exchange.value}:{r.symbol.upper()}": json.dumps(serialize_symbol_rules(r))
             for r in rules
         }
-        await self._client.hset(self._rules_hash, mapping=mapping)
+        with self._wrap_redis_error("hset(publish_exchange_rules)"):
+            await self._client.hset(self._rules_hash, mapping=mapping)
 
     async def fetch_exchange_rules(self) -> list[SymbolTradingRules]:
         """Fetch latest symbol trading filters from Redis hash."""
-        raw_map = await self._client.hgetall(self._rules_hash)
-        parsed: list[SymbolTradingRules] = []
-        if not raw_map:
-            return parsed
-        for key_raw, val_raw in raw_map.items():
-            key_str = key_raw.decode("utf-8") if isinstance(key_raw, bytes) else str(key_raw)
-            val_str = val_raw.decode("utf-8") if isinstance(val_raw, bytes) else str(val_raw)
-            try:
-                payload = json.loads(val_str)
-                if isinstance(payload, dict):
-                    parsed.append(deserialize_symbol_rules(payload))
-            except _PARSE_ERRORS as exc:
-                logger.debug("Skipping malformed exchange rule {}: {}", key_str, exc)
-        return parsed
+        return await self._fetch_hash_entries(
+            self._rules_hash,
+            deserialize_symbol_rules,
+            "exchange rule",
+        )
 
     async def publish_wallet_statuses(self, statuses: Sequence[CoinTransferRules]) -> None:
         """Publish per-(exchange, asset) deposit/withdrawal statuses into Redis hash."""
         if not statuses:
             return
-        mapping = {
+        mapping: dict[Any, Any] = {
             f"{s.exchange.value}:{s.asset.upper()}": json.dumps(serialize_wallet_rules(s))
             for s in statuses
         }
-        await self._client.hset(self._wallet_hash, mapping=mapping)
+        with self._wrap_redis_error("hset(publish_wallet_statuses)"):
+            await self._client.hset(self._wallet_hash, mapping=mapping)
 
     async def fetch_wallet_statuses(self) -> list[CoinTransferRules]:
         """Fetch latest deposit/withdrawal statuses from Redis hash."""
-        raw_map = await self._client.hgetall(self._wallet_hash)
-        parsed: list[CoinTransferRules] = []
-        if not raw_map:
-            return parsed
-        for key_raw, val_raw in raw_map.items():
-            key_str = key_raw.decode("utf-8") if isinstance(key_raw, bytes) else str(key_raw)
-            val_str = val_raw.decode("utf-8") if isinstance(val_raw, bytes) else str(val_raw)
-            try:
-                payload = json.loads(val_str)
-                if isinstance(payload, dict):
-                    parsed.append(deserialize_wallet_rules(payload))
-            except _PARSE_ERRORS as exc:
-                logger.debug("Skipping malformed wallet status {}: {}", key_str, exc)
-        return parsed
+        return await self._fetch_hash_entries(
+            self._wallet_hash,
+            deserialize_wallet_rules,
+            "wallet status",
+        )
 
     async def clear_stream(self) -> int:
         """Delete the Redis stream to clear all queued market quote events."""
-        deleted = await self._client.delete(self._stream)
+        with self._wrap_redis_error("delete(clear_stream)"):
+            deleted = await self._client.delete(self._stream)
         return int(deleted)
 
     async def close(self) -> None:
         """Close the underlying Redis client connection."""
-        await self._client.aclose()
+        with self._wrap_redis_error("aclose"):
+            await self._client.aclose()

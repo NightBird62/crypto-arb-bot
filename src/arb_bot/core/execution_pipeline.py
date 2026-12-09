@@ -1,5 +1,6 @@
 """Non-blocking event-driven execution scheduler for realistic latency simulation."""
 
+import heapq
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -104,7 +105,7 @@ class ExecutionScheduler:
         *,
         max_pending_orders: int = 32,
         default_taker_fee: Decimal = ZERO,
-        taker_fees: Mapping[ExchangeId | str, Decimal] | None = None,
+        taker_fees: Mapping[ExchangeId, Decimal] | Mapping[str, Decimal] | None = None,
         trade_size_usdt: Decimal = Decimal("50.0"),
         market_state: MarketState | None = None,
         slippage_buffer_bps: Decimal = ZERO,
@@ -125,8 +126,11 @@ class ExecutionScheduler:
         self._slippage_buffer_bps = slippage_buffer_bps
         self._id_generator = id_generator
         self._order_seq = 0
-        self._pending: list[PendingArbitrageOrder] = []
-        self._pending_unwinds: list[PendingUnwindOrder] = []
+        self._heap_seq = 0
+        self._leg_heap: list[tuple[int, int, Side, PendingArbitrageOrder]] = []
+        self._ready_heap: list[tuple[int, int, PendingArbitrageOrder]] = []
+        self._unwind_heap: list[tuple[int, int, PendingUnwindOrder]] = []
+        self._active_pair_counts: dict[str, int] = {}
 
     def _next_order_id(self, pair: str) -> str:
         if self._id_generator is not None:
@@ -139,7 +143,7 @@ class ExecutionScheduler:
         *,
         trade_size_usdt: Decimal | None = None,
         default_taker_fee: Decimal | None = None,
-        taker_fees: Mapping[ExchangeId | str, Decimal] | None = None,
+        taker_fees: Mapping[ExchangeId, Decimal] | Mapping[str, Decimal] | None = None,
         slippage_buffer_bps: Decimal | None = None,
     ) -> None:
         """Dynamically update scheduler fee and sizing parameters during config reload."""
@@ -160,39 +164,47 @@ class ExecutionScheduler:
                 raise ValueError("slippage_buffer_bps must be non-negative.")
             self._slippage_buffer_bps = slippage_buffer_bps
 
+    def _next_heap_seq(self) -> int:
+        self._heap_seq += 1
+        return self._heap_seq
+
+    def _increment_active_pair(self, pair: str) -> None:
+        self._active_pair_counts[pair] = self._active_pair_counts.get(pair, 0) + 1
+
+    def _decrement_active_pair(self, pair: str) -> None:
+        count = self._active_pair_counts.get(pair, 0)
+        if count <= 1:
+            self._active_pair_counts.pop(pair, None)
+        else:
+            self._active_pair_counts[pair] = count - 1
+
     def _get_taker_fee(self, exchange: ExchangeId) -> Decimal:
         return self._taker_fees.get(exchange, self._default_taker_fee)
 
     @property
     def pending_count(self) -> int:
         """Number of primary orders and delayed unwinds currently in flight."""
-        return len(self._pending) + len(self._pending_unwinds)
+        return len(self._ready_heap) + len(self._unwind_heap)
 
     @property
     def pending_unwind_count(self) -> int:
         """Number of delayed one-leg unwinds currently in flight."""
-        return len(self._pending_unwinds)
+        return len(self._unwind_heap)
 
     def has_pending_for_pair(self, pair: str) -> bool:
         """Return True if a primary order or delayed unwind for `pair` is already in flight."""
-        return any(order.signal.pair == pair for order in self._pending) or any(
-            unwind.pair == pair for unwind in self._pending_unwinds
-        )
+        return self._active_pair_counts.get(pair, 0) > 0
 
     def next_deadline_ms(self) -> int | None:
         """Return earliest arrival timestamp among pending legs and unwinds, or None when idle."""
-        if not self._pending and not self._pending_unwinds:
-            return None
-        deadlines: list[int] = []
-        for order in self._pending:
-            if order.buy_arrival_quote is None:
-                deadlines.append(order.buy_arrival_ms)
-            if order.sell_arrival_quote is None:
-                deadlines.append(order.sell_arrival_ms)
-            deadlines.append(order.ready_at_ms)
-        for unwind in self._pending_unwinds:
-            deadlines.append(unwind.unwind_arrival_ms)
-        return min(deadlines)
+        candidates: list[int] = []
+        if self._leg_heap:
+            candidates.append(self._leg_heap[0][0])
+        if self._ready_heap:
+            candidates.append(self._ready_heap[0][0])
+        if self._unwind_heap:
+            candidates.append(self._unwind_heap[0][0])
+        return min(candidates) if candidates else None
 
     def submit(
         self,
@@ -201,8 +213,8 @@ class ExecutionScheduler:
         *,
         market_state: MarketState | None = None,
     ) -> PendingArbitrageOrder | None:
-        """Submit a TradeSignal into the in-flight execution queue."""
-        if len(self._pending) >= self._max_pending_orders:
+        """Submit a TradeSignal into the in-flight execution priority queue."""
+        if len(self._ready_heap) >= self._max_pending_orders:
             return None
 
         state = market_state if market_state is not None else self._market_state
@@ -233,8 +245,43 @@ class ExecutionScheduler:
             buy_arrival_ms=now_ms + buy_latency_ms,
             sell_arrival_ms=now_ms + sell_latency_ms,
         )
-        self._pending.append(order)
+        heapq.heappush(
+            self._leg_heap,
+            (order.buy_arrival_ms, self._next_heap_seq(), Side.BUY, order),
+        )
+        heapq.heappush(
+            self._leg_heap,
+            (order.sell_arrival_ms, self._next_heap_seq(), Side.SELL, order),
+        )
+        heapq.heappush(
+            self._ready_heap,
+            (order.ready_at_ms, self._next_heap_seq(), order),
+        )
+        self._increment_active_pair(signal.pair)
         return order
+
+    def _compute_arrival_metrics(
+        self,
+        buy_price: Decimal,
+        sell_price: Decimal,
+        buy_fee_rate: Decimal,
+        sell_fee_rate: Decimal,
+    ) -> tuple[Decimal, Decimal]:
+        """Compute arrival `(net_spread, estimated_profit_usdt)` without dividing by zero."""
+        if buy_price <= ZERO or sell_price <= ZERO:
+            return -(buy_fee_rate + sell_fee_rate), ZERO
+        gross_spread = (sell_price - buy_price) / buy_price
+        net_spread = gross_spread - (buy_fee_rate + sell_fee_rate)
+        volume = self._trade_size_usdt / buy_price
+        _, _, estimated_profit_usdt = ArbitrageStrategy.calculate_expected_net_pnl(
+            buy_price=buy_price,
+            sell_price=sell_price,
+            volume=volume,
+            buy_fee_rate=buy_fee_rate,
+            sell_fee_rate=sell_fee_rate,
+            slippage_buffer_bps=self._slippage_buffer_bps,
+        )
+        return net_spread, estimated_profit_usdt
 
     def capture_and_pop_due(
         self,
@@ -244,40 +291,30 @@ class ExecutionScheduler:
         force_flush: bool = False,
     ) -> list[SettledArbitrageOrder]:
         """Capture arrival quotes for legs at or past arrival time and pop settled orders."""
-        if not self._pending:
+        while self._leg_heap and (force_flush or self._leg_heap[0][0] <= now_ms):
+            _, _, side, order = heapq.heappop(self._leg_heap)
+            if side is Side.BUY and order.buy_arrival_quote is None:
+                order.buy_arrival_quote = market_state.get_quote(
+                    order.signal.pair, order.signal.buy_exchange
+                )
+                order.buy_arrival_book = market_state.get_orderbook(
+                    order.signal.pair, order.signal.buy_exchange
+                )
+            elif side is Side.SELL and order.sell_arrival_quote is None:
+                order.sell_arrival_quote = market_state.get_quote(
+                    order.signal.pair, order.signal.sell_exchange
+                )
+                order.sell_arrival_book = market_state.get_orderbook(
+                    order.signal.pair, order.signal.sell_exchange
+                )
+
+        if not self._ready_heap:
             return []
 
         settled: list[SettledArbitrageOrder] = []
-        still_pending: list[PendingArbitrageOrder] = []
-
-        for order in self._pending:
-            if order.buy_arrival_quote is None and (
-                force_flush or now_ms >= order.buy_arrival_ms
-            ):
-                order.buy_arrival_quote = market_state.get_quote(
-                    order.signal.pair,
-                    order.signal.buy_exchange,
-                )
-                order.buy_arrival_book = market_state.get_orderbook(
-                    order.signal.pair,
-                    order.signal.buy_exchange,
-                )
-
-            if order.sell_arrival_quote is None and (
-                force_flush or now_ms >= order.sell_arrival_ms
-            ):
-                order.sell_arrival_quote = market_state.get_quote(
-                    order.signal.pair,
-                    order.signal.sell_exchange,
-                )
-                order.sell_arrival_book = market_state.get_orderbook(
-                    order.signal.pair,
-                    order.signal.sell_exchange,
-                )
-
-            if not force_flush and now_ms < order.ready_at_ms:
-                still_pending.append(order)
-                continue
+        while self._ready_heap and (force_flush or self._ready_heap[0][0] <= now_ms):
+            _, _, order = heapq.heappop(self._ready_heap)
+            self._decrement_active_pair(order.signal.pair)
 
             buy_price = (
                 order.buy_arrival_quote.ask_price
@@ -299,20 +336,12 @@ class ExecutionScheduler:
             )
             buy_fee_rate = self._get_taker_fee(order.signal.buy_exchange)
             sell_fee_rate = self._get_taker_fee(order.signal.sell_exchange)
-            gross_spread = (sell_price - buy_price) / buy_price
-            net_spread = gross_spread - (buy_fee_rate + sell_fee_rate)
-            if buy_price > ZERO and sell_price > ZERO:
-                volume = self._trade_size_usdt / buy_price
-                _, _, estimated_profit_usdt = ArbitrageStrategy.calculate_expected_net_pnl(
-                    buy_price=buy_price,
-                    sell_price=sell_price,
-                    volume=volume,
-                    buy_fee_rate=buy_fee_rate,
-                    sell_fee_rate=sell_fee_rate,
-                    slippage_buffer_bps=self._slippage_buffer_bps,
-                )
-            else:
-                estimated_profit_usdt = self._trade_size_usdt * net_spread
+            net_spread, estimated_profit_usdt = self._compute_arrival_metrics(
+                buy_price,
+                sell_price,
+                buy_fee_rate,
+                sell_fee_rate,
+            )
             effective_signal = replace(
                 order.signal,
                 buy_price=buy_price,
@@ -339,7 +368,6 @@ class ExecutionScheduler:
                 )
             )
 
-        self._pending = still_pending
         return settled
 
     def schedule_unwind(
@@ -373,12 +401,7 @@ class ExecutionScheduler:
             now_ms=now_ms,
             update_rate=update_rate,
         )
-        effective_rtt = (
-            snap.rest_rtt_ms
-            if snap.has_measured_rest_rtt and snap.rest_rtt_ms is not None
-            else snap.network_rtt_ms
-        )
-        response_half_rtt_ms = effective_rtt // 2
+        response_half_rtt_ms = snap.effective_rtt_ms // 2
         try:
             new_leg_latency_ms = self._latency_model.sample_leg_latency_ms(
                 ex_id,
@@ -387,7 +410,7 @@ class ExecutionScheduler:
                 update_rate=update_rate,
             )
         except LatencyWarmupError:
-            new_leg_latency_ms = (effective_rtt // 2) + snap.order_processing_ms
+            new_leg_latency_ms = (snap.effective_rtt_ms // 2) + snap.order_processing_ms
 
         base_ready_ms = max(buy_arrival_ms, sell_arrival_ms)
         unwind_arrival_ms = base_ready_ms + response_half_rtt_ms + new_leg_latency_ms
@@ -406,7 +429,11 @@ class ExecutionScheduler:
             sell_latency_ms=sell_latency_ms,
             context=context,
         )
-        self._pending_unwinds.append(pending_unwind)
+        heapq.heappush(
+            self._unwind_heap,
+            (unwind_arrival_ms, self._next_heap_seq(), pending_unwind),
+        )
+        self._increment_active_pair(pair)
         return pending_unwind
 
     def capture_and_pop_due_unwinds(
@@ -417,15 +444,13 @@ class ExecutionScheduler:
         force_flush: bool = False,
     ) -> list[SettledUnwindOrder]:
         """Capture fresh arrival quotes/books for due delayed unwinds and pop them."""
-        if not self._pending_unwinds:
+        if not self._unwind_heap:
             return []
 
         settled: list[SettledUnwindOrder] = []
-        still_pending: list[PendingUnwindOrder] = []
-        for unwind in self._pending_unwinds:
-            if not force_flush and now_ms < unwind.unwind_arrival_ms:
-                still_pending.append(unwind)
-                continue
+        while self._unwind_heap and (force_flush or self._unwind_heap[0][0] <= now_ms):
+            _, _, unwind = heapq.heappop(self._unwind_heap)
+            self._decrement_active_pair(unwind.pair)
             settled.append(
                 SettledUnwindOrder(
                     order_id=unwind.order_id,
@@ -446,10 +471,11 @@ class ExecutionScheduler:
                     context=unwind.context,
                 )
             )
-        self._pending_unwinds = still_pending
         return settled
 
     def clear(self) -> None:
         """Discard all pending in-flight orders and delayed unwinds."""
-        self._pending.clear()
-        self._pending_unwinds.clear()
+        self._leg_heap.clear()
+        self._ready_heap.clear()
+        self._unwind_heap.clear()
+        self._active_pair_counts.clear()

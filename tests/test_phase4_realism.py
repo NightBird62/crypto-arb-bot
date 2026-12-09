@@ -5,9 +5,9 @@
 - Inventory-aware spread skewing in ArbitrageStrategy + RiskManager
 """
 
-from decimal import Decimal
 import json
 import time
+from decimal import Decimal
 
 import pytest
 

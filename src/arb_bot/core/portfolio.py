@@ -3,13 +3,14 @@
 Pure stdlib + Decimal: zero I/O, zero logging, zero wall-clock time calls.
 """
 
+import heapq
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_DOWN
+from decimal import ROUND_DOWN, Decimal
 from types import MappingProxyType
 
 from arb_bot.core.errors import ExecutionErrorCode
-from arb_bot.core.exchange_rules import ExchangeRulesRegistry
+from arb_bot.core.exchange_rules import ExchangeRulesRegistry, TransferCheckResult
 from arb_bot.core.market_state import MarketSnapshot
 from arb_bot.core.models import TradeSignal
 from arb_bot.core.types import (
@@ -19,6 +20,7 @@ from arb_bot.core.types import (
     ZERO,
     ExchangeId,
     FeeMode,
+    RebalanceEventKind,
     Side,
     split_pair,
     to_strict_decimal,
@@ -102,7 +104,7 @@ class DeferredUnwindContext:
 class RebalanceEvent:
     """Informational rebalance lifecycle record returned by PortfolioLedger."""
 
-    kind: str  # "rebalanced" | "transfer_initiated" | "transfer_settled"
+    kind: RebalanceEventKind
     asset: str
     from_exchange: ExchangeId
     to_exchange: ExchangeId
@@ -174,7 +176,8 @@ class PortfolioLedger:
 
         self._rules_registry = rules_registry
         self._require_known_wallets = bool(require_known_wallets)
-        self._pending_transfers: list[PendingTransfer] = []
+        self._transfer_seq = 0
+        self._pending_transfers: list[tuple[int, int, PendingTransfer]] = []
         self._settled_rebalance_fees: list[SettledRebalanceFee] = []
         self._asset_reference_prices: dict[str, Decimal] = {"USDT": ONE}
 
@@ -223,6 +226,7 @@ class PortfolioLedger:
             ex: dict(wallet) for ex, wallet in self._initial_balances_snapshot.items()
         }
         self._pending_transfers.clear()
+        self._transfer_seq = 0
         self._settled_rebalance_fees.clear()
         self._asset_reference_prices = {"USDT": ONE}
         self._initial_asset_entry_prices = {"USDT": ONE}
@@ -273,7 +277,7 @@ class PortfolioLedger:
             balances=MappingProxyType(
                 {ex: MappingProxyType(dict(wallet)) for ex, wallet in self._balances.items()}
             ),
-            pending_transfers=tuple(self._pending_transfers),
+            pending_transfers=tuple(entry[2] for entry in self._pending_transfers),
             initial_asset_quantities=MappingProxyType(dict(self._initial_asset_quantities)),
             initial_asset_entry_prices=MappingProxyType(dict(self._initial_asset_entry_prices)),
         )
@@ -282,6 +286,24 @@ class PortfolioLedger:
         """Return aggregate virtual balance of `asset` across all exchange wallets."""
         asset_key = asset.upper()
         return sum((wallet.get(asset_key, ZERO) for wallet in self._balances.values()), ZERO)
+
+    def in_transit_asset_balance(
+        self,
+        asset: str,
+        *,
+        to_exchange: ExchangeId | None = None,
+    ) -> Decimal:
+        """Return aggregate net receive_amount of `asset` currently in transit."""
+        asset_key = asset.upper()
+        return sum(
+            (
+                xfer.receive_amount
+                for _, _, xfer in self._pending_transfers
+                if xfer.asset == asset_key
+                and (to_exchange is None or xfer.to_exchange == to_exchange)
+            ),
+            ZERO,
+        )
 
     def set_reference_price(self, base_asset: str, price_usdt: Decimal) -> None:
         """Record latest reference price in USDT for `base_asset`."""
@@ -329,26 +351,20 @@ class PortfolioLedger:
 
     def process_pending_transfers(self, now_ms: int) -> list[PendingTransfer]:
         """Credit any simulated inter-exchange transfers whose arrival time has elapsed."""
-        if not self._pending_transfers:
-            return []
         settled: list[PendingTransfer] = []
-        still_in_transit: list[PendingTransfer] = []
-        for xfer in self._pending_transfers:
-            if now_ms >= xfer.arrival_ms:
-                wallet = self._balances.setdefault(xfer.to_exchange, {})
-                wallet[xfer.asset] = wallet.get(xfer.asset, ZERO) + xfer.receive_amount
-                self._record_rebalance_fee(
-                    asset=xfer.asset,
-                    from_exchange=xfer.from_exchange,
-                    to_exchange=xfer.to_exchange,
-                    fee_amount=xfer.fee_amount,
-                    reference_price_usdt=xfer.reference_price_usdt,
-                    timestamp_ms=now_ms,
-                )
-                settled.append(xfer)
-            else:
-                still_in_transit.append(xfer)
-        self._pending_transfers = still_in_transit
+        while self._pending_transfers and self._pending_transfers[0][0] <= now_ms:
+            _, _, xfer = heapq.heappop(self._pending_transfers)
+            wallet = self._balances.setdefault(xfer.to_exchange, {})
+            wallet[xfer.asset] = wallet.get(xfer.asset, ZERO) + xfer.receive_amount
+            self._record_rebalance_fee(
+                asset=xfer.asset,
+                from_exchange=xfer.from_exchange,
+                to_exchange=xfer.to_exchange,
+                fee_amount=xfer.fee_amount,
+                reference_price_usdt=xfer.reference_price_usdt,
+                timestamp_ms=now_ms,
+            )
+            settled.append(xfer)
         return settled
 
     def ensure_wallet_assets(
@@ -407,8 +423,265 @@ class PortfolioLedger:
         asset_key = asset.upper()
         return any(
             xfer.to_exchange == target_exchange and xfer.asset == asset_key
-            for xfer in self._pending_transfers
+            for _, _, xfer in self._pending_transfers
         )
+
+    def _select_rebalance_donors(
+        self,
+        *,
+        target_exchange: ExchangeId,
+        asset_key: str,
+        requested_amount: Decimal,
+    ) -> tuple[list[ExchangeId], dict[ExchangeId, TransferCheckResult], str | None]:
+        """Return candidate donor exchanges sorted by balance and optional per-donor transfer checks."""
+        donors = sorted(
+            (ex for ex in self._balances if ex != target_exchange),
+            key=lambda ex: self._balances[ex].get(asset_key, ZERO),
+            reverse=True,
+        )
+        if self._rules_registry is None:
+            return donors, {}, None
+
+        allowed_donors: list[ExchangeId] = []
+        donor_checks: dict[ExchangeId, TransferCheckResult] = {}
+        last_block_reason: str | None = None
+        for donor in donors:
+            donor_bal = self._balances[donor].get(asset_key, ZERO)
+            if donor_bal <= ZERO:
+                continue
+            check = self._rules_registry.check_transfer(
+                asset=asset_key,
+                from_exchange=donor,
+                to_exchange=target_exchange,
+                amount=min(donor_bal, requested_amount),
+                fallback_delay_ms=self._rebalance_delay_ms,
+                fallback_fee_pct=self._rebalance_fee_pct,
+                require_known_wallets=self._require_known_wallets,
+            )
+            if check.allowed:
+                allowed_donors.append(donor)
+                donor_checks[donor] = check
+            elif last_block_reason is None:
+                last_block_reason = check.reason
+        return allowed_donors, donor_checks, last_block_reason
+
+    def _compute_donor_transfer_terms(
+        self,
+        *,
+        donor: ExchangeId,
+        asset_key: str,
+        send_amount: Decimal,
+        check: TransferCheckResult | None,
+    ) -> tuple[Decimal, int, str | None]:
+        """Return `(fee_amount, delay_ms, network)` for a single donor transfer."""
+        flat_fee: Decimal | None
+        if check is not None and check.network is not None:
+            delay_ms = check.estimated_delay_ms
+            network = check.network
+            flat_fee = check.withdraw_fee_asset
+        else:
+            delay_ms = self._rebalance_delay_ms
+            network = None
+            flat_fee = (
+                self._rules_registry.get_withdrawal_fee_override(donor, asset_key, None)
+                if self._rules_registry is not None
+                else None
+            )
+
+        if flat_fee is not None and flat_fee > ZERO:
+            fee_amount = min(
+                send_amount,
+                flat_fee.quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN),
+            )
+        elif flat_fee is not None and flat_fee == ZERO and check is not None and check.network is not None:
+            fee_amount = ZERO
+        elif self._rebalance_fee_pct > ZERO:
+            fee_amount = (send_amount * self._rebalance_fee_pct).quantize(
+                VOLUME_QUANTIZE,
+                rounding=ROUND_DOWN,
+            )
+        else:
+            fee_amount = ZERO
+        return fee_amount, delay_ms, network
+
+    def _plan_donor_transfers(
+        self,
+        *,
+        donors: Sequence[ExchangeId],
+        donor_checks: Mapping[ExchangeId, TransferCheckResult],
+        asset_key: str,
+        deficit: Decimal,
+        target_level: Decimal,
+        current: Decimal,
+    ) -> tuple[
+        dict[ExchangeId, Decimal],
+        list[tuple[ExchangeId, Decimal, Decimal, Decimal, int, str | None]],
+        Decimal,
+    ]:
+        """Allocate sends across donors, compute per-donor fees, and top up multi-donor flat fees."""
+        net_factor = ONE - self._rebalance_fee_pct
+        min_send = (
+            (deficit / net_factor).quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN) + VOLUME_QUANTIZE
+            if self._rebalance_fee_pct > ZERO
+            else deficit
+        )
+        first_check = donor_checks.get(donors[0]) if donors else None
+        if first_check is not None and first_check.network is not None and first_check.withdraw_fee_asset > ZERO:
+            min_send = max(min_send, deficit + first_check.withdraw_fee_asset)
+
+        donor_virtual: dict[ExchangeId, Decimal] = {
+            donor: self._balances[donor].get(asset_key, ZERO) for donor in donors
+        }
+        allocated_by_donor: dict[ExchangeId, Decimal] = {}
+        remaining_desired = max(min_send, target_level - current)
+
+        # Pass 1: draw surplus above equal-balance target_level
+        for donor in donors:
+            if remaining_desired <= ZERO:
+                break
+            surplus = donor_virtual[donor] - target_level
+            if surplus <= ZERO:
+                continue
+            transfer = min(surplus, remaining_desired)
+            donor_virtual[donor] -= transfer
+            allocated_by_donor[donor] = allocated_by_donor.get(donor, ZERO) + transfer
+            remaining_desired -= transfer
+
+        # Pass 2: draw remaining needed amount from any donor balance if surplus fell short
+        moved_so_far = sum(allocated_by_donor.values(), ZERO)
+        still_needed = min_send - moved_so_far
+        for donor in donors:
+            if still_needed <= ZERO:
+                break
+            avail = donor_virtual[donor]
+            if avail <= ZERO:
+                continue
+            transfer = min(avail, still_needed)
+            donor_virtual[donor] -= transfer
+            allocated_by_donor[donor] = allocated_by_donor.get(donor, ZERO) + transfer
+            still_needed -= transfer
+
+        def _build_plan() -> tuple[
+            list[tuple[ExchangeId, Decimal, Decimal, Decimal, int, str | None]],
+            Decimal,
+        ]:
+            planned: list[tuple[ExchangeId, Decimal, Decimal, Decimal, int, str | None]] = []
+            receive_sum = ZERO
+            for donor in donors:
+                send_amount = allocated_by_donor.get(donor, ZERO)
+                if send_amount <= ZERO:
+                    continue
+                fee_amount, delay_ms, network = self._compute_donor_transfer_terms(
+                    donor=donor,
+                    asset_key=asset_key,
+                    send_amount=send_amount,
+                    check=donor_checks.get(donor),
+                )
+                receive_amount = send_amount - fee_amount
+                planned.append((donor, send_amount, receive_amount, fee_amount, delay_ms, network))
+                receive_sum += receive_amount
+            return planned, receive_sum
+
+        planned_transfers, total_receive = _build_plan()
+
+        # Pass 3: top up any shortfall caused by multi-donor flat fees
+        if total_receive < deficit:
+            shortfall = deficit - total_receive
+            for donor in donors:
+                if shortfall <= ZERO:
+                    break
+                avail = donor_virtual[donor]
+                if avail <= ZERO:
+                    continue
+                extra = min(avail, shortfall)
+                donor_virtual[donor] -= extra
+                allocated_by_donor[donor] = allocated_by_donor.get(donor, ZERO) + extra
+                shortfall -= extra
+            planned_transfers, total_receive = _build_plan()
+
+        return donor_virtual, planned_transfers, total_receive
+
+    def _commit_planned_transfers(
+        self,
+        *,
+        target_exchange: ExchangeId,
+        target_wallet: dict[str, Decimal],
+        asset_key: str,
+        donor_virtual: Mapping[ExchangeId, Decimal],
+        planned_transfers: Sequence[tuple[ExchangeId, Decimal, Decimal, Decimal, int, str | None]],
+        now_ms: int,
+    ) -> tuple[bool, list[RebalanceEvent], int]:
+        """Debit donors, settle immediate or schedule delayed transfers, and emit RebalanceEvents."""
+        for donor, new_bal in donor_virtual.items():
+            self._balances[donor][asset_key] = new_bal
+
+        events: list[RebalanceEvent] = []
+        ref_price_usdt = self._asset_reference_prices.get(asset_key, ZERO)
+        any_delayed = False
+        max_delay_ms = 0
+
+        for donor, send_amount, receive_amount, fee_amount, delay_ms, network in planned_transfers:
+            if delay_ms <= 0:
+                target_wallet[asset_key] = target_wallet.get(asset_key, ZERO) + receive_amount
+                self._record_rebalance_fee(
+                    asset=asset_key,
+                    from_exchange=donor,
+                    to_exchange=target_exchange,
+                    fee_amount=fee_amount,
+                    reference_price_usdt=ref_price_usdt,
+                    timestamp_ms=now_ms,
+                )
+                events.append(
+                    RebalanceEvent(
+                        kind=RebalanceEventKind.REBALANCED,
+                        asset=asset_key,
+                        from_exchange=donor,
+                        to_exchange=target_exchange,
+                        send_amount=send_amount,
+                        receive_amount=receive_amount,
+                        fee_amount=fee_amount,
+                        network=network,
+                    )
+                )
+                continue
+
+            any_delayed = True
+            max_delay_ms = max(max_delay_ms, delay_ms)
+            arrival_ms = now_ms + delay_ms
+            self._transfer_seq += 1
+            heapq.heappush(
+                self._pending_transfers,
+                (
+                    arrival_ms,
+                    self._transfer_seq,
+                    PendingTransfer(
+                        asset=asset_key,
+                        from_exchange=donor,
+                        to_exchange=target_exchange,
+                        send_amount=send_amount,
+                        receive_amount=receive_amount,
+                        fee_amount=fee_amount,
+                        reference_price_usdt=ref_price_usdt,
+                        initiated_at_ms=now_ms,
+                        arrival_ms=arrival_ms,
+                    ),
+                ),
+            )
+            events.append(
+                RebalanceEvent(
+                    kind=RebalanceEventKind.TRANSFER_INITIATED,
+                    asset=asset_key,
+                    from_exchange=donor,
+                    to_exchange=target_exchange,
+                    send_amount=send_amount,
+                    receive_amount=receive_amount,
+                    fee_amount=fee_amount,
+                    network=network,
+                    delay_ms=delay_ms,
+                )
+            )
+
+        return any_delayed, events, max_delay_ms
 
     def _schedule_or_execute_rebalance(
         self,
@@ -422,224 +695,64 @@ class PortfolioLedger:
         target_wallet = self._balances[target_exchange]
         current = target_wallet.get(asset_key, ZERO)
         deficit = required_amount - current
-        events: list[RebalanceEvent] = []
         if deficit <= ZERO:
-            return None, None, events
+            return None, None, []
 
-        if self._rebalance_delay_ms > 0 and self._has_in_transit_transfer(target_exchange, asset_key):
+        if self._has_in_transit_transfer(target_exchange, asset_key):
             return (
                 ExecutionErrorCode.REBALANCE_IN_TRANSIT,
                 f"Rebalance transfer for {asset_key} to {target_exchange} already in transit "
                 f"(have {current}, need {required_amount})",
-                events,
+                [],
             )
 
         num_exchanges = max(len(self._balances), 1)
-        total_all = self.total_asset_balance(asset_key)
-        target_level = (total_all / Decimal(num_exchanges)).quantize(
+        target_level = (self.total_asset_balance(asset_key) / Decimal(num_exchanges)).quantize(
             VOLUME_QUANTIZE,
             rounding=ROUND_DOWN,
         )
-        net_factor = ONE - self._rebalance_fee_pct
-        min_send = (
-            (deficit / net_factor).quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN) + VOLUME_QUANTIZE
-            if self._rebalance_fee_pct > ZERO
-            else deficit
+        donors, donor_checks, last_block_reason = self._select_rebalance_donors(
+            target_exchange=target_exchange,
+            asset_key=asset_key,
+            requested_amount=max(deficit, target_level - current),
         )
-        desired_total = max(min_send, target_level - current)
-        remaining_desired = desired_total
+        if self._rules_registry is not None and not donors:
+            return (
+                ExecutionErrorCode.TRANSFERS_SUSPENDED,
+                last_block_reason
+                or f"Rebalance blocked: transfers unavailable for {asset_key} to {target_exchange}",
+                [],
+            )
 
-        donors = sorted(
-            (ex for ex in self._balances if ex != target_exchange),
-            key=lambda ex: self._balances[ex].get(asset_key, ZERO),
-            reverse=True,
+        donor_virtual, planned_transfers, total_receive = self._plan_donor_transfers(
+            donors=donors,
+            donor_checks=donor_checks,
+            asset_key=asset_key,
+            deficit=deficit,
+            target_level=target_level,
+            current=current,
         )
-
-        effective_delay_ms = self._rebalance_delay_ms
-        network_flat_fee: Decimal | None = None
-        selected_network: str | None = None
-        if self._rules_registry is not None:
-            allowed_donors: list[ExchangeId] = []
-            last_block_reason: str | None = None
-            for donor in donors:
-                donor_bal = self._balances[donor].get(asset_key, ZERO)
-                if donor_bal <= ZERO:
-                    continue
-                check = self._rules_registry.check_transfer(
-                    asset=asset_key,
-                    from_exchange=donor,
-                    to_exchange=target_exchange,
-                    amount=min(donor_bal, max(deficit, target_level - current)),
-                    fallback_delay_ms=self._rebalance_delay_ms,
-                    fallback_fee_pct=self._rebalance_fee_pct,
-                    require_known_wallets=self._require_known_wallets,
-                )
-                if check.allowed:
-                    allowed_donors.append(donor)
-                    if selected_network is None and check.network is not None:
-                        selected_network = check.network
-                        network_flat_fee = check.withdraw_fee_asset
-                        effective_delay_ms = check.estimated_delay_ms
-                elif last_block_reason is None:
-                    last_block_reason = check.reason
-            if not allowed_donors:
-                return (
-                    ExecutionErrorCode.TRANSFERS_SUSPENDED,
-                    last_block_reason
-                    or f"Rebalance blocked: transfers unavailable for {asset_key} to {target_exchange}",
-                    events,
-                )
-            donors = allowed_donors
-
-        if network_flat_fee is not None and network_flat_fee > ZERO:
-            min_send = deficit + network_flat_fee
-            desired_total = max(min_send, target_level - current)
-            remaining_desired = desired_total
-
-        moved_parts: list[tuple[ExchangeId, Decimal]] = []
-        donor_virtual: dict[ExchangeId, Decimal] = {
-            donor: self._balances[donor].get(asset_key, ZERO) for donor in donors
-        }
-
-        for donor in donors:
-            if remaining_desired <= ZERO:
-                break
-            donor_bal = donor_virtual[donor]
-            surplus = donor_bal - target_level
-            if surplus <= ZERO:
-                continue
-            transfer = min(surplus, remaining_desired)
-            donor_virtual[donor] = donor_bal - transfer
-            moved_parts.append((donor, transfer))
-            remaining_desired -= transfer
-
-        moved_so_far = sum((amt for _, amt in moved_parts), ZERO)
-        still_needed = min_send - moved_so_far
-        if still_needed > ZERO:
-            for donor in donors:
-                if still_needed <= ZERO:
-                    break
-                donor_bal = donor_virtual[donor]
-                if donor_bal <= ZERO:
-                    continue
-                transfer = min(donor_bal, still_needed)
-                donor_virtual[donor] = donor_bal - transfer
-                moved_parts.append((donor, transfer))
-                still_needed -= transfer
-
-        planned_transfers: list[tuple[ExchangeId, Decimal, Decimal, Decimal]] = []
-        total_receive = ZERO
-        for idx, (donor, send_amount) in enumerate(moved_parts):
-            if (
-                effective_delay_ms == 0
-                and self._rebalance_fee_pct == ZERO
-                and (network_flat_fee is None or network_flat_fee == ZERO)
-            ):
-                fee_amount = ZERO
-            elif network_flat_fee is not None and network_flat_fee > ZERO and idx == 0:
-                fee_amount = min(
-                    send_amount,
-                    network_flat_fee.quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN),
-                )
-            else:
-                fee_amount = (send_amount * self._rebalance_fee_pct).quantize(
-                    VOLUME_QUANTIZE,
-                    rounding=ROUND_DOWN,
-                )
-            receive_amount = send_amount - fee_amount
-            planned_transfers.append((donor, send_amount, receive_amount, fee_amount))
-            total_receive += receive_amount
-
         if current + total_receive < required_amount:
             return (
                 ExecutionErrorCode.INSUFFICIENT_BALANCE,
                 f"Insufficient {asset_key} balance across exchanges after transfer fee: "
                 f"can reach {current + total_receive}, need {required_amount}",
-                events,
+                [],
             )
 
-        for donor, new_bal in donor_virtual.items():
-            self._balances[donor][asset_key] = new_bal
-
-        if (
-            effective_delay_ms == 0
-            and self._rebalance_fee_pct == ZERO
-            and (network_flat_fee is None or network_flat_fee == ZERO)
-        ):
-            for donor, send_amount, _, _ in planned_transfers:
-                target_wallet[asset_key] = target_wallet.get(asset_key, ZERO) + send_amount
-                events.append(
-                    RebalanceEvent(
-                        kind="rebalanced",
-                        asset=asset_key,
-                        from_exchange=donor,
-                        to_exchange=target_exchange,
-                        send_amount=send_amount,
-                        receive_amount=send_amount,
-                        fee_amount=ZERO,
-                        network=selected_network,
-                    )
-                )
-            return None, None, events
-
-        arrival_ms = now_ms + effective_delay_ms
-        ref_price_usdt = self._asset_reference_prices.get(asset_key, ZERO)
-        for donor, send_amount, receive_amount, fee_amount in planned_transfers:
-            if effective_delay_ms == 0:
-                target_wallet[asset_key] = target_wallet.get(asset_key, ZERO) + receive_amount
-                self._record_rebalance_fee(
-                    asset=asset_key,
-                    from_exchange=donor,
-                    to_exchange=target_exchange,
-                    fee_amount=fee_amount,
-                    reference_price_usdt=ref_price_usdt,
-                    timestamp_ms=now_ms,
-                )
-                events.append(
-                    RebalanceEvent(
-                        kind="rebalanced",
-                        asset=asset_key,
-                        from_exchange=donor,
-                        to_exchange=target_exchange,
-                        send_amount=send_amount,
-                        receive_amount=receive_amount,
-                        fee_amount=fee_amount,
-                        network=selected_network,
-                    )
-                )
-            else:
-                self._pending_transfers.append(
-                    PendingTransfer(
-                        asset=asset_key,
-                        from_exchange=donor,
-                        to_exchange=target_exchange,
-                        send_amount=send_amount,
-                        receive_amount=receive_amount,
-                        fee_amount=fee_amount,
-                        reference_price_usdt=ref_price_usdt,
-                        initiated_at_ms=now_ms,
-                        arrival_ms=arrival_ms,
-                    )
-                )
-                events.append(
-                    RebalanceEvent(
-                        kind="transfer_initiated",
-                        asset=asset_key,
-                        from_exchange=donor,
-                        to_exchange=target_exchange,
-                        send_amount=send_amount,
-                        receive_amount=receive_amount,
-                        fee_amount=fee_amount,
-                        network=selected_network,
-                        delay_ms=effective_delay_ms,
-                    )
-                )
-
-        if effective_delay_ms > 0:
+        any_delayed, events, max_delay_ms = self._commit_planned_transfers(
+            target_exchange=target_exchange,
+            target_wallet=target_wallet,
+            asset_key=asset_key,
+            donor_virtual=donor_virtual,
+            planned_transfers=planned_transfers,
+            now_ms=now_ms,
+        )
+        if any_delayed:
             return (
                 ExecutionErrorCode.REBALANCE_IN_TRANSIT,
                 f"Rebalance transfer initiated for {asset_key} to {target_exchange} "
-                f"(arrives in {effective_delay_ms}ms)",
+                f"(arrives in {max_delay_ms}ms)",
                 events,
             )
         return None, None, events
@@ -661,7 +774,8 @@ class PortfolioLedger:
 
         can_cover_quote = buy_wallet.get(quote_asset, ZERO) >= required_quote_on_buy or (
             self._auto_rebalance
-            and self.total_asset_balance(quote_asset) >= required_quote_on_buy
+            and (self.total_asset_balance(quote_asset) + self.in_transit_asset_balance(quote_asset))
+            >= required_quote_on_buy
         )
         if not can_cover_quote:
             return BalanceReservationResult(
@@ -675,7 +789,8 @@ class PortfolioLedger:
 
         can_cover_base = sell_wallet.get(base_asset, ZERO) >= required_base_on_sell or (
             self._auto_rebalance
-            and self.total_asset_balance(base_asset) >= required_base_on_sell
+            and (self.total_asset_balance(base_asset) + self.in_transit_asset_balance(base_asset))
+            >= required_base_on_sell
         )
         if not can_cover_base:
             return BalanceReservationResult(

@@ -23,7 +23,7 @@ from arb_bot.core.portfolio import (
     PortfolioValuation,
     SettledRebalanceFee,
 )
-from arb_bot.core.types import ZERO, ExchangeId, Side
+from arb_bot.core.types import ZERO, ExchangeId, ExecutionStatus, Side
 
 
 class ExchangeFeed(ABC):
@@ -237,9 +237,9 @@ class ExecutionEngine(ABC):
         now_ms: int | None = None,
         defer_one_leg_unwind: bool = False,
         update_rate: Decimal | None = None,
-    ) -> tuple[ExecutionResult | None, DeferredUnwindContext | None]:
-        """Execute primary legs, optionally returning a DeferredUnwindContext."""
-        result = await self.execute_arbitrage(
+    ) -> ExecutionResult | DeferredUnwindContext:
+        """Execute primary legs, returning an ExecutionResult or a DeferredUnwindContext."""
+        return await self.execute_arbitrage(
             signal,
             buy_quote=buy_quote,
             sell_quote=sell_quote,
@@ -250,7 +250,6 @@ class ExecutionEngine(ABC):
             now_ms=now_ms,
             update_rate=update_rate,
         )
-        return result, None
 
     def complete_deferred_unwind(
         self,
@@ -317,8 +316,13 @@ class TradeRepository(ABC):
         """Persist a single execution result asynchronously."""
 
     @abstractmethod
-    async def get_recent_trades(self, limit: int) -> list[ExecutionResult]:
-        """Retrieve up to `limit` most recent execution results."""
+    async def get_recent_trades(
+        self,
+        limit: int,
+        *,
+        status: ExecutionStatus | None = None,
+    ) -> list[ExecutionResult]:
+        """Retrieve up to `limit` most recent execution results, optionally filtered by status."""
 
     async def save_rebalance_fee(self, fee: SettledRebalanceFee) -> None:
         """Persist a settled rebalance transfer fee in USDT."""

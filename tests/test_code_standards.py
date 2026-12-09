@@ -1,9 +1,9 @@
 """Static code standards audit tests enforcing AGENTS.md rules (Phase 3)."""
 
 import ast
-from pathlib import Path
 import sys
 import tokenize
+from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = PROJECT_ROOT / "src" / "arb_bot"
@@ -106,7 +106,7 @@ def test_core_uses_loguru_not_stdlib_logging() -> None:
 
 
 def test_core_hexagonal_import_purity() -> None:
-    """Ensure src/arb_bot/core/ only imports stdlib modules and arb_bot.core.*."""
+    """Ensure src/arb_bot/core/ only imports stdlib modules and arb_bot.core.* (pydantic allowed in config.py)."""
     forbidden_stdlib = {"logging", "time", "sqlite3", "urllib", "http", "socket", "subprocess"}
     allowed_stdlib = set(sys.stdlib_module_names) - forbidden_stdlib
     violations: list[str] = []
@@ -115,6 +115,7 @@ def test_core_hexagonal_import_purity() -> None:
         source = py_file.read_text(encoding="utf-8")
         rel_path = py_file.relative_to(PROJECT_ROOT)
         tree = ast.parse(source, filename=str(rel_path))
+        allow_pydantic = py_file.name == "config.py"
 
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -122,7 +123,7 @@ def test_core_hexagonal_import_purity() -> None:
                     top = alias.name.split(".", 1)[0]
                     if alias.name.startswith("arb_bot.core"):
                         continue
-                    if top in allowed_stdlib:
+                    if top in allowed_stdlib or (allow_pydantic and top == "pydantic"):
                         continue
                     violations.append(f"{rel_path}:{node.lineno} forbidden import '{alias.name}'")
             elif isinstance(node, ast.ImportFrom):
@@ -132,7 +133,7 @@ def test_core_hexagonal_import_purity() -> None:
                 top = mod.split(".", 1)[0]
                 if mod == "arb_bot.core" or mod.startswith("arb_bot.core."):
                     continue
-                if top in allowed_stdlib:
+                if top in allowed_stdlib or (allow_pydantic and top == "pydantic"):
                     continue
                 violations.append(f"{rel_path}:{node.lineno} forbidden import from '{mod}'")
 

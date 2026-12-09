@@ -15,7 +15,31 @@ VOLUME_QUANTIZE = Decimal("0.00000001")
 PRICE_QUANTIZE = Decimal("0.000000000001")
 
 
-class ExchangeId(StrEnum):
+class _ParseableStrEnum(StrEnum):
+    """Base StrEnum providing case-insensitive, whitespace-trimmed `.parse()`."""
+
+    @classmethod
+    def _invalid_value_message(cls, value: str) -> str:
+        valid = ", ".join(f"'{m.value}'" for m in cls)
+        return f"Invalid {cls.__name__} '{value}'; expected one of: {valid}."
+
+    @classmethod
+    def parse(cls, value: Self | str) -> Self:
+        """Parse a string or enum instance case-insensitively into `cls`."""
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, str):
+            raise ValueError(
+                f"{cls.__name__} must be str or {cls.__name__}, got {type(value).__name__}."
+            )
+        normalized = value.strip().lower()
+        try:
+            return cls(normalized)
+        except ValueError as exc:
+            raise ValueError(cls._invalid_value_message(value)) from exc
+
+
+class ExchangeId(_ParseableStrEnum):
     """Canonical spot exchange identifiers."""
 
     BINANCE = "binance"
@@ -23,90 +47,54 @@ class ExchangeId(StrEnum):
     OKX = "okx"
 
     @classmethod
-    def parse(cls, value: Self | str) -> Self:
-        """Parse an exchange name case-insensitively into ExchangeId."""
-        if isinstance(value, cls):
-            return value
-        if not isinstance(value, str):
-            raise ValueError(f"Exchange identifier must be str or ExchangeId, got {type(value).__name__}.")
-        normalized = value.strip().lower()
-        try:
-            return cls(normalized)
-        except ValueError as exc:
-            raise ValueError(f"Unsupported exchange '{value}'.") from exc
+    def _invalid_value_message(cls, value: str) -> str:
+        return f"Unsupported exchange '{value}'."
 
 
-class Side(StrEnum):
+class Side(_ParseableStrEnum):
     """Order execution side."""
 
     BUY = "buy"
     SELL = "sell"
 
     @classmethod
-    def parse(cls, value: Self | str) -> Self:
-        """Parse an order side case-insensitively into Side."""
-        if isinstance(value, cls):
-            return value
-        if not isinstance(value, str):
-            raise ValueError(f"Side must be str or Side, got {type(value).__name__}.")
-        normalized = value.strip().lower()
-        try:
-            return cls(normalized)
-        except ValueError as exc:
-            raise ValueError(f"Invalid side '{value}'; expected 'buy' or 'sell'.") from exc
+    def _invalid_value_message(cls, value: str) -> str:
+        return f"Invalid side '{value}'; expected 'buy' or 'sell'."
 
 
-class OrderType(StrEnum):
+class OrderType(_ParseableStrEnum):
     """Supported execution order types."""
 
     MARKET = "market"
     LIMIT_IOC = "limit_ioc"
 
     @classmethod
-    def parse(cls, value: Self | str) -> Self:
-        """Parse an order type case-insensitively into OrderType."""
-        if isinstance(value, cls):
-            return value
-        if not isinstance(value, str):
-            raise ValueError(f"OrderType must be str or OrderType, got {type(value).__name__}.")
-        normalized = value.strip().lower()
-        try:
-            return cls(normalized)
-        except ValueError as exc:
-            raise ValueError(
-                f"Unsupported order_type '{value}'; expected 'market' or 'limit_ioc'."
-            ) from exc
+    def _invalid_value_message(cls, value: str) -> str:
+        return f"Unsupported order_type '{value}'; expected 'market' or 'limit_ioc'."
 
 
-class FeeMode(StrEnum):
+class FeeMode(_ParseableStrEnum):
     """Trading fee currency settlement convention."""
 
     QUOTE_ALWAYS = "quote_always"
     BASE_ON_BUY = "base_on_buy"
 
     @classmethod
-    def parse(cls, value: Self | str) -> Self:
-        """Parse a fee currency mode case-insensitively into FeeMode."""
-        if isinstance(value, cls):
-            return value
-        if not isinstance(value, str):
-            raise ValueError(f"FeeMode must be str or FeeMode, got {type(value).__name__}.")
-        normalized = value.strip().lower()
-        try:
-            return cls(normalized)
-        except ValueError as exc:
-            raise ValueError(
-                f"Unsupported fee_currency_mode '{value}'; expected 'quote_always' or 'base_on_buy'."
-            ) from exc
+    def _invalid_value_message(cls, value: str) -> str:
+        return f"Unsupported fee_currency_mode '{value}'; expected 'quote_always' or 'base_on_buy'."
 
 
-class ExecutionStatus(StrEnum):
+class ExecutionStatus(_ParseableStrEnum):
     """Explicit outcome variants for arbitrage execution."""
 
     FULL_ARBITRAGE = "full_arbitrage"
     ONE_LEG_UNWOUND = "one_leg_unwound"
     ONE_LEG_FAILED = "one_leg_failed"
     REJECTED_PRE_TRADE = "rejected_pre_trade"
+
+    @classmethod
+    def _invalid_value_message(cls, value: str) -> str:
+        return f"Unsupported execution status '{value}'."
 
     @property
     def is_full_success(self) -> bool:
@@ -122,23 +110,8 @@ class ExecutionStatus(StrEnum):
             ExecutionStatus.ONE_LEG_FAILED,
         )
 
-    @classmethod
-    def parse(cls, value: Self | str) -> Self:
-        """Parse an execution status case-insensitively into ExecutionStatus."""
-        if isinstance(value, cls):
-            return value
-        if not isinstance(value, str):
-            raise ValueError(
-                f"ExecutionStatus must be str or ExecutionStatus, got {type(value).__name__}."
-            )
-        normalized = value.strip().lower()
-        try:
-            return cls(normalized)
-        except ValueError as exc:
-            raise ValueError(f"Unsupported execution status '{value}'.") from exc
 
-
-class LatencyMode(StrEnum):
+class LatencyMode(_ParseableStrEnum):
     """Latency simulation operating mode."""
 
     LIVE = "live"
@@ -146,39 +119,31 @@ class LatencyMode(StrEnum):
     STATIC = "static"
 
     @classmethod
-    def parse(cls, value: Self | str) -> Self:
-        """Parse a latency mode case-insensitively into LatencyMode."""
-        if isinstance(value, cls):
-            return value
-        if not isinstance(value, str):
-            raise ValueError(f"LatencyMode must be str or LatencyMode, got {type(value).__name__}.")
-        normalized = value.strip().lower()
-        try:
-            return cls(normalized)
-        except ValueError as exc:
-            raise ValueError(
-                f"Invalid latency_mode '{value}'; expected 'live', 'hybrid', or 'static'."
-            ) from exc
+    def _invalid_value_message(cls, value: str) -> str:
+        return f"Invalid latency_mode '{value}'; expected 'live', 'hybrid', or 'static'."
 
 
-class LatencyLeg(StrEnum):
+class LatencyLeg(_ParseableStrEnum):
     """Latency sampling leg type."""
 
     ORDER = "order"
     FEED = "feed"
 
     @classmethod
-    def parse(cls, value: Self | str) -> Self:
-        """Parse a latency leg case-insensitively into LatencyLeg."""
-        if isinstance(value, cls):
-            return value
-        if not isinstance(value, str):
-            raise ValueError(f"LatencyLeg must be str or LatencyLeg, got {type(value).__name__}.")
-        normalized = value.strip().lower()
-        try:
-            return cls(normalized)
-        except ValueError as exc:
-            raise ValueError(f"Invalid latency leg '{value}'; expected 'order' or 'feed'.") from exc
+    def _invalid_value_message(cls, value: str) -> str:
+        return f"Invalid latency leg '{value}'; expected 'order' or 'feed'."
+
+
+class RebalanceEventKind(_ParseableStrEnum):
+    """Lifecycle stages for portfolio rebalance events."""
+
+    REBALANCED = "rebalanced"
+    TRANSFER_INITIATED = "transfer_initiated"
+    TRANSFER_SETTLED = "transfer_settled"
+
+    @classmethod
+    def _invalid_value_message(cls, value: str) -> str:
+        return f"Invalid rebalance event kind '{value}'."
 
 
 def to_strict_decimal(

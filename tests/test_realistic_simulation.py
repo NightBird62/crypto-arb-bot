@@ -1,11 +1,11 @@
 """Tests for realistic exchange simulation: latency models, book slippage, and delayed execution."""
 
 import asyncio
+import json
+import time
 from collections.abc import AsyncIterator
 from decimal import Decimal
-import json
 from pathlib import Path
-import time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -28,9 +28,8 @@ from arb_bot.core.market_impact import (
 )
 from arb_bot.core.market_state import MarketState
 from arb_bot.core.models import ExchangeTelemetry, OrderBookSnapshot, Quote, TradeSignal
-from arb_bot.core.types import ExchangeId, ExecutionStatus
 from arb_bot.core.portfolio import SettledRebalanceFee
-from arb_bot.core.types import ExchangeId
+from arb_bot.core.types import ExchangeId, ExecutionStatus
 from arb_bot.services.engine import load_config, run_engine
 from arb_bot.services.ingestor import build_feeds
 

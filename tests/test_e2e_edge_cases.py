@@ -1,17 +1,16 @@
 """Whole-app end-to-end edge-case and profitability verification tests.
 
-Exercises the full production `config/config.yaml` (all Phase 1–3 realism enabled)
+Exercises the full production `config/config.yaml` (all Phase 1-3 realism enabled)
 across edge cases: cold-start fail-closed warm-up, extreme clock skew, thin L2 books
 under 50% top-of-book haircut, mild arrival drift absorbed by tuned IOC slippage,
 suspended wallets, delayed one-leg unwinds, MTM snapshots, and admin CLI reporting.
 """
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from decimal import Decimal
 from pathlib import Path
-import time
-from typing import Any
 
 import pytest
 
@@ -62,7 +61,7 @@ async def test_whole_app_edge_cases_and_profitability_with_production_config(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     cfg = load_config("config/config.yaml")
-    # Verify all Phase 1–3 realism settings remain strictly enabled in production config
+    # Verify all Phase 1-3 realism settings remain strictly enabled in production config
     assert cfg["simulation"]["latency_mode"] == "live"
     assert cfg["simulation"]["min_live_rtt_samples"] == 5
     assert Decimal(cfg["simulation"]["top_of_book_liquidity_ratio"]) == Decimal("0.50")
@@ -146,7 +145,14 @@ async def test_whole_app_edge_cases_and_profitability_with_production_config(
                     deposit_enabled=True,
                     withdraw_enabled=True,
                     withdraw_status_known=True,
-                    networks=(CoinNetworkInfo(network="SOL", deposit_enabled=True, withdraw_enabled=True, withdraw_fee=Decimal("0.005")),),
+                    networks=(
+                        CoinNetworkInfo(
+                            network="SOL",
+                            deposit_enabled=True,
+                            withdraw_enabled=True,
+                            withdraw_fee=Decimal("0.005"),
+                        ),
+                    ),
                 ),
                 CoinTransferRules(
                     exchange="bybit",
@@ -154,7 +160,14 @@ async def test_whole_app_edge_cases_and_profitability_with_production_config(
                     deposit_enabled=True,
                     withdraw_enabled=True,
                     withdraw_status_known=False,
-                    networks=(CoinNetworkInfo(network="SOL", deposit_enabled=True, withdraw_enabled=True, withdraw_fee=Decimal("0")),),
+                    networks=(
+                        CoinNetworkInfo(
+                            network="SOL",
+                            deposit_enabled=True,
+                            withdraw_enabled=True,
+                            withdraw_fee=Decimal("0"),
+                        ),
+                    ),
                 ),
                 CoinTransferRules(
                     exchange="binance",
@@ -162,7 +175,14 @@ async def test_whole_app_edge_cases_and_profitability_with_production_config(
                     deposit_enabled=True,
                     withdraw_enabled=True,
                     withdraw_status_known=True,
-                    networks=(CoinNetworkInfo(network="ARBITRUM", deposit_enabled=True, withdraw_enabled=True, withdraw_fee=Decimal("0.8")),),
+                    networks=(
+                        CoinNetworkInfo(
+                            network="ARBITRUM",
+                            deposit_enabled=True,
+                            withdraw_enabled=True,
+                            withdraw_fee=Decimal("0.8"),
+                        ),
+                    ),
                 ),
                 CoinTransferRules(
                     exchange="bybit",
@@ -170,7 +190,14 @@ async def test_whole_app_edge_cases_and_profitability_with_production_config(
                     deposit_enabled=True,
                     withdraw_enabled=True,
                     withdraw_status_known=False,
-                    networks=(CoinNetworkInfo(network="ARBI", deposit_enabled=True, withdraw_enabled=True, withdraw_fee=Decimal("0")),),
+                    networks=(
+                        CoinNetworkInfo(
+                            network="ARBI",
+                            deposit_enabled=True,
+                            withdraw_enabled=True,
+                            withdraw_fee=Decimal("0"),
+                        ),
+                    ),
                 ),
                 # Suspended wallet for RUNE must be blocked cleanly without DB spam
                 CoinTransferRules(
@@ -193,7 +220,14 @@ async def test_whole_app_edge_cases_and_profitability_with_production_config(
                     deposit_enabled=True,
                     withdraw_enabled=True,
                     withdraw_status_known=True,
-                    networks=(CoinNetworkInfo(network="ARBITRUM", deposit_enabled=True, withdraw_enabled=True, withdraw_fee=Decimal("0.3")),),
+                    networks=(
+                        CoinNetworkInfo(
+                            network="ARBITRUM",
+                            deposit_enabled=True,
+                            withdraw_enabled=True,
+                            withdraw_fee=Decimal("0.3"),
+                        ),
+                    ),
                 ),
                 CoinTransferRules(
                     exchange="bybit",
@@ -201,7 +235,14 @@ async def test_whole_app_edge_cases_and_profitability_with_production_config(
                     deposit_enabled=True,
                     withdraw_enabled=True,
                     withdraw_status_known=False,
-                    networks=(CoinNetworkInfo(network="ARBI", deposit_enabled=True, withdraw_enabled=True, withdraw_fee=Decimal("0")),),
+                    networks=(
+                        CoinNetworkInfo(
+                            network="ARBI",
+                            deposit_enabled=True,
+                            withdraw_enabled=True,
+                            withdraw_fee=Decimal("0"),
+                        ),
+                    ),
                 ),
             ]
 

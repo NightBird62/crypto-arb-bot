@@ -293,6 +293,11 @@ def test_app_config_parses_production_yaml_and_rejects_invalid_mapping() -> None
     with pytest.raises(ConfigValidationError):
         AppConfig.from_mapping(bad)
 
+    unknown_key = dict(raw)
+    unknown_key["unexpected_section"] = {"foo": 1}
+    with pytest.raises(ConfigValidationError):
+        AppConfig.from_mapping(unknown_key)
+
 
 @pytest.mark.asyncio
 async def test_process_quote_skips_balance_snapshot_until_potential_spread_exists() -> None:
@@ -386,7 +391,7 @@ async def test_process_quote_skips_balance_snapshot_until_potential_spread_exist
 
 
 def test_services_contain_no_concrete_adapter_isinstance_checks() -> None:
-    """Services must interact with adapters via interfaces, never isinstance(..., SqliteRepository|RedisBus|PaperExecutor)."""
+    """Services must interact via port interfaces, never isinstance(..., SqliteRepository|RedisBus|PaperExecutor)."""
     forbidden_names = {"SqliteRepository", "RedisBus", "PaperExecutor"}
     violations: list[str] = []
 

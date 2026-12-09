@@ -1,15 +1,83 @@
 """Telemetry, symbol rules, and wallet status synchronization service."""
 
+from dataclasses import replace
+
 from loguru import logger
-from redis.exceptions import RedisError
 
 from arb_bot.core.errors import DomainError
 from arb_bot.core.exchange_rules import ExchangeRulesRegistry
 from arb_bot.core.interfaces import MessageBus
 from arb_bot.core.latency import LatencyModel
 from arb_bot.core.market_state import MarketState
+from arb_bot.core.models import ExchangeTelemetry
 
-_SYNC_ERRORS = (RedisError, OSError, TimeoutError, ConnectionError, ValueError, DomainError)
+_SYNC_ERRORS = (OSError, ValueError, DomainError)
+
+
+def merge_exchange_telemetry(
+    ws_telemetry: ExchangeTelemetry | None,
+    rest_telemetry: ExchangeTelemetry | None,
+    *,
+    fallback_clock_offset_ms: int | None = None,
+) -> ExchangeTelemetry | None:
+    """Merge WebSocket feed telemetry and active REST RTT probe telemetry into one frame."""
+    if ws_telemetry is None and rest_telemetry is None:
+        return None
+    if ws_telemetry is None:
+        assert rest_telemetry is not None
+        resolved_offset = (
+            rest_telemetry.clock_offset_ms
+            if rest_telemetry.clock_offset_ms is not None
+            else fallback_clock_offset_ms
+        )
+        if resolved_offset == rest_telemetry.clock_offset_ms:
+            return rest_telemetry
+        return replace(rest_telemetry, clock_offset_ms=resolved_offset)
+    if rest_telemetry is None:
+        resolved_offset = (
+            ws_telemetry.clock_offset_ms
+            if ws_telemetry.clock_offset_ms is not None
+            else fallback_clock_offset_ms
+        )
+        if resolved_offset == ws_telemetry.clock_offset_ms:
+            return ws_telemetry
+        return replace(ws_telemetry, clock_offset_ms=resolved_offset)
+
+    resolved_offset = (
+        rest_telemetry.clock_offset_ms
+        if rest_telemetry.clock_offset_ms is not None
+        else (
+            ws_telemetry.clock_offset_ms
+            if ws_telemetry.clock_offset_ms is not None
+            else fallback_clock_offset_ms
+        )
+    )
+    return replace(
+        ws_telemetry,
+        rest_rtt_ms=rest_telemetry.rest_rtt_ms,
+        rest_rtt_samples=rest_telemetry.rest_rtt_samples,
+        clock_offset_ms=resolved_offset,
+        rest_updated_at_ms=rest_telemetry.rest_updated_at_ms,
+    )
+
+
+async def publish_merged_telemetry(
+    bus: MessageBus,
+    *,
+    ws_telemetry: ExchangeTelemetry | None,
+    rest_telemetry: ExchangeTelemetry | None,
+    fallback_clock_offset_ms: int | None = None,
+) -> ExchangeTelemetry | None:
+    """Merge WebSocket and REST telemetry and publish onto `bus` when non-empty."""
+    merged = merge_exchange_telemetry(
+        ws_telemetry,
+        rest_telemetry,
+        fallback_clock_offset_ms=fallback_clock_offset_ms,
+    )
+    if merged is None:
+        return None
+    await bus.publish_exchange_telemetry(merged)
+    return merged
 
 
 class TelemetrySyncService:

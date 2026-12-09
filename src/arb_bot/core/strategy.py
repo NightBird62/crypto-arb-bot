@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from decimal import Decimal
 
 from arb_bot.core.market_state import MarketSnapshot, MarketState
-from arb_bot.core.models import OrderBookLevel, TradeSignal
+from arb_bot.core.models import OrderBookLevel, Quote, TradeSignal
 from arb_bot.core.portfolio import PortfolioBalancesSnapshot
 from arb_bot.core.types import (
     HUNDRED,
@@ -12,6 +12,7 @@ from arb_bot.core.types import (
     TEN_THOUSAND,
     ZERO,
     ExchangeId,
+    Side,
     split_pair,
     to_strict_decimal,
 )
@@ -26,7 +27,12 @@ class ArbitrageStrategy:
         max_quote_age_ms: int = 2000,
         trade_size_usdt: Decimal | str = Decimal("50.0"),
         default_taker_fee: Decimal | str = Decimal("0.001"),
-        taker_fees: Mapping[ExchangeId | str, Decimal | str] | None = None,
+        taker_fees: (
+            Mapping[ExchangeId, Decimal | str]
+            | Mapping[ExchangeId, Decimal]
+            | Mapping[str, Decimal | str]
+            | None
+        ) = None,
         exchanges: Sequence[ExchangeId | str] = (ExchangeId.BINANCE, ExchangeId.BYBIT),
         max_quote_skew_ms: int | None = None,
         min_depth_multiplier: Decimal | str = Decimal("1"),
@@ -106,7 +112,12 @@ class ArbitrageStrategy:
         max_quote_age_ms: int | None = None,
         trade_size_usdt: Decimal | str | None = None,
         default_taker_fee: Decimal | str | None = None,
-        taker_fees: Mapping[ExchangeId | str, Decimal | str] | None = None,
+        taker_fees: (
+            Mapping[ExchangeId, Decimal | str]
+            | Mapping[ExchangeId, Decimal]
+            | Mapping[str, Decimal | str]
+            | None
+        ) = None,
         max_quote_skew_ms: int | None = None,
         min_depth_multiplier: Decimal | str | None = None,
         inventory_skew_max_bps: Decimal | str | None = None,
@@ -258,9 +269,7 @@ class ArbitrageStrategy:
     ) -> Decimal:
         if isinstance(exchange_balances, PortfolioBalancesSnapshot):
             return exchange_balances.get_balance(exchange, asset)
-        ex_map = exchange_balances.get(exchange)  # type: ignore[call-overload]
-        if ex_map is None:
-            ex_map = exchange_balances.get(exchange.value)  # type: ignore[call-overload]
+        ex_map = exchange_balances.get(exchange)
         if ex_map is None:
             return ZERO
         return ex_map.get(asset, ZERO)
@@ -333,6 +342,169 @@ class ArbitrageStrategy:
                     return True
         return False
 
+    def _resolve_leg_book_prices(
+        self,
+        market_state: MarketState | MarketSnapshot,
+        pair: str,
+        exchange: ExchangeId,
+        *,
+        side: Side,
+        top_price: Decimal,
+        target_vol: Decimal,
+        required_depth_vol: Decimal,
+        now_ms: int,
+    ) -> tuple[Decimal, Decimal] | None:
+        book = market_state.get_orderbook(pair, exchange)
+        if book is None:
+            return top_price, top_price
+        book_age_ms = now_ms - market_state.normalize_timestamp_ms(exchange, book.timestamp_ms)
+        if book_age_ms > self._max_quote_age_ms:
+            if self._min_depth_multiplier > ONE:
+                return None
+            return top_price, top_price
+
+        levels = book.asks if side is Side.BUY else book.bids
+        walked = self._walk_l2_levels(levels, target_vol)
+        if walked is None:
+            return None
+        eff_vwap, worst_px = walked
+        if self._min_depth_multiplier > ONE:
+            cushion_vol = (
+                (self._trade_size_usdt / eff_vwap) * self._min_depth_multiplier
+                if side is Side.BUY
+                else required_depth_vol
+            )
+            cushion = self._walk_l2_levels(levels, cushion_vol)
+            if cushion is None:
+                return None
+            _, worst_px = cushion
+        return eff_vwap, worst_px
+
+    def _evaluate_route(
+        self,
+        market_state: MarketState | MarketSnapshot,
+        pair: str,
+        *,
+        buy_exchange: ExchangeId,
+        buy_quote: Quote,
+        sell_exchange: ExchangeId,
+        sell_quote: Quote,
+        now_ms: int,
+        exchange_balances: (
+            PortfolioBalancesSnapshot
+            | Mapping[ExchangeId, Mapping[str, Decimal]]
+            | Mapping[str, Mapping[str, Decimal]]
+            | None
+        ),
+    ) -> TradeSignal | None:
+        if (
+            sell_quote.bid_price <= ZERO
+            or sell_quote.bid_volume <= ZERO
+            or sell_quote.bid_price <= buy_quote.ask_price
+        ):
+            return None
+        if not market_state.is_quote_fresh(sell_quote, self._max_quote_age_ms, now_ms=now_ms):
+            return None
+        if (
+            self._max_quote_skew_ms is not None
+            and market_state.quote_skew_ms(buy_quote, sell_quote) > self._max_quote_skew_ms
+        ):
+            return None
+
+        initial_vol = self._trade_size_usdt / buy_quote.ask_price
+        buy_resolved = self._resolve_leg_book_prices(
+            market_state,
+            pair,
+            buy_exchange,
+            side=Side.BUY,
+            top_price=buy_quote.ask_price,
+            target_vol=initial_vol,
+            required_depth_vol=initial_vol * self._min_depth_multiplier,
+            now_ms=now_ms,
+        )
+        if buy_resolved is None:
+            return None
+        eff_ask_vwap, worst_ask_px = buy_resolved
+
+        target_vol = self._trade_size_usdt / eff_ask_vwap
+        sell_resolved = self._resolve_leg_book_prices(
+            market_state,
+            pair,
+            sell_exchange,
+            side=Side.SELL,
+            top_price=sell_quote.bid_price,
+            target_vol=target_vol,
+            required_depth_vol=target_vol * self._min_depth_multiplier,
+            now_ms=now_ms,
+        )
+        if sell_resolved is None:
+            return None
+        eff_bid_vwap, worst_bid_px = sell_resolved
+
+        if eff_bid_vwap <= eff_ask_vwap or worst_bid_px <= worst_ask_px:
+            return None
+
+        fee_buy = self.get_taker_fee(buy_exchange)
+        fee_sell = self.get_taker_fee(sell_exchange)
+        spread_net_pct = (
+            self.calculate_net_spread(
+                ask_a=eff_ask_vwap,
+                bid_b=eff_bid_vwap,
+                taker_fee_a=fee_buy,
+                taker_fee_b=fee_sell,
+            )
+            * HUNDRED
+        )
+        route_min_spread_pct = self.get_effective_min_spread_pct(
+            pair, buy_exchange, sell_exchange, exchange_balances
+        )
+        _, _, expected_net_pnl = self.calculate_expected_net_pnl(
+            buy_price=eff_ask_vwap,
+            sell_price=eff_bid_vwap,
+            volume=target_vol,
+            buy_fee_rate=fee_buy,
+            sell_fee_rate=fee_sell,
+            slippage_buffer_bps=self._slippage_buffer_bps,
+        )
+        if spread_net_pct < route_min_spread_pct or expected_net_pnl <= self._min_profit_threshold_usdt:
+            return None
+
+        if worst_ask_px != eff_ask_vwap or worst_bid_px != eff_bid_vwap:
+            marginal_net_pct = (
+                self.calculate_net_spread(
+                    ask_a=worst_ask_px,
+                    bid_b=worst_bid_px,
+                    taker_fee_a=fee_buy,
+                    taker_fee_b=fee_sell,
+                )
+                * HUNDRED
+            )
+            marginal_vol = self._trade_size_usdt / worst_ask_px
+            _, _, marginal_expected_net_pnl = self.calculate_expected_net_pnl(
+                buy_price=worst_ask_px,
+                sell_price=worst_bid_px,
+                volume=marginal_vol,
+                buy_fee_rate=fee_buy,
+                sell_fee_rate=fee_sell,
+                slippage_buffer_bps=self._slippage_buffer_bps,
+            )
+            if (
+                marginal_net_pct < route_min_spread_pct
+                or marginal_expected_net_pnl <= self._min_profit_threshold_usdt
+            ):
+                return None
+
+        return TradeSignal(
+            pair=pair,
+            buy_exchange=buy_exchange,
+            sell_exchange=sell_exchange,
+            buy_price=worst_ask_px,
+            sell_price=worst_bid_px,
+            spread_net_pct=spread_net_pct,
+            estimated_profit_usdt=expected_net_pnl,
+            timestamp_ms=now_ms,
+        )
+
     def evaluate(
         self,
         market_state: MarketState | MarketSnapshot,
@@ -352,154 +524,33 @@ class ArbitrageStrategy:
             return None
 
         best_signal: TradeSignal | None = None
-
         for buy_exchange in self._exchanges:
             buy_quote = pair_quotes.get(buy_exchange)
-            if buy_quote is None:
-                continue
-            if not market_state.is_quote_fresh(buy_quote, self._max_quote_age_ms, now_ms=now_ms):
-                continue
-            if buy_quote.ask_price <= ZERO or buy_quote.ask_volume <= ZERO:
+            if (
+                buy_quote is None
+                or buy_quote.ask_price <= ZERO
+                or buy_quote.ask_volume <= ZERO
+                or not market_state.is_quote_fresh(buy_quote, self._max_quote_age_ms, now_ms=now_ms)
+            ):
                 continue
 
             for sell_exchange in self._exchanges:
                 if sell_exchange == buy_exchange:
                     continue
-
                 sell_quote = pair_quotes.get(sell_exchange)
                 if sell_quote is None:
                     continue
-                if not market_state.is_quote_fresh(sell_quote, self._max_quote_age_ms, now_ms=now_ms):
-                    continue
-                if sell_quote.bid_price <= ZERO or sell_quote.bid_volume <= ZERO:
-                    continue
-                if sell_quote.bid_price <= buy_quote.ask_price:
-                    continue
-
-                if self._max_quote_skew_ms is not None:
-                    skew_ms = market_state.quote_skew_ms(buy_quote, sell_quote)
-                    if skew_ms > self._max_quote_skew_ms:
-                        continue
-
-                fee_buy = self.get_taker_fee(buy_exchange)
-                fee_sell = self.get_taker_fee(sell_exchange)
-
-                target_vol = self._trade_size_usdt / buy_quote.ask_price
-                required_depth_vol = target_vol * self._min_depth_multiplier
-
-                eff_ask_vwap = buy_quote.ask_price
-                worst_ask_px = buy_quote.ask_price
-                buy_book = market_state.get_orderbook(pair, buy_exchange)
-                if (
-                    buy_book is not None
-                    and (
-                        now_ms
-                        - market_state.normalize_timestamp_ms(buy_exchange, buy_book.timestamp_ms)
-                    )
-                    <= self._max_quote_age_ms
-                ):
-                    walked_buy = self._walk_l2_levels(buy_book.asks, target_vol)
-                    if walked_buy is None:
-                        continue
-                    eff_ask_vwap, worst_ask_px = walked_buy
-                    if self._min_depth_multiplier > ONE:
-                        cushion_buy = self._walk_l2_levels(buy_book.asks, required_depth_vol)
-                        if cushion_buy is None:
-                            continue
-                        _, worst_ask_px = cushion_buy
-                    target_vol = self._trade_size_usdt / eff_ask_vwap
-                    required_depth_vol = target_vol * self._min_depth_multiplier
-
-                eff_bid_vwap = sell_quote.bid_price
-                worst_bid_px = sell_quote.bid_price
-                sell_book = market_state.get_orderbook(pair, sell_exchange)
-                if (
-                    sell_book is not None
-                    and (
-                        now_ms
-                        - market_state.normalize_timestamp_ms(sell_exchange, sell_book.timestamp_ms)
-                    )
-                    <= self._max_quote_age_ms
-                ):
-                    walked_sell = self._walk_l2_levels(sell_book.bids, target_vol)
-                    if walked_sell is None:
-                        continue
-                    eff_bid_vwap, worst_bid_px = walked_sell
-                    if self._min_depth_multiplier > ONE:
-                        cushion_sell = self._walk_l2_levels(sell_book.bids, required_depth_vol)
-                        if cushion_sell is None:
-                            continue
-                        _, worst_bid_px = cushion_sell
-
-                if eff_bid_vwap <= eff_ask_vwap or worst_bid_px <= worst_ask_px:
-                    continue
-
-                net_spread = self.calculate_net_spread(
-                    ask_a=eff_ask_vwap,
-                    bid_b=eff_bid_vwap,
-                    taker_fee_a=fee_buy,
-                    taker_fee_b=fee_sell,
-                )
-                spread_net_pct = net_spread * HUNDRED
-                route_min_spread_pct = self.get_effective_min_spread_pct(
+                candidate = self._evaluate_route(
+                    market_state,
                     pair,
-                    buy_exchange,
-                    sell_exchange,
-                    exchange_balances,
-                )
-
-                _, _, expected_net_pnl = self.calculate_expected_net_pnl(
-                    buy_price=eff_ask_vwap,
-                    sell_price=eff_bid_vwap,
-                    volume=target_vol,
-                    buy_fee_rate=fee_buy,
-                    sell_fee_rate=fee_sell,
-                    slippage_buffer_bps=self._slippage_buffer_bps,
-                )
-
-                if (
-                    spread_net_pct < route_min_spread_pct
-                    or expected_net_pnl <= self._min_profit_threshold_usdt
-                ):
-                    continue
-
-                if worst_ask_px != eff_ask_vwap or worst_bid_px != eff_bid_vwap:
-                    marginal_net_pct = (
-                        self.calculate_net_spread(
-                            ask_a=worst_ask_px,
-                            bid_b=worst_bid_px,
-                            taker_fee_a=fee_buy,
-                            taker_fee_b=fee_sell,
-                        )
-                        * HUNDRED
-                    )
-                    marginal_vol = self._trade_size_usdt / worst_ask_px
-                    _, _, marginal_expected_net_pnl = self.calculate_expected_net_pnl(
-                        buy_price=worst_ask_px,
-                        sell_price=worst_bid_px,
-                        volume=marginal_vol,
-                        buy_fee_rate=fee_buy,
-                        sell_fee_rate=fee_sell,
-                        slippage_buffer_bps=self._slippage_buffer_bps,
-                    )
-                    if (
-                        marginal_net_pct < route_min_spread_pct
-                        or marginal_expected_net_pnl <= self._min_profit_threshold_usdt
-                    ):
-                        continue
-
-                candidate = TradeSignal(
-                    pair=pair,
                     buy_exchange=buy_exchange,
+                    buy_quote=buy_quote,
                     sell_exchange=sell_exchange,
-                    buy_price=worst_ask_px,
-                    sell_price=worst_bid_px,
-                    spread_net_pct=spread_net_pct,
-                    estimated_profit_usdt=expected_net_pnl,
-                    timestamp_ms=now_ms,
+                    sell_quote=sell_quote,
+                    now_ms=now_ms,
+                    exchange_balances=exchange_balances,
                 )
-
-                if (
+                if candidate is not None and (
                     best_signal is None
                     or candidate.estimated_profit_usdt > best_signal.estimated_profit_usdt
                 ):

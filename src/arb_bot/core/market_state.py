@@ -1,7 +1,7 @@
 """In-memory market state, immutable snapshots, clock-skew normalization, and L2 update rate."""
 
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from types import MappingProxyType
@@ -10,33 +10,6 @@ from arb_bot.core.models import OrderBookLevel, OrderBookSnapshot, Quote
 from arb_bot.core.types import THOUSAND, ZERO, ExchangeId, Side, to_strict_int
 
 MAX_L2_UPDATE_WINDOW_SAMPLES = 10_000
-
-
-class _FreshnessCheckDescriptor:
-    """Allows `is_quote_fresh` to be called on `MarketState`, `MarketSnapshot`, or class."""
-
-    def __get__(
-        self,
-        instance: "MarketState | MarketSnapshot | None",
-        owner: type["MarketState | MarketSnapshot"],
-    ) -> Callable[..., bool]:
-        def _is_quote_fresh(
-            quote: Quote,
-            max_age_ms: int,
-            *,
-            now_ms: int,
-        ) -> bool:
-            if max_age_ms < 0:
-                raise ValueError("max_age_ms must be non-negative.")
-            normalized_ts_ms = (
-                instance.normalize_quote_timestamp_ms(quote)
-                if instance is not None
-                else quote.timestamp_ms
-            )
-            age_ms = now_ms - normalized_ts_ms
-            return age_ms <= max_age_ms
-
-        return _is_quote_fresh
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +54,18 @@ class MarketSnapshot:
         """Retrieve all exchange quotes stored for a trading pair."""
         return self.quotes.get(symbol, MappingProxyType({}))
 
-    is_quote_fresh = _FreshnessCheckDescriptor()
+    @staticmethod
+    def is_quote_fresh_raw(quote: Quote, max_age_ms: int, *, now_ms: int) -> bool:
+        """Check `quote` freshness using its raw exchange timestamp without clock offsets."""
+        if max_age_ms < 0:
+            raise ValueError("max_age_ms must be non-negative.")
+        return (now_ms - quote.timestamp_ms) <= max_age_ms
+
+    def is_quote_fresh(self, quote: Quote, max_age_ms: int, *, now_ms: int) -> bool:
+        """Return True if `quote` is fresh relative to `now_ms` after clock normalization."""
+        if max_age_ms < 0:
+            raise ValueError("max_age_ms must be non-negative.")
+        return (now_ms - self.normalize_quote_timestamp_ms(quote)) <= max_age_ms
 
 
 class MarketState:
@@ -248,36 +232,51 @@ class MarketState:
 
         quote = self._quotes.get(symbol, {}).get(ex_id)
         if quote is not None:
-            if parsed_side is Side.BUY:
-                if new_top_vol is not None:
-                    updated_ask = (
-                        new_top_price
-                        if new_top_price is not None and new_top_price > quote.bid_price
-                        else quote.ask_price
-                    )
-                    updated_quote = replace(
-                        quote,
-                        ask_price=updated_ask,
-                        ask_volume=new_top_vol,
-                    )
-                else:
-                    rem_vol = max(ZERO, quote.ask_volume - volume)
-                    updated_quote = replace(quote, ask_volume=rem_vol)
-            else:
-                if new_top_vol is not None:
-                    updated_bid = (
-                        new_top_price
-                        if new_top_price is not None and new_top_price < quote.ask_price
-                        else quote.bid_price
-                    )
-                    updated_quote = replace(
-                        quote,
-                        bid_price=updated_bid,
-                        bid_volume=new_top_vol,
-                    )
-                else:
-                    rem_vol = max(ZERO, quote.bid_volume - volume)
-                    updated_quote = replace(quote, bid_volume=rem_vol)
-            self._quotes.setdefault(symbol, {})[ex_id] = updated_quote
+            self._quotes.setdefault(symbol, {})[ex_id] = self._consume_quote_side_liquidity(
+                quote,
+                side=parsed_side,
+                volume=volume,
+                new_top_price=new_top_price,
+                new_top_vol=new_top_vol,
+            )
 
-    is_quote_fresh = _FreshnessCheckDescriptor()
+    @staticmethod
+    def _consume_quote_side_liquidity(
+        quote: Quote,
+        *,
+        side: Side,
+        volume: Decimal,
+        new_top_price: Decimal | None,
+        new_top_vol: Decimal | None,
+    ) -> Quote:
+        if side is Side.BUY:
+            if new_top_vol is None:
+                return replace(quote, ask_volume=max(ZERO, quote.ask_volume - volume))
+            updated_ask = (
+                new_top_price
+                if new_top_price is not None and new_top_price > quote.bid_price
+                else quote.ask_price
+            )
+            return replace(quote, ask_price=updated_ask, ask_volume=new_top_vol)
+
+        if new_top_vol is None:
+            return replace(quote, bid_volume=max(ZERO, quote.bid_volume - volume))
+        updated_bid = (
+            new_top_price
+            if new_top_price is not None and new_top_price < quote.ask_price
+            else quote.bid_price
+        )
+        return replace(quote, bid_price=updated_bid, bid_volume=new_top_vol)
+
+    @staticmethod
+    def is_quote_fresh_raw(quote: Quote, max_age_ms: int, *, now_ms: int) -> bool:
+        """Check `quote` freshness using its raw exchange timestamp without clock offsets."""
+        if max_age_ms < 0:
+            raise ValueError("max_age_ms must be non-negative.")
+        return (now_ms - quote.timestamp_ms) <= max_age_ms
+
+    def is_quote_fresh(self, quote: Quote, max_age_ms: int, *, now_ms: int) -> bool:
+        """Return True if `quote` is fresh relative to `now_ms` after clock normalization."""
+        if max_age_ms < 0:
+            raise ValueError("max_age_ms must be non-negative.")
+        return (now_ms - self.normalize_quote_timestamp_ms(quote)) <= max_age_ms

@@ -1,8 +1,8 @@
 """Tests for real-market fidelity: exchange rounding, suspended wallets, and Shadow REST dispatch."""
 
+import json
 from dataclasses import replace
 from decimal import Decimal
-import json
 from unittest.mock import AsyncMock
 
 import pytest
@@ -156,8 +156,20 @@ def test_suspended_wallet_and_cross_exchange_network_matching() -> None:
             deposit_enabled=True,
             withdraw_enabled=True,
             networks=(
-                CoinNetworkInfo(network="ETH", deposit_enabled=True, withdraw_enabled=True, withdraw_fee=Decimal("5.0"), min_confirm=6),
-                CoinNetworkInfo(network="ARBI", deposit_enabled=True, withdraw_enabled=True, withdraw_fee=Decimal("0.3"), min_confirm=120),
+                CoinNetworkInfo(
+                    network="ETH",
+                    deposit_enabled=True,
+                    withdraw_enabled=True,
+                    withdraw_fee=Decimal("5.0"),
+                    min_confirm=6,
+                ),
+                CoinNetworkInfo(
+                    network="ARBI",
+                    deposit_enabled=True,
+                    withdraw_enabled=True,
+                    withdraw_fee=Decimal("0.3"),
+                    min_confirm=120,
+                ),
             ),
             withdraw_status_known=False,
         )
@@ -169,8 +181,20 @@ def test_suspended_wallet_and_cross_exchange_network_matching() -> None:
             deposit_enabled=True,
             withdraw_enabled=True,
             networks=(
-                CoinNetworkInfo(network="ETH", deposit_enabled=True, withdraw_enabled=True, withdraw_fee=Decimal("0.6"), min_confirm=6),
-                CoinNetworkInfo(network="ARBITRUM", deposit_enabled=True, withdraw_enabled=True, withdraw_fee=Decimal("0.3"), min_confirm=30),
+                CoinNetworkInfo(
+                    network="ETH",
+                    deposit_enabled=True,
+                    withdraw_enabled=True,
+                    withdraw_fee=Decimal("0.6"),
+                    min_confirm=6,
+                ),
+                CoinNetworkInfo(
+                    network="ARBITRUM",
+                    deposit_enabled=True,
+                    withdraw_enabled=True,
+                    withdraw_fee=Decimal("0.3"),
+                    min_confirm=30,
+                ),
             ),
             withdraw_status_known=True,
         )
@@ -216,7 +240,13 @@ async def test_paper_executor_blocks_rebalance_when_wallet_suspended_and_rounds_
         CoinTransferRules(exchange="binance", asset="RUNE", deposit_enabled=False, withdraw_enabled=False)
     )
     registry.update_wallet_rules(
-        CoinTransferRules(exchange="bybit", asset="RUNE", deposit_enabled=False, withdraw_enabled=False, withdraw_status_known=False)
+        CoinTransferRules(
+            exchange="bybit",
+            asset="RUNE",
+            deposit_enabled=False,
+            withdraw_enabled=False,
+            withdraw_status_known=False,
+        )
     )
 
     rest_client = SimulatedRestOrderClient(rules_registry=registry, order_type="limit_ioc")
@@ -367,7 +397,12 @@ async def test_public_rest_parsers_redis_roundtrip_and_rest_rtt_latency() -> Non
                 "quoteAssetPrecision": 8,
                 "filters": [
                     {"filterType": "PRICE_FILTER", "tickSize": "0.00100000"},
-                    {"filterType": "LOT_SIZE", "minQty": "0.10000000", "maxQty": "90000.00000000", "stepSize": "0.10000000"},
+                    {
+                        "filterType": "LOT_SIZE",
+                        "minQty": "0.10000000",
+                        "maxQty": "90000.00000000",
+                        "stepSize": "0.10000000",
+                    },
                     {"filterType": "NOTIONAL", "minNotional": "5.00000000"},
                 ],
             }
@@ -379,7 +414,12 @@ async def test_public_rest_parsers_redis_roundtrip_and_rest_rtt_latency() -> Non
                 {
                     "symbol": "RUNEUSDT",
                     "status": "Trading",
-                    "lotSizeFilter": {"basePrecision": "0.01", "quotePrecision": "0.000001", "minOrderQty": "0.01", "minOrderAmt": "5"},
+                    "lotSizeFilter": {
+                        "basePrecision": "0.01",
+                        "quotePrecision": "0.000001",
+                        "minOrderQty": "0.01",
+                        "minOrderAmt": "5",
+                    },
                     "priceFilter": {"tickSize": "0.0001"},
                 }
             ]
@@ -392,7 +432,14 @@ async def test_public_rest_parsers_redis_roundtrip_and_rest_rtt_latency() -> Non
                 "depositAllEnable": False,
                 "withdrawAllEnable": False,
                 "networkList": [
-                    {"network": "RUNE", "depositEnable": False, "withdrawEnable": False, "withdrawFee": "0.1", "withdrawMin": "0.2", "minConfirm": 4}
+                    {
+                        "network": "RUNE",
+                        "depositEnable": False,
+                        "withdrawEnable": False,
+                        "withdrawFee": "0.1",
+                        "withdrawMin": "0.2",
+                        "minConfirm": 4,
+                    }
                 ],
             }
         ]
@@ -420,7 +467,12 @@ async def test_public_rest_parsers_redis_roundtrip_and_rest_rtt_latency() -> Non
     wallet_store: dict[str, str] = {}
     mock_redis = AsyncMock()
 
-    async def _hset(name: str, key: str | None = None, value: str | None = None, mapping: dict[str, str] | None = None) -> int:
+    async def _hset(
+        name: str,
+        key: str | None = None,
+        value: str | None = None,
+        mapping: dict[str, str] | None = None,
+    ) -> int:
         target = rules_store if "rules" in name else wallet_store
         if mapping:
             target.update(mapping)
@@ -442,7 +494,13 @@ async def test_public_rest_parsers_redis_roundtrip_and_rest_rtt_latency() -> Non
 
     # HybridLatencyModel prioritizes live measured rest_rtt_ms for order leg
     latency = HybridLatencyModel(
-        profiles={"binance": ExchangeLatencyProfile(base_network_rtt_ms=80, order_processing_ms=20, fallback_jitter_ms=0)},
+        profiles={
+            "binance": ExchangeLatencyProfile(
+                base_network_rtt_ms=80,
+                order_processing_ms=20,
+                fallback_jitter_ms=0,
+            )
+        },
         seed=1,
     )
     latency.record_measurement("binance", network_rtt_ms=60, rest_rtt_ms=140, timestamp_ms=now_ms)
@@ -518,7 +576,15 @@ def test_fail_closed_unknown_wallets_and_arb_min_withdraw_pair_check() -> None:
             asset="USDT",
             deposit_enabled=True,
             withdraw_enabled=True,
-            networks=(CoinNetworkInfo(network="BSC", deposit_enabled=True, withdraw_enabled=True, withdraw_fee=Decimal("0.01"), min_withdraw=Decimal("3")),),
+            networks=(
+                CoinNetworkInfo(
+                    network="BSC",
+                    deposit_enabled=True,
+                    withdraw_enabled=True,
+                    withdraw_fee=Decimal("0.01"),
+                    min_withdraw=Decimal("3"),
+                ),
+            ),
             withdraw_status_known=True,
         )
     )
@@ -664,6 +730,7 @@ async def test_sighup_reloads_config_and_blocks_suspended_pairs_without_db_spam(
     import os
     import signal as sig_mod
     import time
+
     import yaml
 
     from arb_bot.adapters.storage.sqlite_repo import SqliteRepository
@@ -687,13 +754,23 @@ async def test_sighup_reloads_config_and_blocks_suspended_pairs_without_db_spam(
     cfg_file.write_text(yaml.safe_dump(cfg), encoding="utf-8")
 
     now_ms = int(time.time() * 1000)
+    def _wallet(ex: str, asset: str, dep: bool, wd: bool, known: bool) -> CoinTransferRules:
+        return CoinTransferRules(
+            exchange=ex,
+            asset=asset,
+            deposit_enabled=dep,
+            withdraw_enabled=wd,
+            withdraw_status_known=known,
+            updated_at_ms=now_ms,
+        )
+
     wallets = [
-        CoinTransferRules(exchange="binance", asset="RUNE", deposit_enabled=False, withdraw_enabled=False, withdraw_status_known=True, updated_at_ms=now_ms),
-        CoinTransferRules(exchange="bybit", asset="RUNE", deposit_enabled=False, withdraw_enabled=False, withdraw_status_known=False, updated_at_ms=now_ms),
-        CoinTransferRules(exchange="binance", asset="SOL", deposit_enabled=True, withdraw_enabled=True, withdraw_status_known=True, updated_at_ms=now_ms),
-        CoinTransferRules(exchange="bybit", asset="SOL", deposit_enabled=True, withdraw_enabled=True, withdraw_status_known=False, updated_at_ms=now_ms),
-        CoinTransferRules(exchange="binance", asset="USDT", deposit_enabled=True, withdraw_enabled=True, withdraw_status_known=True, updated_at_ms=now_ms),
-        CoinTransferRules(exchange="bybit", asset="USDT", deposit_enabled=True, withdraw_enabled=True, withdraw_status_known=False, updated_at_ms=now_ms),
+        _wallet("binance", "RUNE", False, False, True),
+        _wallet("bybit", "RUNE", False, False, False),
+        _wallet("binance", "SOL", True, True, True),
+        _wallet("bybit", "SOL", True, True, False),
+        _wallet("binance", "USDT", True, True, True),
+        _wallet("bybit", "USDT", True, True, False),
     ]
     cfg["pairs"] = ["SOL/USDT", "RUNE/USDT"]
     cfg_file.write_text(yaml.safe_dump(cfg), encoding="utf-8")
@@ -727,16 +804,28 @@ async def test_sighup_reloads_config_and_blocks_suspended_pairs_without_db_spam(
             await asyncio.sleep(0.05)
 
             ts = int(time.time() * 1000)
+
+            def _mk(ex: str, sym: str, bid: str, ask: str, vol: str) -> Quote:
+                return Quote(
+                    exchange=ex,
+                    symbol=sym,
+                    bid_price=Decimal(bid),
+                    bid_volume=Decimal(vol),
+                    ask_price=Decimal(ask),
+                    ask_volume=Decimal(vol),
+                    timestamp_ms=ts,
+                )
+
             # Suspended RUNE/USDT with +0.85% spread MUST be blocked (0 trades, 0 failed DB rows)
-            yield Quote(exchange="binance", symbol="RUNE/USDT", bid_price=Decimal("0.570"), bid_volume=Decimal("500"), ask_price=Decimal("0.571"), ask_volume=Decimal("500"), timestamp_ms=ts)
-            yield Quote(exchange="bybit", symbol="RUNE/USDT", bid_price=Decimal("0.576"), bid_volume=Decimal("500"), ask_price=Decimal("0.577"), ask_volume=Decimal("500"), timestamp_ms=ts)
+            yield _mk("binance", "RUNE/USDT", "0.570", "0.571", "500")
+            yield _mk("bybit", "RUNE/USDT", "0.576", "0.577", "500")
             # Open SOL/USDT with +0.40% spread MUST execute cleanly
-            yield Quote(exchange="binance", symbol="SOL/USDT", bid_price=Decimal("99.90"), bid_volume=Decimal("50"), ask_price=Decimal("100.00"), ask_volume=Decimal("50"), timestamp_ms=ts)
-            yield Quote(exchange="bybit", symbol="SOL/USDT", bid_price=Decimal("100.40"), bid_volume=Decimal("50"), ask_price=Decimal("100.50"), ask_volume=Decimal("50"), timestamp_ms=ts)
+            yield _mk("binance", "SOL/USDT", "99.90", "100.00", "50")
+            yield _mk("bybit", "SOL/USDT", "100.40", "100.50", "50")
             await asyncio.sleep(0.08)
             stop_ev.set()
 
-    # Register SIGHUP even with stop_event by passing stop_event=None? Wait: run_engine only registers SIGHUP when stop_event is None; let's test via SIGTERM shutdown!
+    # run_engine registers SIGHUP only when stop_event is None; stop via bus completion
     repo = SqliteRepository(db_path=db_file)
     await repo.initialize()
 
@@ -748,10 +837,22 @@ async def test_sighup_reloads_config_and_blocks_suspended_pairs_without_db_spam(
             await asyncio.sleep(0.05)
 
             ts = int(time.time() * 1000)
-            yield Quote(exchange="binance", symbol="RUNE/USDT", bid_price=Decimal("0.570"), bid_volume=Decimal("500"), ask_price=Decimal("0.571"), ask_volume=Decimal("500"), timestamp_ms=ts)
-            yield Quote(exchange="bybit", symbol="RUNE/USDT", bid_price=Decimal("0.576"), bid_volume=Decimal("500"), ask_price=Decimal("0.577"), ask_volume=Decimal("500"), timestamp_ms=ts)
-            yield Quote(exchange="binance", symbol="SOL/USDT", bid_price=Decimal("99.90"), bid_volume=Decimal("50"), ask_price=Decimal("100.00"), ask_volume=Decimal("50"), timestamp_ms=ts)
-            yield Quote(exchange="bybit", symbol="SOL/USDT", bid_price=Decimal("100.40"), bid_volume=Decimal("50"), ask_price=Decimal("100.50"), ask_volume=Decimal("50"), timestamp_ms=ts)
+
+            def _mk(ex: str, sym: str, bid: str, ask: str, vol: str) -> Quote:
+                return Quote(
+                    exchange=ex,
+                    symbol=sym,
+                    bid_price=Decimal(bid),
+                    bid_volume=Decimal(vol),
+                    ask_price=Decimal(ask),
+                    ask_volume=Decimal(vol),
+                    timestamp_ms=ts,
+                )
+
+            yield _mk("binance", "RUNE/USDT", "0.570", "0.571", "500")
+            yield _mk("bybit", "RUNE/USDT", "0.576", "0.577", "500")
+            yield _mk("binance", "SOL/USDT", "99.90", "100.00", "50")
+            yield _mk("bybit", "SOL/USDT", "100.40", "100.50", "50")
             await asyncio.sleep(0.08)
 
     await run_engine(
@@ -770,6 +871,7 @@ async def test_sighup_reloads_config_and_blocks_suspended_pairs_without_db_spam(
 
 def test_feeds_disable_fake_refresh_by_default_and_validate_orderbook_integrity() -> None:
     import time
+
     from arb_bot.adapters.exchanges.binance import BinanceFeed
     from arb_bot.adapters.exchanges.bybit import BybitFeed
     from arb_bot.services.ingestor import build_feeds, load_config
@@ -855,6 +957,7 @@ def test_feeds_disable_fake_refresh_by_default_and_validate_orderbook_integrity(
 @pytest.mark.asyncio
 async def test_circuit_breaker_liquidity_consumption_and_standing_leg_cooldown() -> None:
     import time
+
     from arb_bot.adapters.storage.sqlite_repo import SqliteRepository
     from arb_bot.core.market_state import MarketState
     from arb_bot.core.risk import RiskManager

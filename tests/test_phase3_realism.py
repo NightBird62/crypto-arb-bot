@@ -6,13 +6,13 @@
 """
 
 import asyncio
-from collections.abc import AsyncIterator
-from decimal import Decimal
 import os
-from pathlib import Path
 import signal as sig_mod
 import sqlite3
 import time
+from collections.abc import AsyncIterator
+from decimal import Decimal
+from pathlib import Path
 
 import pytest
 import yaml
@@ -23,7 +23,6 @@ from arb_bot.core.config import AppConfig
 from arb_bot.core.exchange_rules import (
     CoinNetworkInfo,
     CoinTransferRules,
-    ExchangeRulesRegistry,
 )
 from arb_bot.core.interfaces import MessageBus
 from arb_bot.core.market_state import MarketState
@@ -73,8 +72,20 @@ def test_bybit_withdrawal_fee_overrides_resolution_and_config_coverage() -> None
             withdraw_enabled=True,
             withdraw_status_known=False,
             networks=(
-                CoinNetworkInfo(network="ETH", deposit_enabled=True, withdraw_enabled=True, withdraw_fee=Decimal("0"), min_confirm=6),
-                CoinNetworkInfo(network="ARBI", deposit_enabled=True, withdraw_enabled=True, withdraw_fee=Decimal("0"), min_confirm=120),
+                CoinNetworkInfo(
+                    network="ETH",
+                    deposit_enabled=True,
+                    withdraw_enabled=True,
+                    withdraw_fee=Decimal("0"),
+                    min_confirm=6,
+                ),
+                CoinNetworkInfo(
+                    network="ARBI",
+                    deposit_enabled=True,
+                    withdraw_enabled=True,
+                    withdraw_fee=Decimal("0"),
+                    min_confirm=120,
+                ),
             ),
         )
     )
@@ -86,8 +97,20 @@ def test_bybit_withdrawal_fee_overrides_resolution_and_config_coverage() -> None
             withdraw_enabled=True,
             withdraw_status_known=True,
             networks=(
-                CoinNetworkInfo(network="ETH", deposit_enabled=True, withdraw_enabled=True, withdraw_fee=Decimal("4.0"), min_confirm=6),
-                CoinNetworkInfo(network="ARBITRUM", deposit_enabled=True, withdraw_enabled=True, withdraw_fee=Decimal("0.3"), min_confirm=30),
+                CoinNetworkInfo(
+                    network="ETH",
+                    deposit_enabled=True,
+                    withdraw_enabled=True,
+                    withdraw_fee=Decimal("4.0"),
+                    min_confirm=6,
+                ),
+                CoinNetworkInfo(
+                    network="ARBITRUM",
+                    deposit_enabled=True,
+                    withdraw_enabled=True,
+                    withdraw_fee=Decimal("0.3"),
+                    min_confirm=30,
+                ),
             ),
         )
     )

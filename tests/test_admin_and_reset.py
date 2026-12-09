@@ -1,8 +1,8 @@
 """Unit tests for profit aggregation, on-demand reporting, and full program reset."""
 
+import time
 from decimal import Decimal
 from pathlib import Path
-import time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -16,9 +16,11 @@ from arb_bot.core.types import ExecutionStatus
 from arb_bot.services.admin import (
     calculate_profits,
     format_profit_report,
-    main as admin_main,
     print_profits,
     reset_program,
+)
+from arb_bot.services.admin import (
+    main as admin_main,
 )
 
 
@@ -268,5 +270,5 @@ def test_admin_cli_inspect_pair_reads_redis_and_formats_decimal_spreads(
     assert "bybit->binance" in out
     assert "0.5000%" in out  # (2.01 - 2.00) / 2.00 = 0.5000% gross
     assert "0.3000%" in out  # 0.5000% - 0.2000% fees = 0.3000% net
-    assert "Zawieszone" in out
+    assert "Suspended" in out
     assert "PublicExchangeRestClient" in out

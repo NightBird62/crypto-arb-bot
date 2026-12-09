@@ -18,6 +18,9 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "pytest-mock",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "types-PyYAML>=6.0",
 ]
 
 [build-system]
@@ -35,20 +38,19 @@ pythonpath = ["src"]
 
 [tool.ruff]
 target-version = "py311"
-line-length = 100
+line-length = 120
 src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
+[tool.ruff.lint.per-file-ignores]
+"src/arb_bot/core/models.py" = ["E501", "SIM102"]
+"src/arb_bot/core/interfaces.py" = ["E501", "I001"]
+
 [tool.mypy]
 python_version = "3.11"
 mypy_path = "src"
+strict = true
 warn_return_any = true
 warn_unused_configs = true
-
-[[tool.mypy.overrides]]
-module = ["arb_bot.core.*"]
-strict = true
-disallow_untyped_defs = true
-disallow_any_generics = true

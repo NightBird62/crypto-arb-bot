@@ -1,11 +1,11 @@
 """Unit and integration tests for Phase 2B: MarketState, Strategy, Risk, SQLite, PaperExecutor, Engine."""
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
-import time
 
 import aiosqlite
 import pytest
@@ -204,12 +204,11 @@ async def test_sqlite_repository_schema_and_decimal_text_precision(tmp_path: Pat
     assert isinstance(restored.net_pnl_usdt, Decimal)
 
     # Directly inspect SQLite column types and values
-    async with aiosqlite.connect(db_file) as raw_conn:
-        async with raw_conn.execute(
-            "SELECT pair, typeof(buy_price), typeof(sell_price), typeof(volume), "
-            "typeof(net_pnl_usdt), typeof(fees_total_usdt), success FROM trades"
-        ) as cur:
-            row = await cur.fetchone()
+    async with aiosqlite.connect(db_file) as raw_conn, raw_conn.execute(
+        "SELECT pair, typeof(buy_price), typeof(sell_price), typeof(volume), "
+        "typeof(net_pnl_usdt), typeof(fees_total_usdt), success FROM trades"
+    ) as cur:
+        row = await cur.fetchone()
 
     assert row is not None
     assert row[0] == "ARB/USDT"

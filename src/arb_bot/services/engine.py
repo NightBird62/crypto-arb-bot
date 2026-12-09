@@ -1,29 +1,29 @@
 """Arbitrage Engine service entry point and modular EngineRuntime."""
 
 import asyncio
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from decimal import Decimal
+import contextlib
 import os
-from pathlib import Path
 import signal
-import sys
-import time
+from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping, Sequence
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+from types import FrameType
 from typing import Any
 
 from loguru import logger
-from redis.exceptions import RedisError
 
 from arb_bot.adapters.bus.redis_bus import RedisBus
 from arb_bot.adapters.config_loader import load_app_config, load_raw_config
 from arb_bot.adapters.execution.paper_executor import PaperExecutor
 from arb_bot.adapters.execution.rest_simulator import (
-    ExchangeRestLimitConfig,
     RestRateLimiter,
     SimulatedRestOrderClient,
 )
 from arb_bot.adapters.storage.sqlite_repo import SqliteRepository
-from arb_bot.core.config import AppConfig
+from arb_bot.clock import now_ms as clock_now_ms
+from arb_bot.core.config import AppConfig, SimulationConfig
+from arb_bot.core.cooldown import TradeCooldownTracker
 from arb_bot.core.errors import DomainError, ExecutionErrorCode
 from arb_bot.core.exchange_rules import (
     ExchangeRulesRegistry,
@@ -40,16 +40,7 @@ from arb_bot.core.interfaces import (
     OrderBookFillModel,
     TradeRepository,
 )
-from arb_bot.core.latency import (
-    ExchangeLatencyProfile,
-    HybridLatencyModel,
-    LatencyModel,
-)
-from arb_bot.core.market_impact import (
-    DepthAwareSlippageFillModel,
-    InstantTopOfBookFillModel,
-    RealOrderBookFillModel,
-)
+from arb_bot.core.latency import HybridLatencyModel, LatencyModel
 from arb_bot.core.market_state import MarketState
 from arb_bot.core.models import (
     ExecutionResult,
@@ -58,124 +49,35 @@ from arb_bot.core.models import (
     Quote,
     TradeSignal,
 )
+from arb_bot.core.portfolio import DeferredUnwindContext
 from arb_bot.core.risk import RiskManager
 from arb_bot.core.strategy import ArbitrageStrategy
-from arb_bot.core.types import HUNDRED, ZERO, ExchangeId, ExecutionStatus
+from arb_bot.core.types import HUNDRED, ZERO, ExchangeId, ExecutionStatus, Side
 from arb_bot.services.telemetry_sync import TelemetrySyncService
+from arb_bot.services.wiring import (
+    _build_latency_profiles,
+    _build_rest_simulator,
+    _build_rules_registry,
+    _build_simulation_components,
+)
 
 # Re-exported for backwards-compatible imports in existing test suites/CLIs
 load_config = load_raw_config
+__all__ = [
+    "EngineRuntime",
+    "QuoteProcessingContext",
+    "TradeCooldownTracker",
+    "_build_latency_profiles",
+    "_build_rest_simulator",
+    "_build_rules_registry",
+    "_build_simulation_components",
+    "load_config",
+    "main",
+    "process_quote",
+    "run_engine",
+]
 
-_ENGINE_ERRORS = (OSError, TimeoutError, RedisError, DomainError, ValueError, RuntimeError)
-
-
-@dataclass(frozen=True, slots=True)
-class _LastTradeRecord:
-    buy_exchange: ExchangeId
-    sell_exchange: ExchangeId
-    buy_price: Decimal
-    sell_price: Decimal
-    timestamp_ms: int
-
-
-class TradeCooldownTracker:
-    """Prevents duplicate-quote trade storms and failing-route DB/log flooding."""
-
-    def __init__(
-        self,
-        *,
-        pair_cooldown_ms: int = 0,
-        same_quote_cooldown_ms: int = 0,
-        failure_cooldown_ms: int = 0,
-    ) -> None:
-        if pair_cooldown_ms < 0 or same_quote_cooldown_ms < 0 or failure_cooldown_ms < 0:
-            raise ValueError("Cooldown intervals must be non-negative.")
-        self._pair_cooldown_ms = pair_cooldown_ms
-        self._same_quote_cooldown_ms = same_quote_cooldown_ms
-        self._failure_cooldown_ms = failure_cooldown_ms
-        self._last_success_by_pair: dict[str, _LastTradeRecord] = {}
-        self._last_failure_by_route: dict[tuple[str, ExchangeId, ExchangeId], int] = {}
-
-    def is_in_cooldown(self, signal: TradeSignal, now_ms: int | None = None) -> bool:
-        """Return True if `signal` should be suppressed due to per-pair/quote/failure cooldown."""
-        ts_ms = now_ms if now_ms is not None else (time.time_ns() // 1_000_000)
-
-        if self._failure_cooldown_ms > 0:
-            route_key = (signal.pair, signal.buy_exchange, signal.sell_exchange)
-            last_fail_ms = self._last_failure_by_route.get(route_key)
-            if last_fail_ms is not None and (ts_ms - last_fail_ms) < self._failure_cooldown_ms:
-                return True
-
-        last_ok = self._last_success_by_pair.get(signal.pair)
-        if last_ok is None:
-            return False
-
-        elapsed_ms = ts_ms - last_ok.timestamp_ms
-        if self._pair_cooldown_ms > 0 and elapsed_ms < self._pair_cooldown_ms:
-            return True
-
-        same_route_and_standing_leg = (
-            last_ok.buy_exchange == signal.buy_exchange
-            and last_ok.sell_exchange == signal.sell_exchange
-            and (
-                last_ok.buy_price == signal.buy_price
-                or last_ok.sell_price == signal.sell_price
-            )
-        )
-        if (
-            self._same_quote_cooldown_ms > 0
-            and same_route_and_standing_leg
-            and elapsed_ms < self._same_quote_cooldown_ms
-        ):
-            return True
-
-        return False
-
-    def record_success(self, signal: TradeSignal, timestamp_ms: int | None = None) -> None:
-        """Record a successful trade for pair/same-quote cooldown tracking."""
-        ts_ms = timestamp_ms if timestamp_ms is not None else (time.time_ns() // 1_000_000)
-        self._last_success_by_pair[signal.pair] = _LastTradeRecord(
-            buy_exchange=signal.buy_exchange,
-            sell_exchange=signal.sell_exchange,
-            buy_price=signal.buy_price,
-            sell_price=signal.sell_price,
-            timestamp_ms=ts_ms,
-        )
-        self._last_failure_by_route.pop(
-            (signal.pair, signal.buy_exchange, signal.sell_exchange),
-            None,
-        )
-
-    def record_failure(self, signal: TradeSignal, timestamp_ms: int | None = None) -> None:
-        """Record a failed execution attempt for route failure cooldown tracking."""
-        ts_ms = timestamp_ms if timestamp_ms is not None else (time.time_ns() // 1_000_000)
-        self._last_failure_by_route[(signal.pair, signal.buy_exchange, signal.sell_exchange)] = ts_ms
-
-    def reset(self) -> None:
-        """Clear all recorded cooldown state."""
-        self._last_success_by_pair.clear()
-        self._last_failure_by_route.clear()
-
-    def update_intervals(
-        self,
-        *,
-        pair_cooldown_ms: int | None = None,
-        same_quote_cooldown_ms: int | None = None,
-        failure_cooldown_ms: int | None = None,
-    ) -> None:
-        """Dynamically update cooldown intervals during live configuration reload."""
-        if pair_cooldown_ms is not None:
-            if pair_cooldown_ms < 0:
-                raise ValueError("pair_cooldown_ms must be non-negative.")
-            self._pair_cooldown_ms = pair_cooldown_ms
-        if same_quote_cooldown_ms is not None:
-            if same_quote_cooldown_ms < 0:
-                raise ValueError("same_quote_cooldown_ms must be non-negative.")
-            self._same_quote_cooldown_ms = same_quote_cooldown_ms
-        if failure_cooldown_ms is not None:
-            if failure_cooldown_ms < 0:
-                raise ValueError("failure_cooldown_ms must be non-negative.")
-            self._failure_cooldown_ms = failure_cooldown_ms
+_ENGINE_ERRORS = (OSError, DomainError, ValueError, RuntimeError)
 
 
 def _format_spread_summary(
@@ -246,98 +148,6 @@ def _format_spread_summary(
     return " | ".join(parts) if parts else "empty"
 
 
-def _build_latency_profiles(config: AppConfig) -> dict[ExchangeId, ExchangeLatencyProfile]:
-    return {
-        ex_id: ExchangeLatencyProfile(
-            base_network_rtt_ms=prof.base_network_rtt_ms,
-            base_feed_delay_ms=prof.base_feed_delay_ms,
-            order_processing_ms=prof.order_processing_ms,
-            fallback_jitter_ms=prof.fallback_jitter_ms,
-            base_order_processing_ms=prof.base_order_processing_ms,
-        )
-        for ex_id, prof in config.simulation.exchanges.items()
-    }
-
-
-def _build_simulation_components(
-    config: AppConfig,
-) -> tuple[LatencyModel | None, OrderBookFillModel, bool]:
-    sim = config.simulation
-    if not sim.enabled:
-        return None, InstantTopOfBookFillModel(), False
-
-    profiles = _build_latency_profiles(config)
-    latency_model = HybridLatencyModel(
-        profiles=profiles,
-        telemetry_ttl_ms=sim.telemetry_ttl_ms,
-        seed=sim.seed,
-        latency_mode=sim.latency_mode,
-        min_live_rtt_samples=sim.min_live_rtt_samples,
-        rtt_window_size=sim.rtt_window_size,
-        load_processing_scale_ms=sim.load_processing_scale_ms,
-    )
-    fill_model: OrderBookFillModel = (
-        RealOrderBookFillModel(
-            top_of_book_liquidity_ratio=sim.top_of_book_liquidity_ratio,
-            min_top_of_book_liquidity_ratio=sim.min_top_of_book_liquidity_ratio,
-            queue_haircut_rate_scale=sim.queue_haircut_rate_scale,
-        )
-        if sim.use_l2_orderbook
-        else DepthAwareSlippageFillModel(
-            level_step_bps=sim.book_level_step_bps,
-            partial_fill_only=sim.partial_fill_only,
-            max_depth_multiplier=sim.max_depth_multiplier,
-        )
-    )
-    return latency_model, fill_model, True
-
-
-def _build_rules_registry(config: AppConfig) -> ExchangeRulesRegistry | None:
-    sim = config.simulation
-    if not sim.enforce_exchange_rules:
-        return None
-
-    _, _, effective_block_suspended = config.resolve_transfer_flags()
-    registry = ExchangeRulesRegistry(
-        assume_withdraw_matches_deposit_when_unknown=sim.assume_withdraw_matches_deposit_when_unknown,
-        default_exchange_withdraw_processing_ms=sim.withdraw_processing_ms,
-        block_on_suspended_transfers=effective_block_suspended,
-    )
-    registry.replace_wallet_overrides(parse_wallet_overrides_mapping(sim.wallet_overrides_raw))
-    registry.replace_withdrawal_fee_overrides(sim.withdrawal_fee_overrides)
-    return registry
-
-
-def _build_rest_simulator(
-    config: AppConfig,
-    rules_registry: ExchangeRulesRegistry | None,
-) -> tuple[SimulatedRestOrderClient | None, RestRateLimiter | None]:
-    sim = config.simulation
-    if not sim.enabled or not sim.rest_simulation_enabled:
-        return None, None
-
-    limits: dict[ExchangeId, ExchangeRestLimitConfig] = {
-        ExchangeId.BINANCE: ExchangeRestLimitConfig(max_orders=50, window_ms=10_000),
-        ExchangeId.BYBIT: ExchangeRestLimitConfig(max_orders=100, window_ms=5_000),
-    }
-    for ex_id, prof in sim.exchanges.items():
-        limits[ex_id] = ExchangeRestLimitConfig(
-            max_orders=prof.rest_max_orders,
-            window_ms=prof.rest_window_ms,
-        )
-    rate_limiter = RestRateLimiter(limits=limits)
-    rest_client = SimulatedRestOrderClient(
-        rules_registry=rules_registry,
-        rate_limiter=rate_limiter,
-        order_type=sim.order_type,
-        transient_5xx_bps=sim.rest_transient_5xx_bps,
-        timeout_bps=sim.rest_timeout_bps,
-        timeout_fill_prob_bps=sim.rest_timeout_fill_prob_bps,
-        seed=sim.seed,
-    )
-    return rest_client, rate_limiter
-
-
 def _check_route_feeds_ready(
     signal: TradeSignal,
     *,
@@ -360,6 +170,67 @@ def _check_route_feeds_ready(
     return True, None
 
 
+_STATUS_LOG_META: dict[ExecutionStatus, tuple[str, str]] = {
+    ExecutionStatus.FULL_ARBITRAGE: ("INFO", "Paper trade executed & saved"),
+    ExecutionStatus.ONE_LEG_UNWOUND: ("WARNING", "Paper trade unwound & saved"),
+    ExecutionStatus.ONE_LEG_FAILED: ("ERROR", "Paper trade unwind FAILED (OPEN EXPOSURE)"),
+    ExecutionStatus.REJECTED_PRE_TRADE: ("WARNING", "Paper trade rejected pre-trade & recorded"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class QuoteProcessingContext:
+    """Bundled domain ports, state, and policies required to evaluate an incoming quote."""
+
+    market_state: MarketState
+    strategy: ArbitrageStrategy
+    risk_manager: RiskManager
+    executor: ExecutionEngine
+    repository: TradeRepository
+    cooldown_tracker: TradeCooldownTracker | None = None
+    scheduler: ExecutionScheduler | None = None
+    rules_registry: ExchangeRulesRegistry | None = None
+    latency_model: LatencyModel | None = None
+    simulation_config: SimulationConfig = field(default_factory=SimulationConfig)
+    require_open_transfers: bool = False
+    require_known_wallets: bool = False
+    require_live_feed_health: bool = False
+
+
+def _consume_execution_liquidity(
+    market_state: MarketState,
+    pair: str,
+    result: ExecutionResult,
+) -> None:
+    """Subtract executed primary and immediate-unwind volume from local MarketState."""
+    if result.volume <= ZERO:
+        return
+    if result.status is ExecutionStatus.FULL_ARBITRAGE:
+        market_state.consume_liquidity(result.buy_exchange, pair, Side.BUY, result.volume)
+        market_state.consume_liquidity(result.sell_exchange, pair, Side.SELL, result.volume)
+        return
+    if result.status not in (
+        ExecutionStatus.ONE_LEG_UNWOUND,
+        ExecutionStatus.ONE_LEG_FAILED,
+    ):
+        return
+
+    msg = result.error_message or ""
+    if "(sell " in msg:
+        market_state.consume_liquidity(result.buy_exchange, pair, Side.BUY, result.volume)
+        if result.status is ExecutionStatus.ONE_LEG_UNWOUND or result.executed_sell_price > ZERO:
+            market_state.consume_liquidity(result.buy_exchange, pair, Side.SELL, result.volume)
+    elif "(buy " in msg:
+        market_state.consume_liquidity(result.sell_exchange, pair, Side.SELL, result.volume)
+        if result.status is ExecutionStatus.ONE_LEG_UNWOUND or result.executed_buy_price > ZERO:
+            market_state.consume_liquidity(result.sell_exchange, pair, Side.BUY, result.volume)
+    else:
+        if result.executed_buy_price > ZERO:
+            market_state.consume_liquidity(result.buy_exchange, pair, Side.BUY, result.volume)
+        if result.executed_sell_price > ZERO:
+            market_state.consume_liquidity(result.sell_exchange, pair, Side.SELL, result.volume)
+
+
 async def _finalize_execution_result(
     result: ExecutionResult,
     *,
@@ -374,108 +245,58 @@ async def _finalize_execution_result(
     """Persist ExecutionResult and update RiskManager/cooldown/book state."""
     await repository.save_trade(result)
 
+    match result.status:
+        case ExecutionStatus.FULL_ARBITRAGE:
+            risk_manager.commit(result.timestamp_ms)
+            if cooldown_tracker is not None:
+                cooldown_tracker.record_success(original_signal, result.timestamp_ms)
+            if market_state is not None:
+                _consume_execution_liquidity(market_state, original_signal.pair, result)
+        case ExecutionStatus.ONE_LEG_UNWOUND | ExecutionStatus.ONE_LEG_FAILED:
+            risk_manager.commit(result.timestamp_ms)
+            if cooldown_tracker is not None:
+                cooldown_tracker.record_failure(original_signal, result.timestamp_ms)
+            if market_state is not None:
+                _consume_execution_liquidity(market_state, original_signal.pair, result)
+        case ExecutionStatus.REJECTED_PRE_TRADE:
+            if cooldown_tracker is not None:
+                cooldown_tracker.record_failure(original_signal, result.timestamp_ms)
+
+    level, headline = _STATUS_LOG_META[result.status]
     latency_tag = (
         f" | lat_ms={buy_latency_ms}/{sell_latency_ms}"
         if buy_latency_ms is not None and sell_latency_ms is not None
         else ""
     )
-
-    if result.status is ExecutionStatus.FULL_ARBITRAGE:
-        risk_manager.commit(result.timestamp_ms)
-        if cooldown_tracker is not None:
-            cooldown_tracker.record_success(original_signal, result.timestamp_ms)
-        if market_state is not None and result.volume > ZERO:
-            market_state.consume_liquidity(
-                result.buy_exchange,
-                original_signal.pair,
-                "buy",
-                result.volume,
-            )
-            market_state.consume_liquidity(
-                result.sell_exchange,
-                original_signal.pair,
-                "sell",
-                result.volume,
-            )
-        logger.info(
-            "Paper trade executed & saved | status={} | id={} | pair={} | route={}->{} | "
-            "vol={} | buy={} | sell={} | fees_usdt={} | net_pnl_usdt={}{}",
-            result.status.value,
-            result.signal_id,
-            original_signal.pair,
-            result.buy_exchange,
-            result.sell_exchange,
-            result.volume,
-            result.executed_buy_price,
-            result.executed_sell_price,
-            result.fees_total_usdt,
-            result.net_pnl_usdt,
-            latency_tag,
-        )
-    elif result.status is ExecutionStatus.ONE_LEG_UNWOUND:
-        risk_manager.commit(result.timestamp_ms)
-        if cooldown_tracker is not None:
-            cooldown_tracker.record_failure(original_signal, result.timestamp_ms)
-        logger.warning(
-            "Paper trade unwound & saved | status={} | id={} | pair={} | route={}->{} | "
-            "vol={} | buy={} | sell={} | fees_usdt={} | net_pnl_usdt={}{} | note={}",
-            result.status.value,
-            result.signal_id,
-            original_signal.pair,
-            result.buy_exchange,
-            result.sell_exchange,
-            result.volume,
-            result.executed_buy_price,
-            result.executed_sell_price,
-            result.fees_total_usdt,
-            result.net_pnl_usdt,
-            latency_tag,
-            result.error_message,
-        )
-    elif result.status is ExecutionStatus.ONE_LEG_FAILED:
-        risk_manager.commit(result.timestamp_ms)
-        if cooldown_tracker is not None:
-            cooldown_tracker.record_failure(original_signal, result.timestamp_ms)
-        logger.error(
-            "Paper trade unwind FAILED (OPEN EXPOSURE) | status={} | id={} | pair={} | route={}->{} | "
-            "vol={} | buy={} | sell={} | fees_usdt={} | net_pnl_usdt={}{} | error={}",
-            result.status.value,
-            result.signal_id,
-            original_signal.pair,
-            result.buy_exchange,
-            result.sell_exchange,
-            result.volume,
-            result.executed_buy_price,
-            result.executed_sell_price,
-            result.fees_total_usdt,
-            result.net_pnl_usdt,
-            latency_tag,
-            result.error_message,
-        )
-    else:
-        if cooldown_tracker is not None:
-            cooldown_tracker.record_failure(original_signal, result.timestamp_ms)
-        logger.warning(
-            "Paper trade rejected pre-trade & recorded | status={} | id={} | pair={} | route={}->{} | "
-            "code={} | error={}",
-            result.status.value,
-            result.signal_id,
-            original_signal.pair,
-            result.buy_exchange,
-            result.sell_exchange,
-            result.error_code.value if result.error_code is not None else None,
-            result.error_message,
-        )
+    logger.log(
+        level,
+        "{} | status={} | id={} | pair={} | route={}->{} | vol={} | buy={} | sell={} | "
+        "fees_usdt={} | net_pnl_usdt={}{} | code={} | note={}",
+        headline,
+        result.status.value,
+        result.signal_id,
+        original_signal.pair,
+        result.buy_exchange,
+        result.sell_exchange,
+        result.volume,
+        result.executed_buy_price,
+        result.executed_sell_price,
+        result.fees_total_usdt,
+        result.net_pnl_usdt,
+        latency_tag,
+        result.error_code.value if result.error_code is not None else None,
+        result.error_message,
+    )
     return result
 
 
 async def process_quote(
     quote: Quote,
-    market_state: MarketState,
-    strategy: ArbitrageStrategy,
-    risk_manager: RiskManager,
-    executor: ExecutionEngine,
-    repository: TradeRepository,
+    market_state: MarketState | None = None,
+    strategy: ArbitrageStrategy | None = None,
+    risk_manager: RiskManager | None = None,
+    executor: ExecutionEngine | None = None,
+    repository: TradeRepository | None = None,
     cooldown_tracker: TradeCooldownTracker | None = None,
     scheduler: ExecutionScheduler | None = None,
     orderbook: OrderBookSnapshot | None = None,
@@ -486,28 +307,64 @@ async def process_quote(
     require_live_feed_health: bool = False,
     max_ws_rtt_ms: int | None = None,
     *,
+    context: QuoteProcessingContext | None = None,
     now_ms: int | None = None,
 ) -> ExecutionResult | None:
     """Execute or schedule the processing pipeline for a single incoming market quote."""
-    ts_ms = now_ms if now_ms is not None else (time.time_ns() // 1_000_000)
-    market_state.update_quote(quote)
-    if orderbook is not None:
-        market_state.update_orderbook(orderbook, received_at_ms=ts_ms)
+    if context is None:
+        if (
+            market_state is None
+            or strategy is None
+            or risk_manager is None
+            or executor is None
+            or repository is None
+        ):
+            raise TypeError(
+                "process_quote requires either `context` or "
+                "(market_state, strategy, risk_manager, executor, repository)."
+            )
+        sim_cfg = (
+            SimulationConfig(max_ws_rtt_ms=max_ws_rtt_ms)
+            if max_ws_rtt_ms is not None
+            else SimulationConfig()
+        )
+        ctx = QuoteProcessingContext(
+            market_state=market_state,
+            strategy=strategy,
+            risk_manager=risk_manager,
+            executor=executor,
+            repository=repository,
+            cooldown_tracker=cooldown_tracker,
+            scheduler=scheduler,
+            rules_registry=rules_registry,
+            latency_model=latency_model,
+            simulation_config=sim_cfg,
+            require_open_transfers=require_open_transfers,
+            require_known_wallets=require_known_wallets,
+            require_live_feed_health=require_live_feed_health,
+        )
+    else:
+        ctx = context
 
-    if scheduler is not None and scheduler.has_pending_for_pair(quote.symbol):
+    ts_ms = now_ms if now_ms is not None else clock_now_ms()
+    ctx.market_state.update_quote(quote)
+    if orderbook is not None:
+        ctx.market_state.update_orderbook(orderbook, received_at_ms=ts_ms)
+
+    if ctx.scheduler is not None and ctx.scheduler.has_pending_for_pair(quote.symbol):
         return None
 
     # Hot-path allocation guard: skip wallet snapshot copy unless a positive spread exists
-    if not strategy.has_potential_spread(market_state, quote.symbol, now_ms=ts_ms):
+    if not ctx.strategy.has_potential_spread(ctx.market_state, quote.symbol, now_ms=ts_ms):
         return None
 
     balances_snapshot = (
-        executor.get_balances_snapshot()
-        if strategy.inventory_skew_max_bps > ZERO
+        ctx.executor.get_balances_snapshot()
+        if ctx.strategy.inventory_skew_max_bps > ZERO
         else None
     )
-    trade_signal = strategy.evaluate(
-        market_state,
+    trade_signal = ctx.strategy.evaluate(
+        ctx.market_state,
         quote.symbol,
         now_ms=ts_ms,
         exchange_balances=balances_snapshot,
@@ -515,19 +372,19 @@ async def process_quote(
     if trade_signal is None:
         return None
 
-    if cooldown_tracker is not None and cooldown_tracker.is_in_cooldown(trade_signal, ts_ms):
+    if ctx.cooldown_tracker is not None and ctx.cooldown_tracker.is_in_cooldown(trade_signal, ts_ms):
         return None
 
     feeds_ok, feed_reason = _check_route_feeds_ready(
         trade_signal,
-        latency_model=latency_model,
-        require_live_telemetry=require_live_feed_health,
-        max_ws_rtt_ms=max_ws_rtt_ms,
+        latency_model=ctx.latency_model,
+        require_live_telemetry=ctx.require_live_feed_health,
+        max_ws_rtt_ms=ctx.simulation_config.max_ws_rtt_ms,
         now_ms=ts_ms,
     )
     if not feeds_ok:
-        if cooldown_tracker is not None:
-            cooldown_tracker.record_failure(trade_signal, ts_ms)
+        if ctx.cooldown_tracker is not None:
+            ctx.cooldown_tracker.record_failure(trade_signal, ts_ms)
         logger.warning(
             "TradeSignal blocked (exchange feed unhealthy/stale) | pair={} | route={}->{} | reason={}",
             trade_signal.pair,
@@ -537,17 +394,19 @@ async def process_quote(
         )
         return None
 
-    enforce_transfers = require_open_transfers and risk_manager.enforce_wallet_transfer_checks
-    if enforce_transfers and rules_registry is not None:
-        xfer_check = rules_registry.is_pair_transferable(
+    enforce_transfers = (
+        ctx.require_open_transfers and ctx.risk_manager.enforce_wallet_transfer_checks
+    )
+    if enforce_transfers and ctx.rules_registry is not None:
+        xfer_check = ctx.rules_registry.is_pair_transferable(
             pair=trade_signal.pair,
             buy_exchange=trade_signal.buy_exchange,
             sell_exchange=trade_signal.sell_exchange,
-            require_known_wallets=require_known_wallets,
+            require_known_wallets=ctx.require_known_wallets,
         )
         if not xfer_check.allowed:
-            if cooldown_tracker is not None:
-                cooldown_tracker.record_failure(trade_signal, ts_ms)
+            if ctx.cooldown_tracker is not None:
+                ctx.cooldown_tracker.record_failure(trade_signal, ts_ms)
             logger.warning(
                 "TradeSignal blocked (wallet transfers suspended) | pair={} | route={}->{} | reason={}",
                 trade_signal.pair,
@@ -569,13 +428,13 @@ async def process_quote(
         trade_signal.estimated_profit_usdt,
     )
 
-    eff_min_spread = strategy.get_effective_min_spread_pct(
+    eff_min_spread = ctx.strategy.get_effective_min_spread_pct(
         trade_signal.pair,
         trade_signal.buy_exchange,
         trade_signal.sell_exchange,
         balances_snapshot,
     )
-    risk_check = risk_manager.check(
+    risk_check = ctx.risk_manager.check(
         trade_signal,
         now_ms=ts_ms,
         effective_min_spread_pct=eff_min_spread,
@@ -584,26 +443,34 @@ async def process_quote(
         logger.warning("Signal rejected ({}) | {}", risk_check.code, risk_check.reason)
         return None
 
-    if scheduler is not None:
-        pending = scheduler.submit(trade_signal, ts_ms, market_state=market_state)
-        if pending is not None:
-            logger.info(
-                "Trade order in-flight | id={} | pair={} | route={}->{} | "
-                "buy_lat_ms={} | sell_lat_ms={}",
-                pending.order_id,
+    if ctx.scheduler is not None:
+        pending = ctx.scheduler.submit(trade_signal, ts_ms, market_state=ctx.market_state)
+        if pending is None:
+            logger.warning(
+                "TradeSignal skipped (execution scheduler queue full) | pair={} | route={}->{} | pending={}",
                 trade_signal.pair,
                 trade_signal.buy_exchange,
                 trade_signal.sell_exchange,
-                pending.buy_latency_ms,
-                pending.sell_latency_ms,
+                ctx.scheduler.pending_count,
             )
             return None
+        logger.info(
+            "Trade order in-flight | id={} | pair={} | route={}->{} | "
+            "buy_lat_ms={} | sell_lat_ms={}",
+            pending.order_id,
+            trade_signal.pair,
+            trade_signal.buy_exchange,
+            trade_signal.sell_exchange,
+            pending.buy_latency_ms,
+            pending.sell_latency_ms,
+        )
+        return None
 
-    buy_quote = market_state.get_quote(trade_signal.pair, trade_signal.buy_exchange)
-    sell_quote = market_state.get_quote(trade_signal.pair, trade_signal.sell_exchange)
-    buy_book = market_state.get_orderbook(trade_signal.pair, trade_signal.buy_exchange)
-    sell_book = market_state.get_orderbook(trade_signal.pair, trade_signal.sell_exchange)
-    result = await executor.execute_arbitrage(
+    buy_quote = ctx.market_state.get_quote(trade_signal.pair, trade_signal.buy_exchange)
+    sell_quote = ctx.market_state.get_quote(trade_signal.pair, trade_signal.sell_exchange)
+    buy_book = ctx.market_state.get_orderbook(trade_signal.pair, trade_signal.buy_exchange)
+    sell_book = ctx.market_state.get_orderbook(trade_signal.pair, trade_signal.sell_exchange)
+    result = await ctx.executor.execute_arbitrage(
         trade_signal,
         buy_quote=buy_quote,
         sell_quote=sell_quote,
@@ -614,10 +481,10 @@ async def process_quote(
     return await _finalize_execution_result(
         result,
         original_signal=trade_signal,
-        risk_manager=risk_manager,
-        repository=repository,
-        cooldown_tracker=cooldown_tracker,
-        market_state=market_state,
+        risk_manager=ctx.risk_manager,
+        repository=ctx.repository,
+        cooldown_tracker=ctx.cooldown_tracker,
+        market_state=ctx.market_state,
     )
 
 
@@ -721,6 +588,24 @@ class EngineRuntime:
         self._pending_config_reload = False
         self._in_flight_trade: asyncio.Task[ExecutionResult | None] | None = None
         self._stream_start_id = "$"
+        self._quote_context = self._build_quote_context()
+
+    def _build_quote_context(self) -> QuoteProcessingContext:
+        return QuoteProcessingContext(
+            market_state=self._market_state,
+            strategy=self._strategy,
+            risk_manager=self._risk_manager,
+            executor=self._executor,
+            repository=self._repo,
+            cooldown_tracker=self._cooldown_tracker,
+            scheduler=self._scheduler,
+            rules_registry=self._rules_registry,
+            latency_model=self._latency_model,
+            simulation_config=self._config.simulation,
+            require_open_transfers=self._effective_require_open_transfers,
+            require_known_wallets=self._expect_live_wallet_metadata,
+            require_live_feed_health=self._expect_live_feed_health,
+        )
 
     def apply_config(self, reloaded: AppConfig) -> None:
         """Apply reloaded AppConfig across all domain and simulation components."""
@@ -810,6 +695,7 @@ class EngineRuntime:
             require_open_transfers=self._effective_require_open_transfers,
             require_known_wallets=self._expect_live_wallet_metadata,
         )
+        self._quote_context = self._build_quote_context()
         logger.info(
             "Reloaded configuration from {} | min_spread_pct={}% | trade_size_usdt={} | "
             "max_trades_per_min={} | enforce_wallet_transfer_checks={} | require_open_transfers={} | "
@@ -867,34 +753,33 @@ class EngineRuntime:
                 self._cumulative_net_pnl_usdt,
             )
 
-    async def _settle_single_order(self, settled: SettledArbitrageOrder) -> ExecutionResult | None:
+    def _validate_arrival_readiness(self, settled: SettledArbitrageOrder) -> bool:
         eff_signal = settled.effective_signal
-        sim = self._config.simulation
-        risk_cfg = self._config.risk
-
         feeds_ok, feed_reason = _check_route_feeds_ready(
             eff_signal,
             latency_model=self._latency_model,
             require_live_telemetry=self._expect_live_feed_health,
-            max_ws_rtt_ms=sim.max_ws_rtt_ms,
+            max_ws_rtt_ms=self._config.simulation.max_ws_rtt_ms,
             now_ms=settled.settled_at_ms,
         )
         if not feeds_ok:
             self._cooldown_tracker.record_failure(settled.original_signal, settled.settled_at_ms)
             logger.warning(
-                "In-flight TradeSignal aborted (exchange feed unhealthy) | id={} | pair={} | route={}->{} | reason={}",
+                "In-flight TradeSignal aborted (exchange feed unhealthy) | "
+                "id={} | pair={} | route={}->{} | reason={}",
                 settled.order_id,
                 eff_signal.pair,
                 eff_signal.buy_exchange,
                 eff_signal.sell_exchange,
                 feed_reason,
             )
-            return None
+            return False
 
+        max_age_ms = self._config.risk.max_quote_age_ms
         for leg_label, leg_quote in (("buy", settled.buy_quote), ("sell", settled.sell_quote)):
-            if leg_quote is None or (
-                settled.settled_at_ms - self._market_state.normalize_quote_timestamp_ms(leg_quote)
-            ) > risk_cfg.max_quote_age_ms:
+            if leg_quote is None or not self._market_state.is_quote_fresh(
+                leg_quote, max_age_ms, now_ms=settled.settled_at_ms
+            ):
                 age_info = (
                     f"age_ms={settled.settled_at_ms - self._market_state.normalize_quote_timestamp_ms(leg_quote)}"
                     if leg_quote is not None
@@ -902,14 +787,15 @@ class EngineRuntime:
                 )
                 self._cooldown_tracker.record_failure(settled.original_signal, settled.settled_at_ms)
                 logger.warning(
-                    "In-flight TradeSignal aborted (stale {} quote on arrival: {} > {}ms) | id={} | pair={}",
+                    "In-flight TradeSignal aborted (stale {} quote on arrival: {} > {}ms) | "
+                    "id={} | pair={}",
                     leg_label,
                     age_info,
-                    risk_cfg.max_quote_age_ms,
+                    max_age_ms,
                     settled.order_id,
                     eff_signal.pair,
                 )
-                return None
+                return False
 
         if self._effective_require_open_transfers and self._rules_registry is not None:
             xfer_check = self._rules_registry.is_pair_transferable(
@@ -921,80 +807,156 @@ class EngineRuntime:
             if not xfer_check.allowed:
                 self._cooldown_tracker.record_failure(settled.original_signal, settled.settled_at_ms)
                 logger.warning(
-                    "In-flight TradeSignal aborted (wallet transfers suspended) | id={} | pair={} | route={}->{} | reason={}",
+                    "In-flight TradeSignal aborted (wallet transfers suspended) | "
+                    "id={} | pair={} | route={}->{} | reason={}",
                     settled.order_id,
                     eff_signal.pair,
                     eff_signal.buy_exchange,
                     eff_signal.sell_exchange,
                     xfer_check.reason,
                 )
-                return None
+                return False
+        return True
 
-        if sim.abort_if_unprofitable_on_arrival and eff_signal.buy_price > ZERO:
-            buy_fee_rate = self._strategy.get_taker_fee(eff_signal.buy_exchange)
-            sell_fee_rate = self._strategy.get_taker_fee(eff_signal.sell_exchange)
-            net_spread = self._strategy.calculate_net_spread(
+    def _build_evaporation_rejection(
+        self,
+        settled: SettledArbitrageOrder,
+    ) -> ExecutionResult | None:
+        eff_signal = settled.effective_signal
+        sim = self._config.simulation
+        risk_cfg = self._config.risk
+        if not sim.abort_if_unprofitable_on_arrival or eff_signal.buy_price <= ZERO:
+            return None
+
+        buy_fee_rate = self._strategy.get_taker_fee(eff_signal.buy_exchange)
+        sell_fee_rate = self._strategy.get_taker_fee(eff_signal.sell_exchange)
+        arrival_net_pct = (
+            self._strategy.calculate_net_spread(
                 ask_a=eff_signal.buy_price,
                 bid_b=eff_signal.sell_price,
                 taker_fee_a=buy_fee_rate,
                 taker_fee_b=sell_fee_rate,
             )
-            arrival_net_pct = net_spread * HUNDRED
-            arrival_volume = risk_cfg.default_trade_size_usdt / eff_signal.buy_price
-            if eff_signal.sell_price > ZERO:
-                _, _, arrival_net_pnl = self._strategy.calculate_expected_net_pnl(
-                    buy_price=eff_signal.buy_price,
-                    sell_price=eff_signal.sell_price,
-                    volume=arrival_volume,
-                    buy_fee_rate=buy_fee_rate,
-                    sell_fee_rate=sell_fee_rate,
-                    slippage_buffer_bps=risk_cfg.slippage_buffer_bps,
-                )
-            else:
-                arrival_net_pnl = ZERO
-            if (
-                eff_signal.sell_price <= eff_signal.buy_price
-                or arrival_net_pct < risk_cfg.min_spread_pct
-                or arrival_net_pnl <= risk_cfg.min_profit_threshold_usdt
-            ):
-                evaporated_res = ExecutionResult(
-                    signal_id=settled.order_id,
-                    pair=eff_signal.pair,
-                    buy_exchange=eff_signal.buy_exchange,
-                    sell_exchange=eff_signal.sell_exchange,
-                    executed_buy_price=eff_signal.buy_price,
-                    executed_sell_price=eff_signal.sell_price,
-                    volume=ZERO,
-                    net_pnl_usdt=ZERO,
-                    fees_total_usdt=ZERO,
-                    status=ExecutionStatus.REJECTED_PRE_TRADE,
-                    error_code=ExecutionErrorCode.SPREAD_EVAPORATED_ON_ARRIVAL,
-                    error_message=(
-                        f"Spread evaporated on arrival ({arrival_net_pct:.4f}% < {risk_cfg.min_spread_pct}%, "
-                        f"net_pnl={arrival_net_pnl:.6f} <= {risk_cfg.min_profit_threshold_usdt})"
-                    ),
-                    timestamp_ms=settled.settled_at_ms,
-                )
-                return await _finalize_execution_result(
-                    evaporated_res,
-                    original_signal=settled.original_signal,
-                    risk_manager=self._risk_manager,
-                    repository=self._repo,
-                    cooldown_tracker=self._cooldown_tracker,
-                    buy_latency_ms=settled.buy_latency_ms,
-                    sell_latency_ms=settled.sell_latency_ms,
-                )
+            * HUNDRED
+        )
+        arrival_volume = risk_cfg.default_trade_size_usdt / eff_signal.buy_price
+        if eff_signal.sell_price > ZERO:
+            _, _, arrival_net_pnl = self._strategy.calculate_expected_net_pnl(
+                buy_price=eff_signal.buy_price,
+                sell_price=eff_signal.sell_price,
+                volume=arrival_volume,
+                buy_fee_rate=buy_fee_rate,
+                sell_fee_rate=sell_fee_rate,
+                slippage_buffer_bps=risk_cfg.slippage_buffer_bps,
+            )
+        else:
+            arrival_net_pnl = ZERO
 
+        if (
+            eff_signal.sell_price > eff_signal.buy_price
+            and arrival_net_pct >= risk_cfg.min_spread_pct
+            and arrival_net_pnl > risk_cfg.min_profit_threshold_usdt
+        ):
+            return None
+
+        return ExecutionResult(
+            signal_id=settled.order_id,
+            pair=eff_signal.pair,
+            buy_exchange=eff_signal.buy_exchange,
+            sell_exchange=eff_signal.sell_exchange,
+            executed_buy_price=eff_signal.buy_price,
+            executed_sell_price=eff_signal.sell_price,
+            volume=ZERO,
+            net_pnl_usdt=ZERO,
+            fees_total_usdt=ZERO,
+            status=ExecutionStatus.REJECTED_PRE_TRADE,
+            error_code=ExecutionErrorCode.SPREAD_EVAPORATED_ON_ARRIVAL,
+            error_message=(
+                f"Spread evaporated on arrival ({arrival_net_pct:.4f}% < {risk_cfg.min_spread_pct}%, "
+                f"net_pnl={arrival_net_pnl:.6f} <= {risk_cfg.min_profit_threshold_usdt})"
+            ),
+            timestamp_ms=settled.settled_at_ms,
+        )
+
+    def _schedule_deferred_unwind(
+        self,
+        settled: SettledArbitrageOrder,
+        deferred_ctx: DeferredUnwindContext,
+    ) -> None:
+        eff_signal = settled.effective_signal
+        if deferred_ctx.buy_vol > ZERO:
+            self._market_state.consume_liquidity(
+                eff_signal.buy_exchange,
+                eff_signal.pair,
+                Side.BUY,
+                deferred_ctx.buy_vol,
+            )
+        if deferred_ctx.sell_vol > ZERO:
+            self._market_state.consume_liquidity(
+                eff_signal.sell_exchange,
+                eff_signal.pair,
+                Side.SELL,
+                deferred_ctx.sell_vol,
+            )
+        if self._scheduler is None:
+            return
+        pending_unwind = self._scheduler.schedule_unwind(
+            order_id=settled.order_id,
+            pair=eff_signal.pair,
+            exchange=deferred_ctx.unwind_exchange,
+            side=deferred_ctx.unwind_side,
+            volume=deferred_ctx.unwind_target_vol,
+            original_signal=settled.original_signal,
+            buy_arrival_ms=settled.buy_arrival_ms or (settled.submitted_at_ms + settled.buy_latency_ms),
+            sell_arrival_ms=settled.sell_arrival_ms
+            or (settled.submitted_at_ms + settled.sell_latency_ms),
+            buy_latency_ms=settled.buy_latency_ms,
+            sell_latency_ms=settled.sell_latency_ms,
+            context=deferred_ctx,
+            now_ms=settled.settled_at_ms,
+            market_state=self._market_state,
+        )
+        logger.warning(
+            "Delayed one-leg unwind scheduled | id={} | pair={} | exchange={} | side={} | "
+            "vol={} | resp_half_rtt_ms={} | unwind_leg_ms={} | arrival_ms={}",
+            pending_unwind.order_id,
+            pending_unwind.pair,
+            pending_unwind.exchange,
+            pending_unwind.side,
+            pending_unwind.volume,
+            pending_unwind.response_half_rtt_ms,
+            pending_unwind.unwind_leg_latency_ms,
+            pending_unwind.unwind_arrival_ms,
+        )
+
+    async def _settle_single_order(self, settled: SettledArbitrageOrder) -> ExecutionResult | None:
+        if not self._validate_arrival_readiness(settled):
+            return None
+
+        evaporated_res = self._build_evaporation_rejection(settled)
+        if evaporated_res is not None:
+            return await _finalize_execution_result(
+                evaporated_res,
+                original_signal=settled.original_signal,
+                risk_manager=self._risk_manager,
+                repository=self._repo,
+                cooldown_tracker=self._cooldown_tracker,
+                buy_latency_ms=settled.buy_latency_ms,
+                sell_latency_ms=settled.sell_latency_ms,
+            )
+
+        eff_signal = settled.effective_signal
         update_rate = self._market_state.get_l2_update_rate(
             eff_signal.pair,
             now_ms=settled.settled_at_ms,
         )
-        if (
-            sim.delayed_one_leg_unwind
+        use_deferred = (
+            self._config.simulation.delayed_one_leg_unwind
             and self._scheduler is not None
             and self._executor.supports_deferred_unwind
-        ):
-            result, deferred_ctx = await self._executor.execute_primary_legs(
+        )
+        if use_deferred:
+            outcome = await self._executor.execute_primary_legs(
                 eff_signal,
                 buy_quote=settled.buy_quote,
                 sell_quote=settled.sell_quote,
@@ -1006,50 +968,10 @@ class EngineRuntime:
                 defer_one_leg_unwind=True,
                 update_rate=update_rate,
             )
-            if deferred_ctx is not None:
-                if deferred_ctx.buy_vol > ZERO:
-                    self._market_state.consume_liquidity(
-                        eff_signal.buy_exchange,
-                        eff_signal.pair,
-                        "buy",
-                        deferred_ctx.buy_vol,
-                    )
-                if deferred_ctx.sell_vol > ZERO:
-                    self._market_state.consume_liquidity(
-                        eff_signal.sell_exchange,
-                        eff_signal.pair,
-                        "sell",
-                        deferred_ctx.sell_vol,
-                    )
-                pending_unwind = self._scheduler.schedule_unwind(
-                    order_id=settled.order_id,
-                    pair=eff_signal.pair,
-                    exchange=deferred_ctx.unwind_exchange,
-                    side=deferred_ctx.unwind_side,
-                    volume=deferred_ctx.unwind_target_vol,
-                    original_signal=settled.original_signal,
-                    buy_arrival_ms=settled.buy_arrival_ms or (settled.submitted_at_ms + settled.buy_latency_ms),
-                    sell_arrival_ms=settled.sell_arrival_ms or (settled.submitted_at_ms + settled.sell_latency_ms),
-                    buy_latency_ms=settled.buy_latency_ms,
-                    sell_latency_ms=settled.sell_latency_ms,
-                    context=deferred_ctx,
-                    now_ms=settled.settled_at_ms,
-                    market_state=self._market_state,
-                )
-                logger.warning(
-                    "Delayed one-leg unwind scheduled | id={} | pair={} | exchange={} | side={} | "
-                    "vol={} | resp_half_rtt_ms={} | unwind_leg_ms={} | arrival_ms={}",
-                    pending_unwind.order_id,
-                    pending_unwind.pair,
-                    pending_unwind.exchange,
-                    pending_unwind.side,
-                    pending_unwind.volume,
-                    pending_unwind.response_half_rtt_ms,
-                    pending_unwind.unwind_leg_latency_ms,
-                    pending_unwind.unwind_arrival_ms,
-                )
+            if isinstance(outcome, DeferredUnwindContext):
+                self._schedule_deferred_unwind(settled, outcome)
                 return None
-            assert result is not None
+            result = outcome
         else:
             result = await self._executor.execute_arbitrage(
                 eff_signal,
@@ -1120,9 +1042,35 @@ class EngineRuntime:
             )
         return finalized
 
+    async def _run_in_flight_task(
+        self,
+        coro: Coroutine[Any, Any, ExecutionResult | None],
+        *,
+        error_context: str,
+    ) -> ExecutionResult | None:
+        """Run a persistence-bearing coroutine shielded from mid-write cancellation."""
+        task = asyncio.create_task(coro)
+        self._in_flight_trade = task
+        try:
+            await asyncio.shield(task)
+            if not task.cancelled():
+                return task.result()
+            return None
+        except asyncio.CancelledError:
+            raise
+        except _ENGINE_ERRORS as exc:
+            logger.exception("Unhandled error {}: {}", error_context, exc)
+            return None
+        finally:
+            if task.done():
+                self._in_flight_trade = None
+
     async def _settle_due_orders(self, now_ms: int, *, force_flush: bool = False) -> None:
         self._executor.process_pending_transfers(now_ms)
-        await self._flush_settled_rebalance_fees()
+        try:
+            await self._flush_settled_rebalance_fees()
+        except _ENGINE_ERRORS as exc:
+            logger.exception("Failed to flush settled rebalance fees: {}", exc)
         if self._scheduler is None:
             return
         for settled in self._scheduler.capture_and_pop_due(
@@ -1130,13 +1078,19 @@ class EngineRuntime:
             self._market_state,
             force_flush=force_flush,
         ):
-            await self._settle_single_order(settled)
+            await self._run_in_flight_task(
+                self._settle_single_order(settled),
+                error_context=f"settling scheduled order {settled.order_id} ({settled.effective_signal.pair})",
+            )
         for settled_unwind in self._scheduler.capture_and_pop_due_unwinds(
             now_ms,
             self._market_state,
             force_flush=force_flush,
         ):
-            await self._settle_single_unwind(settled_unwind)
+            await self._run_in_flight_task(
+                self._settle_single_unwind(settled_unwind),
+                error_context=f"settling deferred unwind {settled_unwind.order_id} ({settled_unwind.pair})",
+            )
 
     def _all_wallets_and_rules_synced(self) -> bool:
         if self._rules_registry is None:
@@ -1172,7 +1126,7 @@ class EngineRuntime:
     async def _bootstrap_market_state(self) -> None:
         try:
             bootstrap_events, latest_stream_id = await self._bus.fetch_latest_market_events(count=500)
-            now_ms = time.time_ns() // 1_000_000
+            now_ms = clock_now_ms()
             loaded_count = 0
             for cached_quote, cached_book in bootstrap_events:
                 if self._market_state.is_quote_fresh(
@@ -1195,29 +1149,77 @@ class EngineRuntime:
         except _ENGINE_ERRORS as exc:
             logger.warning("Redis MarketState bootstrap failed; starting empty: {}", exc)
 
+    async def _wait_for_initial_wallet_sync(self) -> None:
+        if (
+            self._rules_registry is None
+            or not self._bus.supports_live_wallet_metadata
+            or self._all_wallets_and_rules_synced()
+        ):
+            return
+        for _ in range(20):
+            if self._shutdown_event.is_set():
+                break
+            await asyncio.sleep(0.5)
+            await self._telemetry_sync.sync(clock_now_ms(), force=True)
+            if self._all_wallets_and_rules_synced():
+                break
+
+    async def _dispatch_quote_event(
+        self,
+        quote: Quote,
+        orderbook: OrderBookSnapshot | None,
+    ) -> None:
+        await self._process_pending_config_reload()
+        trade_result = await self._run_in_flight_task(
+            process_quote(
+                quote=quote,
+                orderbook=orderbook,
+                context=self._quote_context,
+                now_ms=clock_now_ms(),
+            ),
+            error_context=f"processing quote for {quote.symbol} ({quote.exchange})",
+        )
+        try:
+            await self._flush_settled_rebalance_fees()
+        except _ENGINE_ERRORS as exc:
+            logger.exception("Failed to flush settled rebalance fees: {}", exc)
+        if trade_result is not None and trade_result.is_executed:
+            self._cumulative_net_pnl_usdt += trade_result.net_pnl_usdt
+            logger.info(
+                "Cumulative net profit | total_net_pnl_usdt={}",
+                self._cumulative_net_pnl_usdt,
+            )
+
+    async def _await_next_event(
+        self,
+        next_event_task: asyncio.Task[tuple[Quote, OrderBookSnapshot | None]],
+        deadline_ms: int | None,
+    ) -> tuple[bool, tuple[Quote, OrderBookSnapshot | None] | None]:
+        """Await next market event up to `deadline_ms`, returning `(timed_out, event_or_none)`."""
+        try:
+            if deadline_ms is not None:
+                timeout_s = max(0.0, (deadline_ms - clock_now_ms()) / 1000.0)
+                done, _ = await asyncio.wait({next_event_task}, timeout=timeout_s)
+                if not done:
+                    return True, None
+            else:
+                await next_event_task
+            return False, next_event_task.result()
+        except StopAsyncIteration:
+            return False, None
+
     async def quote_loop(self) -> None:
         """Main async market-event loop driving strategy, scheduling, and settlement."""
         last_spread_summary_ms = 0
-        await self._telemetry_sync.sync(time.time_ns() // 1_000_000, force=True)
-        if (
-            self._rules_registry is not None
-            and self._bus.supports_live_wallet_metadata
-            and not self._all_wallets_and_rules_synced()
-        ):
-            for _ in range(20):
-                if self._shutdown_event.is_set():
-                    break
-                await asyncio.sleep(0.5)
-                await self._telemetry_sync.sync(time.time_ns() // 1_000_000, force=True)
-                if self._all_wallets_and_rules_synced():
-                    break
+        await self._telemetry_sync.sync(clock_now_ms(), force=True)
+        await self._wait_for_initial_wallet_sync()
 
         event_iter = self._bus.subscribe_market_events(start_id=self._stream_start_id)
         next_event_task: asyncio.Task[tuple[Quote, OrderBookSnapshot | None]] | None = None
         try:
             while not self._shutdown_event.is_set():
                 await self._process_pending_config_reload()
-                now_ms = time.time_ns() // 1_000_000
+                now_ms = clock_now_ms()
                 await self._settle_due_orders(now_ms)
                 await self._telemetry_sync.sync(now_ms)
                 if now_ms - last_spread_summary_ms >= 15_000:
@@ -1237,87 +1239,46 @@ class EngineRuntime:
                     )
 
                 if next_event_task is None:
-                    next_event_task = asyncio.create_task(anext(event_iter))
+                    async def _fetch_next_event() -> tuple[Quote, OrderBookSnapshot | None]:
+                        return await anext(event_iter)
 
-                deadline_ms = self._scheduler.next_deadline_ms() if self._scheduler is not None else None
-                try:
-                    if deadline_ms is not None:
-                        timeout_s = max(0.0, (deadline_ms - (time.time_ns() // 1_000_000)) / 1000.0)
-                        done, _ = await asyncio.wait({next_event_task}, timeout=timeout_s)
-                        if not done:
-                            continue
-                    else:
-                        await next_event_task
+                    next_event_task = asyncio.create_task(_fetch_next_event())
 
-                    quote, orderbook = next_event_task.result()
-                except StopAsyncIteration:
-                    next_event_task = None
-                    break
-                finally:
-                    if next_event_task is not None and next_event_task.done():
-                        next_event_task = None
-
-                await self._process_pending_config_reload()
-                event_now_ms = time.time_ns() // 1_000_000
-                self._in_flight_trade = asyncio.create_task(
-                    process_quote(
-                        quote=quote,
-                        market_state=self._market_state,
-                        strategy=self._strategy,
-                        risk_manager=self._risk_manager,
-                        executor=self._executor,
-                        repository=self._repo,
-                        cooldown_tracker=self._cooldown_tracker,
-                        scheduler=self._scheduler,
-                        orderbook=orderbook,
-                        rules_registry=self._rules_registry,
-                        require_open_transfers=self._effective_require_open_transfers,
-                        require_known_wallets=self._expect_live_wallet_metadata,
-                        latency_model=self._latency_model,
-                        require_live_feed_health=self._expect_live_feed_health,
-                        max_ws_rtt_ms=self._config.simulation.max_ws_rtt_ms,
-                        now_ms=event_now_ms,
-                    )
+                idle_poll_ms = max(20, min(1_000, self._config.simulation.telemetry_sync_interval_ms))
+                idle_deadline_ms = now_ms + idle_poll_ms
+                sched_deadline_ms = (
+                    self._scheduler.next_deadline_ms() if self._scheduler is not None else None
                 )
-                try:
-                    await asyncio.shield(self._in_flight_trade)
-                    await self._flush_settled_rebalance_fees()
-                    if not self._in_flight_trade.cancelled():
-                        trade_result = self._in_flight_trade.result()
-                        if trade_result is not None and trade_result.is_executed:
-                            self._cumulative_net_pnl_usdt += trade_result.net_pnl_usdt
-                            logger.info(
-                                "Cumulative net profit | total_net_pnl_usdt={}",
-                                self._cumulative_net_pnl_usdt,
-                            )
-                except asyncio.CancelledError:
-                    raise
-                except _ENGINE_ERRORS as exc:
-                    logger.exception(
-                        "Unhandled error processing quote for {} ({}): {}",
-                        quote.symbol,
-                        quote.exchange,
-                        exc,
-                    )
-                finally:
-                    self._in_flight_trade = None
+                deadline_ms = (
+                    min(sched_deadline_ms, idle_deadline_ms)
+                    if sched_deadline_ms is not None
+                    else idle_deadline_ms
+                )
+                timed_out, event = await self._await_next_event(next_event_task, deadline_ms)
+                if next_event_task.done():
+                    next_event_task = None
+                if timed_out:
+                    continue
+                if event is None:
+                    break
+
+                quote, orderbook = event
+                await self._dispatch_quote_event(quote, orderbook)
                 if self._shutdown_event.is_set():
                     break
         finally:
             if next_event_task is not None and not next_event_task.done():
                 next_event_task.cancel()
-                try:
+                with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
                     await next_event_task
-                except (asyncio.CancelledError, StopAsyncIteration):
-                    pass
             if (
                 self._scheduler is not None
                 and self._scheduler.pending_count > 0
                 and not self._shutdown_event.is_set()
             ):
-                await self._settle_due_orders(time.time_ns() // 1_000_000, force_flush=True)
-            aclose_fn = event_iter.aclose  # type: ignore[attr-defined]
-            await aclose_fn()
+                await self._settle_due_orders(clock_now_ms(), force_flush=True)
+            if isinstance(event_iter, AsyncGenerator):
+                await event_iter.aclose()
 
     async def persist_mtm_snapshot(self, now_ms: int) -> None:
         """Compute and persist Mark-to-Market snapshot from immutable MarketSnapshot."""
@@ -1346,7 +1307,8 @@ class EngineRuntime:
             )
             await asyncio.shield(self._repo.save_portfolio_snapshot(snapshot))
             logger.debug(
-                "Persisted MTM portfolio snapshot | equity={} | initial={} | realized={} | reb_fees={} | unrealized={} | unpriced={}",
+                "Persisted MTM portfolio snapshot | equity={} | initial={} | realized={} | "
+                "reb_fees={} | unrealized={} | unpriced={}",
                 snapshot.total_equity_usdt,
                 snapshot.initial_equity_usdt,
                 snapshot.realized_arb_pnl_usdt,
@@ -1369,7 +1331,7 @@ class EngineRuntime:
                     )
                     break
                 except TimeoutError:
-                    await self.persist_mtm_snapshot(time.time_ns() // 1_000_000)
+                    await self.persist_mtm_snapshot(clock_now_ms())
         except asyncio.CancelledError:
             raise
 
@@ -1387,30 +1349,31 @@ class EngineRuntime:
 
         if register_signals:
             loop = asyncio.get_running_loop()
+
+            def _make_sync_handler(
+                bound_sig: signal.Signals,
+            ) -> Callable[[int, FrameType | None], None]:
+                def _handler(_signum: int, _frame: FrameType | None) -> None:
+                    loop.call_soon_threadsafe(self.handle_shutdown, bound_sig)
+
+                return _handler
+
             for sig in (signal.SIGINT, signal.SIGTERM):
                 try:
                     loop.add_signal_handler(sig, self.handle_shutdown, sig)
                 except NotImplementedError:
                     try:
-                        signal.signal(
-                            sig,
-                            lambda _signum, _frame, s=sig: loop.call_soon_threadsafe(
-                                self.handle_shutdown, s
-                            ),
-                        )
+                        signal.signal(sig, _make_sync_handler(sig))
                     except (ValueError, OSError):
                         logger.warning("Signal handler registration not supported for {}", sig.name)
             if hasattr(signal, "SIGUSR1"):
-                try:
+                with contextlib.suppress(NotImplementedError, ValueError):
                     loop.add_signal_handler(signal.SIGUSR1, self.handle_profit_report)
-                except (NotImplementedError, ValueError):
-                    pass
             if hasattr(signal, "SIGHUP"):
-                try:
+                with contextlib.suppress(NotImplementedError, ValueError):
                     loop.add_signal_handler(signal.SIGHUP, self.handle_in_memory_reset)
-                except (NotImplementedError, ValueError):
-                    pass
 
+        await self._telemetry_sync.sync(clock_now_ms(), force=True)
         await self._bootstrap_market_state()
 
         logger.info(
@@ -1454,10 +1417,18 @@ class EngineRuntime:
                     pass
                 except _ENGINE_ERRORS as exc:
                     logger.exception("In-flight paper trade failed during shutdown: {}", exc)
+                finally:
+                    self._in_flight_trade = None
             if self._owns_repo:
-                await self._repo.close()
+                try:
+                    await self._repo.close()
+                except _ENGINE_ERRORS as exc:
+                    logger.warning("Error closing trade repository during Engine shutdown: {}", exc)
             if self._owns_bus:
-                await self._bus.close()
+                try:
+                    await self._bus.close()
+                except _ENGINE_ERRORS as exc:
+                    logger.warning("Error closing message bus during Engine shutdown: {}", exc)
             logger.info("Engine shut down cleanly")
 
 
@@ -1500,25 +1471,11 @@ async def run_engine(
     exec_engine: ExecutionEngine = (
         executor
         if executor is not None
-        else PaperExecutor(
-            trade_size_usdt=app_cfg.risk.default_trade_size_usdt,
-            initial_usdt_balance=app_cfg.paper.initial_usdt_balance,
-            initial_crypto_balance=app_cfg.paper.initial_crypto_balance,
-            initial_crypto_value_usdt=app_cfg.paper.initial_crypto_value_usdt,
-            default_taker_fee=app_cfg.fees.default_taker_fee,
-            taker_fees=app_cfg.fees.exchanges,
-            exchanges=app_cfg.exchanges,
-            pairs=app_cfg.pairs,
-            auto_rebalance=app_cfg.paper.auto_rebalance,
+        else PaperExecutor.from_config(
+            app_cfg,
             fill_model=fill_model,
-            rebalance_delay_ms=app_cfg.paper.rebalance_delay_ms,
-            rebalance_fee_pct=app_cfg.paper.rebalance_fee_pct,
-            unwind_one_leg=app_cfg.simulation.unwind_one_leg,
             rules_registry=rules_registry,
             rest_client=rest_client,
-            order_type=app_cfg.simulation.order_type,
-            ioc_slippage_bps=app_cfg.simulation.ioc_slippage_bps,
-            fee_currency_mode=app_cfg.simulation.fee_currency_mode,
             require_open_transfers=effective_require_open_transfers,
             require_known_wallets=expect_live_wallet_metadata,
         )
@@ -1555,13 +1512,6 @@ async def run_engine(
 
 def main() -> None:
     """CLI entry point for the Arbitrage Engine service."""
-    if sys.platform != "win32":
-        try:
-            import uvloop  # type: ignore[import-not-found]
-
-            uvloop.install()
-        except ImportError:
-            pass
     config_path = os.environ.get("CONFIG_PATH", "config/config.yaml")
     app_config = load_app_config(config_path)
     try:

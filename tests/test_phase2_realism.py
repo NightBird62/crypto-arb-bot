@@ -5,12 +5,12 @@
 """
 
 import asyncio
-from collections.abc import AsyncIterator
-from decimal import Decimal
 import os
-from pathlib import Path
 import signal as sig_mod
 import time
+from collections.abc import AsyncIterator
+from decimal import Decimal
+from pathlib import Path
 
 import pytest
 import yaml
@@ -23,6 +23,7 @@ from arb_bot.core.latency import ExchangeLatencyProfile, HybridLatencyModel
 from arb_bot.core.market_impact import RealOrderBookFillModel
 from arb_bot.core.market_state import MarketState
 from arb_bot.core.models import OrderBookSnapshot, Quote, TradeSignal
+from arb_bot.core.portfolio import DeferredUnwindContext
 from arb_bot.core.types import ExecutionStatus
 from arb_bot.services.engine import load_config, run_engine
 
@@ -181,7 +182,7 @@ async def test_delayed_one_leg_unwind_executes_against_later_l2_book_and_locks_p
     settled = settled_list[0]
 
     # Execute primary legs with deferred unwind
-    imm_res, deferred_ctx = await executor.execute_primary_legs(
+    outcome = await executor.execute_primary_legs(
         settled.effective_signal,
         buy_quote=settled.buy_quote,
         sell_quote=settled.sell_quote,
@@ -192,8 +193,8 @@ async def test_delayed_one_leg_unwind_executes_against_later_l2_book_and_locks_p
         now_ms=settled.settled_at_ms,
         defer_one_leg_unwind=True,
     )
-    assert imm_res is None
-    assert deferred_ctx is not None
+    assert isinstance(outcome, DeferredUnwindContext)
+    deferred_ctx = outcome
     assert deferred_ctx.unwind_exchange == "binance"
     assert deferred_ctx.unwind_side == "sell"
     assert deferred_ctx.buy_vol == Decimal("1")

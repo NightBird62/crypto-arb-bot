@@ -1,8 +1,8 @@
 """Math and Decimal precision tests for ArbitrageStrategy (Phase 3)."""
 
+import time
 from dataclasses import asdict
 from decimal import Decimal
-import time
 
 import pytest
 

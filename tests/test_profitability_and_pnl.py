@@ -1,10 +1,10 @@
 """Unit and integration tests for arbitrage profitability gating, PnL arithmetic, and zero-spread protection."""
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from decimal import Decimal
 from pathlib import Path
-import time
 
 import pytest
 
@@ -138,7 +138,10 @@ async def test_positive_spread_with_fees_yields_exact_expected_pnl_both_directio
             assert res.executed_sell_price == sell_px
             assert res.net_pnl_usdt > Decimal("0")
             # Reconcile exact PnL equation: (sell - buy) * vol - fees == net_pnl
-            assert (res.executed_sell_price - res.executed_buy_price) * res.volume - res.fees_total_usdt == res.net_pnl_usdt
+            assert (
+                (res.executed_sell_price - res.executed_buy_price) * res.volume - res.fees_total_usdt
+                == res.net_pnl_usdt
+            )
 
             if fee_mode == "quote_always":
                 assert res.fees_total_usdt == total_fees
@@ -267,8 +270,8 @@ async def test_zero_spread_and_subcent_pepe_ioc_clamping_prevention() -> None:
 
     # Sub-cent PEPE/USDT tick rounding test:
     # Signal submitted at buy=0.00000290, sell=0.00000291 (1 tick = 34.48 bps).
-    # With ioc_slippage_bps=15 and tick_size=0.00000001, naive round_down on 0.00000291 * 0.9985 = 0.000002905635 -> 0.00000290!
-    # Clamping must prevent sell_limit_price from dropping to 0.00000290, so arrival at 0.00000290/0.00000290 misses IOC cleanly.
+    # With ioc_slippage_bps=15 and tick_size=0.00000001, naive round_down gives 0.000002905635 -> 0.00000290!
+    # Clamping must prevent sell_limit_price from dropping to 0.00000290, so 0.00000290 misses IOC cleanly.
     registry = ExchangeRulesRegistry()
     for ex in ("binance", "bybit"):
         registry.update_symbol_rules(
@@ -306,8 +309,20 @@ async def test_zero_spread_and_subcent_pepe_ioc_clamping_prevention() -> None:
     )
     # Arrival book collapsed to zero spread (0.00000290 / 0.00000290):
     # Sell leg must NOT fill at 0.00000290!
-    arrival_buy_b = _book("binance", "PEPE/USDT", [("0.00000289", "50000000")], [("0.00000290", "50000000")], ts_ms=now_ms)
-    arrival_sell_b = _book("bybit", "PEPE/USDT", [("0.00000290", "50000000")], [("0.00000291", "50000000")], ts_ms=now_ms)
+    arrival_buy_b = _book(
+        "binance",
+        "PEPE/USDT",
+        [("0.00000289", "50000000")],
+        [("0.00000290", "50000000")],
+        ts_ms=now_ms,
+    )
+    arrival_sell_b = _book(
+        "bybit",
+        "PEPE/USDT",
+        [("0.00000290", "50000000")],
+        [("0.00000291", "50000000")],
+        ts_ms=now_ms,
+    )
     clamped_res = await ioc_executor.execute_arbitrage(
         pepe_sig,
         buy_book=arrival_buy_b,
@@ -382,7 +397,10 @@ async def test_one_leg_unwind_records_real_unwind_prices_not_phantom_signal_pric
     # Must record real unwind sell price 0.3575, NOT phantom signal.sell_price 0.3601!
     assert res_a.executed_sell_price == Decimal("0.3575")
     assert res_a.error_message is not None and "One-leg market unwind" in res_a.error_message
-    assert (res_a.executed_sell_price - res_a.executed_buy_price) * res_a.volume - res_a.fees_total_usdt == res_a.net_pnl_usdt
+    assert (
+        (res_a.executed_sell_price - res_a.executed_buy_price) * res_a.volume - res_a.fees_total_usdt
+        == res_a.net_pnl_usdt
+    )
 
     # Scenario B: Buy leg misses IOC (sell_vol > 0, buy_vol == 0) -> unwind buy on sell_exchange
     executor_buy_miss = PaperExecutor(
@@ -426,7 +444,10 @@ async def test_one_leg_unwind_records_real_unwind_prices_not_phantom_signal_pric
     assert res_b.executed_buy_price == Decimal("0.00000291")
     assert res_b.executed_sell_price == Decimal("0.00000290")
     assert res_b.error_message is not None and "One-leg market unwind" in res_b.error_message
-    assert (res_b.executed_sell_price - res_b.executed_buy_price) * res_b.volume - res_b.fees_total_usdt == res_b.net_pnl_usdt
+    assert (
+        (res_b.executed_sell_price - res_b.executed_buy_price) * res_b.volume - res_b.fees_total_usdt
+        == res_b.net_pnl_usdt
+    )
 
     # Scenario C: Partial fill unwind (buy_vol=50, sell_vol=20, unwind_sell=30 @ 0.99) -> weighted avg sell price
     executor_partial = PaperExecutor(
@@ -466,7 +487,10 @@ async def test_one_leg_unwind_records_real_unwind_prices_not_phantom_signal_pric
     assert res_c.executed_buy_price == Decimal("1.00")
     # Weighted sell price: (20*1.01 + 30*0.99) / 50 = 49.90 / 50 = 0.998
     assert res_c.executed_sell_price == Decimal("0.998")
-    assert (res_c.executed_sell_price - res_c.executed_buy_price) * res_c.volume - res_c.fees_total_usdt == res_c.net_pnl_usdt
+    assert (
+        (res_c.executed_sell_price - res_c.executed_buy_price) * res_c.volume - res_c.fees_total_usdt
+        == res_c.net_pnl_usdt
+    )
 
     # Verify SQLite persistence preserves exact unwind records
     async with SqliteRepository(db_path=tmp_path / "unwinds.db") as repo:

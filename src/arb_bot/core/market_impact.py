@@ -1,7 +1,7 @@
 """Order book depth and slippage simulation models (strictly Decimal, no float)."""
 
 from collections.abc import Sequence
-from decimal import Decimal, ROUND_DOWN
+from decimal import ROUND_DOWN, Decimal
 
 from arb_bot.core.interfaces import OrderBookFillModel
 from arb_bot.core.models import (
@@ -19,6 +19,23 @@ __all__ = [
     "OrderBookFillModel",
     "RealOrderBookFillModel",
 ]
+
+
+def _empty_fill(reason: str) -> FillSimulation:
+    """Build a zero-fill FillSimulation with the given rejection reason."""
+    return FillSimulation(
+        filled_volume=ZERO,
+        avg_price=ZERO,
+        top_of_book_ratio=ZERO,
+        slippage_bps=ZERO,
+        fully_filled=False,
+        reason=reason,
+    )
+
+
+def _within_limit(side: Side, price: Decimal, limit_price: Decimal) -> bool:
+    """Return True if `price` satisfies `limit_price` for `side`."""
+    return price <= limit_price if side is Side.BUY else price >= limit_price
 
 
 def _compute_vwap_fill(
@@ -47,14 +64,7 @@ def _compute_vwap_fill(
 
     actual_filled = filled.quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN)
     if actual_filled <= ZERO:
-        return FillSimulation(
-            filled_volume=ZERO,
-            avg_price=ZERO,
-            top_of_book_ratio=ZERO,
-            slippage_bps=ZERO,
-            fully_filled=False,
-            reason=empty_reason,
-        )
+        return _empty_fill(empty_reason)
 
     avg_price = (notional_sum / filled).quantize(
         PRICE_QUANTIZE,
@@ -106,39 +116,17 @@ class InstantTopOfBookFillModel(OrderBookFillModel):
     ) -> FillSimulation:
         parsed_side = Side.parse(side)
         if target_base_volume <= ZERO:
-            return FillSimulation(
-                filled_volume=ZERO,
-                avg_price=ZERO,
-                top_of_book_ratio=ZERO,
-                slippage_bps=ZERO,
-                fully_filled=False,
-                reason="Target volume must be strictly positive.",
-            )
+            return _empty_fill("Target volume must be strictly positive.")
 
         top_price = quote.ask_price if parsed_side is Side.BUY else quote.bid_price
         if top_price <= ZERO:
-            return FillSimulation(
-                filled_volume=ZERO,
-                avg_price=ZERO,
-                top_of_book_ratio=ZERO,
-                slippage_bps=ZERO,
-                fully_filled=False,
-                reason=f"Non-positive top-of-book {parsed_side.value} price.",
+            return _empty_fill(f"Non-positive top-of-book {parsed_side.value} price.")
+        if limit_price is not None and limit_price > ZERO and not _within_limit(
+            parsed_side, top_price, limit_price
+        ):
+            return _empty_fill(
+                f"IOC limit price {limit_price} missed {parsed_side.value} BBO (best={top_price})."
             )
-        if limit_price is not None and limit_price > ZERO:
-            within_limit = top_price <= limit_price if parsed_side is Side.BUY else top_price >= limit_price
-            if not within_limit:
-                return FillSimulation(
-                    filled_volume=ZERO,
-                    avg_price=ZERO,
-                    top_of_book_ratio=ZERO,
-                    slippage_bps=ZERO,
-                    fully_filled=False,
-                    reason=(
-                        f"IOC limit price {limit_price} missed {parsed_side.value} BBO "
-                        f"(best={top_price})."
-                    ),
-                )
 
         return FillSimulation(
             filled_volume=target_base_volume,
@@ -178,25 +166,18 @@ class DepthAwareSlippageFillModel(OrderBookFillModel):
     ) -> FillSimulation:
         parsed_side = Side.parse(side)
         if target_base_volume <= ZERO:
-            return FillSimulation(
-                filled_volume=ZERO,
-                avg_price=ZERO,
-                top_of_book_ratio=ZERO,
-                slippage_bps=ZERO,
-                fully_filled=False,
-                reason="Target volume must be strictly positive.",
-            )
+            return _empty_fill("Target volume must be strictly positive.")
 
         top_price = quote.ask_price if parsed_side is Side.BUY else quote.bid_price
         top_volume = quote.ask_volume if parsed_side is Side.BUY else quote.bid_volume
         if top_price <= ZERO or top_volume <= ZERO:
-            return FillSimulation(
-                filled_volume=ZERO,
-                avg_price=ZERO,
-                top_of_book_ratio=ZERO,
-                slippage_bps=ZERO,
-                fully_filled=False,
-                reason=f"Zero {parsed_side.value} liquidity at top of book.",
+            return _empty_fill(f"Zero {parsed_side.value} liquidity at top of book.")
+
+        if limit_price is not None and limit_price > ZERO and not _within_limit(
+            parsed_side, top_price, limit_price
+        ):
+            return _empty_fill(
+                f"IOC limit price {limit_price} missed {parsed_side.value} BBO (best={top_price})."
             )
 
         if target_base_volume <= top_volume:
@@ -228,12 +209,12 @@ class DepthAwareSlippageFillModel(OrderBookFillModel):
             rounding=ROUND_DOWN,
         )
         fillable_volume = min(target_base_volume, max_fillable)
-        fully_filled = fillable_volume == target_base_volume
 
         remaining = fillable_volume
         notional_sum = ZERO
         level_index = 0
         direction = ONE if parsed_side is Side.BUY else -ONE
+        limit_hit = False
 
         while remaining > ZERO:
             slice_vol = min(remaining, top_volume)
@@ -241,20 +222,18 @@ class DepthAwareSlippageFillModel(OrderBookFillModel):
             level_price = top_price * (ONE + (direction * impact_fraction))
             if level_price <= ZERO:
                 break
+            if limit_price is not None and limit_price > ZERO and not _within_limit(
+                parsed_side, level_price, limit_price
+            ):
+                limit_hit = True
+                break
             notional_sum += slice_vol * level_price
             remaining -= slice_vol
             level_index += 1
 
         actual_filled = fillable_volume - remaining
         if actual_filled <= ZERO:
-            return FillSimulation(
-                filled_volume=ZERO,
-                avg_price=ZERO,
-                top_of_book_ratio=ZERO,
-                slippage_bps=ZERO,
-                fully_filled=False,
-                reason="Unable to fill volume across synthetic book levels.",
-            )
+            return _empty_fill("Unable to fill volume across synthetic book levels.")
 
         avg_price = (notional_sum / actual_filled).quantize(
             PRICE_QUANTIZE,
@@ -268,12 +247,15 @@ class DepthAwareSlippageFillModel(OrderBookFillModel):
             Decimal("0.0001"),
             rounding=ROUND_DOWN,
         )
+        fully_filled = actual_filled == target_base_volume
 
-        reason = (
-            None
-            if fully_filled
-            else f"Depth limit reached ({actual_filled} < {target_base_volume})."
-        )
+        if fully_filled:
+            reason = None
+        elif limit_hit:
+            reason = f"Limit price {limit_price} reached ({actual_filled} < {target_base_volume})."
+        else:
+            reason = f"Depth limit reached ({actual_filled} < {target_base_volume})."
+
         return FillSimulation(
             filled_volume=actual_filled,
             avg_price=avg_price,
@@ -298,9 +280,13 @@ class RealOrderBookFillModel(OrderBookFillModel):
             top_of_book_liquidity_ratio,
             "top_of_book_liquidity_ratio",
         )
-        self._min_top_of_book_liquidity_ratio = self._validate_ratio(
-            min(min_top_of_book_liquidity_ratio, self._top_of_book_liquidity_ratio),
+        validated_min_ratio = self._validate_ratio(
+            min_top_of_book_liquidity_ratio,
             "min_top_of_book_liquidity_ratio",
+        )
+        self._min_top_of_book_liquidity_ratio = min(
+            validated_min_ratio,
+            self._top_of_book_liquidity_ratio,
         )
         self._queue_haircut_rate_scale = self._validate_non_negative(
             queue_haircut_rate_scale,
@@ -363,9 +349,13 @@ class RealOrderBookFillModel(OrderBookFillModel):
                 "top_of_book_liquidity_ratio",
             )
         if min_top_of_book_liquidity_ratio is not None:
-            self._min_top_of_book_liquidity_ratio = self._validate_ratio(
-                min(min_top_of_book_liquidity_ratio, self._top_of_book_liquidity_ratio),
+            validated_min_ratio = self._validate_ratio(
+                min_top_of_book_liquidity_ratio,
                 "min_top_of_book_liquidity_ratio",
+            )
+            self._min_top_of_book_liquidity_ratio = min(
+                validated_min_ratio,
+                self._top_of_book_liquidity_ratio,
             )
         elif self._min_top_of_book_liquidity_ratio > self._top_of_book_liquidity_ratio:
             self._min_top_of_book_liquidity_ratio = self._top_of_book_liquidity_ratio
@@ -387,26 +377,14 @@ class RealOrderBookFillModel(OrderBookFillModel):
         """Simulate filling `target_base_volume` across pre-sorted real L2 book levels."""
         parsed_side = Side.parse(side)
         if target_base_volume <= ZERO:
-            return FillSimulation(
-                filled_volume=ZERO,
-                avg_price=ZERO,
-                top_of_book_ratio=ZERO,
-                slippage_bps=ZERO,
-                fully_filled=False,
-                reason="Target volume must be strictly positive.",
-            )
+            return _empty_fill("Target volume must be strictly positive.")
 
         ordered_levels: Sequence[OrderBookLevel] = (
             orderbook.asks if parsed_side is Side.BUY else orderbook.bids
         )
         if not ordered_levels:
-            return FillSimulation(
-                filled_volume=ZERO,
-                avg_price=ZERO,
-                top_of_book_ratio=ZERO,
-                slippage_bps=ZERO,
-                fully_filled=False,
-                reason=f"Empty L2 {parsed_side.value} book for {orderbook.exchange} {orderbook.symbol}.",
+            return _empty_fill(
+                f"Empty L2 {parsed_side.value} book for {orderbook.exchange} {orderbook.symbol}."
             )
 
         # Apply volatility-linked queue-competition haircut to level 0 without copying unless needed
@@ -432,16 +410,9 @@ class RealOrderBookFillModel(OrderBookFillModel):
             ]
             if not eligible_levels:
                 best_px = adjusted_levels[0][0]
-                return FillSimulation(
-                    filled_volume=ZERO,
-                    avg_price=ZERO,
-                    top_of_book_ratio=ZERO,
-                    slippage_bps=ZERO,
-                    fully_filled=False,
-                    reason=(
-                        f"IOC limit price {limit_price} missed {parsed_side.value} book "
-                        f"(best={best_px})."
-                    ),
+                return _empty_fill(
+                    f"IOC limit price {limit_price} missed {parsed_side.value} book "
+                    f"(best={best_px})."
                 )
             adjusted_levels = eligible_levels
 
@@ -467,14 +438,7 @@ class RealOrderBookFillModel(OrderBookFillModel):
         """Fallback when only BBO Quote is available: strictly cap at real top-of-book volume."""
         parsed_side = Side.parse(side)
         if target_base_volume <= ZERO:
-            return FillSimulation(
-                filled_volume=ZERO,
-                avg_price=ZERO,
-                top_of_book_ratio=ZERO,
-                slippage_bps=ZERO,
-                fully_filled=False,
-                reason="Target volume must be strictly positive.",
-            )
+            return _empty_fill("Target volume must be strictly positive.")
 
         top_price = quote.ask_price if parsed_side is Side.BUY else quote.bid_price
         raw_top_volume = quote.ask_volume if parsed_side is Side.BUY else quote.bid_volume
@@ -488,29 +452,14 @@ class RealOrderBookFillModel(OrderBookFillModel):
             else raw_top_volume
         )
         if top_price <= ZERO or top_volume <= ZERO:
-            return FillSimulation(
-                filled_volume=ZERO,
-                avg_price=ZERO,
-                top_of_book_ratio=ZERO,
-                slippage_bps=ZERO,
-                fully_filled=False,
-                reason=f"Zero {parsed_side.value} liquidity at top of book.",
-            )
+            return _empty_fill(f"Zero {parsed_side.value} liquidity at top of book.")
 
-        if limit_price is not None and limit_price > ZERO:
-            within_limit = top_price <= limit_price if parsed_side is Side.BUY else top_price >= limit_price
-            if not within_limit:
-                return FillSimulation(
-                    filled_volume=ZERO,
-                    avg_price=ZERO,
-                    top_of_book_ratio=ZERO,
-                    slippage_bps=ZERO,
-                    fully_filled=False,
-                    reason=(
-                        f"IOC limit price {limit_price} missed {parsed_side.value} BBO "
-                        f"(best={top_price})."
-                    ),
-                )
+        if limit_price is not None and limit_price > ZERO and not _within_limit(
+            parsed_side, top_price, limit_price
+        ):
+            return _empty_fill(
+                f"IOC limit price {limit_price} missed {parsed_side.value} BBO (best={top_price})."
+            )
 
         return _compute_vwap_fill(
             levels=[(top_price, top_volume)],

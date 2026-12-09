@@ -6,14 +6,13 @@
 """
 
 import asyncio
+import os
+import signal as sig_mod
+import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from decimal import Decimal
-import os
 from pathlib import Path
-import signal as sig_mod
-import time
-from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -261,7 +260,7 @@ def test_live_mode_fail_closed_warmup_and_empirical_jitter() -> None:
     )
 
     # 0..4 samples -> fail-closed
-    for count in range(4):
+    for _count in range(4):
         readiness = model.is_exchange_ready("binance", now_ms=now_ms)
         assert readiness.ready is False
         assert "warm-up incomplete" in (readiness.reason or "")

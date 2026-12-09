@@ -6,18 +6,18 @@ zero private order or withdrawal endpoints.
 """
 
 import asyncio
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
 import json
 import sys
-import time
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
-from urllib.parse import quote as url_quote
 
 import aiohttp
 from loguru import logger
 
+from arb_bot.clock import monotonic_ms
+from arb_bot.clock import now_ms as clock_now_ms
 from arb_bot.core.errors import DomainError
 from arb_bot.core.exchange_rules import (
     DEFAULT_STEP_SIZE,
@@ -89,9 +89,13 @@ class PublicExchangeRestClient:
         self,
         *,
         timeout_s: int = 10,
+        max_concurrent_requests: int = 5,
         session: aiohttp.ClientSession | None = None,
     ) -> None:
+        if max_concurrent_requests < 1:
+            raise ValueError("max_concurrent_requests must be at least 1.")
         self._timeout = aiohttp.ClientTimeout(total=timeout_s)
+        self._request_semaphore = asyncio.Semaphore(max_concurrent_requests)
         self._external_session = session
         self._session: aiohttp.ClientSession | None = session
 
@@ -112,20 +116,27 @@ class PublicExchangeRestClient:
     async def _get_json_timed_with_send_ms(
         self,
         url: str,
+        *,
+        params: Mapping[str, str | int] | None = None,
     ) -> tuple[dict[str, Any], int, int]:
         session = await self._get_session()
-        local_send_ms = time.time_ns() // 1_000_000
-        start_ns = time.monotonic_ns()
-        async with session.get(url) as resp:
+        local_send_ms = clock_now_ms()
+        start_mono_ms = monotonic_ms()
+        async with session.get(url, params=params) as resp:
             resp.raise_for_status()
             payload = await resp.json(loads=json.loads)
-        rtt_ms = max(1, (time.monotonic_ns() - start_ns) // 1_000_000)
+        rtt_ms = max(1, monotonic_ms() - start_mono_ms)
         if not isinstance(payload, dict):
             raise ValueError(f"Expected JSON object from {url}, got {type(payload).__name__}")
         return payload, rtt_ms, local_send_ms
 
-    async def _get_json_timed(self, url: str) -> tuple[dict[str, Any], int]:
-        payload, rtt_ms, _ = await self._get_json_timed_with_send_ms(url)
+    async def _get_json_timed(
+        self,
+        url: str,
+        *,
+        params: Mapping[str, str | int] | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        payload, rtt_ms, _ = await self._get_json_timed_with_send_ms(url, params=params)
         return payload, rtt_ms
 
     @staticmethod
@@ -174,42 +185,28 @@ class PublicExchangeRestClient:
         return None
 
     @staticmethod
-    def parse_binance_exchange_info(
-        payload: dict[str, Any],
-        pairs: Sequence[str],
-        *,
-        updated_at_ms: int,
-    ) -> list[SymbolTradingRules]:
-        """Parse Binance `/api/v3/exchangeInfo` JSON into `SymbolTradingRules`."""
-        pair_by_ex_sym = {to_exchange_symbol(p): p.upper() for p in pairs}
-        rules_list: list[SymbolTradingRules] = []
+    def _extract_binance_filters(
+        raw_filters: object,
+    ) -> tuple[Decimal, Decimal, Decimal, Decimal | None, Decimal, Decimal | None]:
+        tick_size = DEFAULT_TICK_SIZE
+        step_size = DEFAULT_STEP_SIZE
+        min_qty = ZERO
+        max_qty: Decimal | None = None
+        min_notional = ZERO
+        max_notional: Decimal | None = None
 
-        for item in payload.get("symbols", []):
-            if not isinstance(item, dict):
+        if not isinstance(raw_filters, list):
+            return tick_size, step_size, min_qty, max_qty, min_notional, max_notional
+
+        for flt in raw_filters:
+            if not isinstance(flt, dict):
                 continue
-            ex_sym = str(item.get("symbol", "")).upper()
-            pair = pair_by_ex_sym.get(ex_sym)
-            if pair is None:
-                continue
-
-            status = str(item.get("status", "TRADING"))
-            quote_prec = int(item.get("quoteAssetPrecision", 8))
-            tick_size = DEFAULT_TICK_SIZE
-            step_size = DEFAULT_STEP_SIZE
-            min_qty = ZERO
-            max_qty: Decimal | None = None
-            min_notional = ZERO
-            max_notional: Decimal | None = None
-
-            for flt in item.get("filters", []):
-                if not isinstance(flt, dict):
-                    continue
-                ftype = flt.get("filterType")
-                if ftype == "PRICE_FILTER":
+            match flt.get("filterType"):
+                case "PRICE_FILTER":
                     tick_raw = Decimal(str(flt.get("tickSize", DEFAULT_TICK_SIZE)))
                     if tick_raw > ZERO:
                         tick_size = tick_raw.normalize()
-                elif ftype == "LOT_SIZE":
+                case "LOT_SIZE":
                     step_raw = Decimal(str(flt.get("stepSize", DEFAULT_STEP_SIZE)))
                     if step_raw > ZERO:
                         step_size = step_raw.normalize()
@@ -219,7 +216,7 @@ class PublicExchangeRestClient:
                         parsed_max_q = Decimal(str(max_q_raw))
                         if parsed_max_q > ZERO:
                             max_qty = parsed_max_q.normalize()
-                elif ftype in {"NOTIONAL", "MIN_NOTIONAL"}:
+                case "NOTIONAL" | "MIN_NOTIONAL":
                     min_n_raw = flt.get("minNotional")
                     if min_n_raw is not None:
                         min_notional = max(min_notional, Decimal(str(min_n_raw)).normalize())
@@ -228,22 +225,61 @@ class PublicExchangeRestClient:
                         parsed_max_n = Decimal(str(max_n_raw))
                         if parsed_max_n > ZERO:
                             max_notional = parsed_max_n.normalize()
+        return tick_size, step_size, min_qty, max_qty, min_notional, max_notional
 
-            rules_list.append(
-                SymbolTradingRules(
-                    exchange=ExchangeId.BINANCE,
-                    symbol=pair,
-                    status=status,
-                    tick_size=tick_size,
-                    step_size=step_size,
-                    quote_precision=_precision_decimals_to_step(quote_prec),
-                    min_qty=min_qty,
-                    max_qty=max_qty,
-                    min_notional=min_notional,
-                    max_notional=max_notional,
-                    updated_at_ms=updated_at_ms,
-                )
-            )
+    @classmethod
+    def _parse_binance_symbol_rules(
+        cls,
+        item: dict[str, Any],
+        pair: str,
+        updated_at_ms: int,
+    ) -> SymbolTradingRules:
+        status = str(item.get("status", "TRADING"))
+        quote_prec = int(item.get("quoteAssetPrecision", 8))
+        tick_size, step_size, min_qty, max_qty, min_notional, max_notional = (
+            cls._extract_binance_filters(item.get("filters"))
+        )
+        return SymbolTradingRules(
+            exchange=ExchangeId.BINANCE,
+            symbol=pair,
+            status=status,
+            tick_size=tick_size,
+            step_size=step_size,
+            quote_precision=_precision_decimals_to_step(quote_prec),
+            min_qty=min_qty,
+            max_qty=max_qty,
+            min_notional=min_notional,
+            max_notional=max_notional,
+            updated_at_ms=updated_at_ms,
+        )
+
+    @classmethod
+    def parse_binance_exchange_info(
+        cls,
+        payload: dict[str, Any],
+        pairs: Sequence[str],
+        *,
+        updated_at_ms: int,
+    ) -> list[SymbolTradingRules]:
+        """Parse Binance `/api/v3/exchangeInfo` JSON into `SymbolTradingRules`."""
+        pair_by_ex_sym = {to_exchange_symbol(p): p.upper() for p in pairs}
+        rules_list: list[SymbolTradingRules] = []
+
+        raw_symbols = payload.get("symbols", [])
+        if not isinstance(raw_symbols, list):
+            return rules_list
+
+        for item in raw_symbols:
+            if not isinstance(item, dict):
+                continue
+            ex_sym = str(item.get("symbol", "")).upper()
+            pair = pair_by_ex_sym.get(ex_sym)
+            if pair is None:
+                continue
+            try:
+                rules_list.append(cls._parse_binance_symbol_rules(item, pair, updated_at_ms))
+            except (ValueError, KeyError, TypeError, InvalidOperation, DomainError) as exc:
+                logger.warning("Skipping malformed Binance exchangeInfo symbol {}: {}", pair, exc)
         return rules_list
 
     @staticmethod
@@ -257,6 +293,8 @@ class PublicExchangeRestClient:
         pair_by_ex_sym = {to_exchange_symbol(p): p.upper() for p in pairs}
         result = payload.get("result", {})
         items = result.get("list", []) if isinstance(result, dict) else []
+        if not isinstance(items, list):
+            return []
         rules_list: list[SymbolTradingRules] = []
 
         for item in items:
@@ -266,38 +304,42 @@ class PublicExchangeRestClient:
             pair = pair_by_ex_sym.get(ex_sym)
             if pair is None:
                 continue
+            try:
+                status = str(item.get("status", "Trading"))
+                lot_flt = item.get("lotSizeFilter") or {}
+                px_flt = item.get("priceFilter") or {}
+                if not isinstance(lot_flt, dict) or not isinstance(px_flt, dict):
+                    raise TypeError("Invalid filter object in Bybit instrument")
 
-            status = str(item.get("status", "Trading"))
-            lot_flt = item.get("lotSizeFilter") or {}
-            px_flt = item.get("priceFilter") or {}
+                tick_size = Decimal(str(px_flt.get("tickSize", DEFAULT_TICK_SIZE))).normalize()
+                step_size = Decimal(str(lot_flt.get("basePrecision", DEFAULT_STEP_SIZE))).normalize()
+                quote_prec = Decimal(
+                    str(lot_flt.get("quotePrecision", DEFAULT_STEP_SIZE))
+                ).normalize()
+                min_qty = Decimal(str(lot_flt.get("minOrderQty", "0"))).normalize()
+                max_q_raw = lot_flt.get("maxMarketOrderQty") or lot_flt.get("maxOrderQty")
+                max_qty = Decimal(str(max_q_raw)).normalize() if max_q_raw else None
+                min_notional = Decimal(str(lot_flt.get("minOrderAmt", "0"))).normalize()
+                max_n_raw = lot_flt.get("maxOrderAmt")
+                max_notional = Decimal(str(max_n_raw)).normalize() if max_n_raw else None
 
-            tick_size = Decimal(str(px_flt.get("tickSize", DEFAULT_TICK_SIZE))).normalize()
-            step_size = Decimal(str(lot_flt.get("basePrecision", DEFAULT_STEP_SIZE))).normalize()
-            quote_prec = Decimal(
-                str(lot_flt.get("quotePrecision", DEFAULT_STEP_SIZE))
-            ).normalize()
-            min_qty = Decimal(str(lot_flt.get("minOrderQty", "0"))).normalize()
-            max_q_raw = lot_flt.get("maxMarketOrderQty") or lot_flt.get("maxOrderQty")
-            max_qty = Decimal(str(max_q_raw)).normalize() if max_q_raw else None
-            min_notional = Decimal(str(lot_flt.get("minOrderAmt", "0"))).normalize()
-            max_n_raw = lot_flt.get("maxOrderAmt")
-            max_notional = Decimal(str(max_n_raw)).normalize() if max_n_raw else None
-
-            rules_list.append(
-                SymbolTradingRules(
-                    exchange=ExchangeId.BYBIT,
-                    symbol=pair,
-                    status=status,
-                    tick_size=tick_size,
-                    step_size=step_size,
-                    quote_precision=quote_prec,
-                    min_qty=min_qty,
-                    max_qty=max_qty,
-                    min_notional=min_notional,
-                    max_notional=max_notional,
-                    updated_at_ms=updated_at_ms,
+                rules_list.append(
+                    SymbolTradingRules(
+                        exchange=ExchangeId.BYBIT,
+                        symbol=pair,
+                        status=status,
+                        tick_size=tick_size,
+                        step_size=step_size,
+                        quote_precision=quote_prec,
+                        min_qty=min_qty,
+                        max_qty=max_qty,
+                        min_notional=min_notional,
+                        max_notional=max_notional,
+                        updated_at_ms=updated_at_ms,
+                    )
                 )
-            )
+            except (ValueError, KeyError, TypeError, InvalidOperation, DomainError) as exc:
+                logger.warning("Skipping malformed Bybit instrument {}: {}", pair, exc)
         return rules_list
 
     @staticmethod
@@ -311,7 +353,11 @@ class PublicExchangeRestClient:
         wanted = {a.strip().upper() for a in assets}
         results: list[CoinTransferRules] = []
 
-        for item in payload.get("data", []):
+        raw_data = payload.get("data", [])
+        if not isinstance(raw_data, list):
+            return results
+
+        for item in raw_data:
             if not isinstance(item, dict):
                 continue
             coin = str(item.get("coin", "")).upper()
@@ -319,19 +365,24 @@ class PublicExchangeRestClient:
                 continue
 
             networks: list[CoinNetworkInfo] = []
-            for net in item.get("networkList", []):
-                if not isinstance(net, dict):
-                    continue
-                networks.append(
-                    CoinNetworkInfo(
-                        network=str(net.get("network", "")),
-                        deposit_enabled=bool(net.get("depositEnable", False)),
-                        withdraw_enabled=bool(net.get("withdrawEnable", False)),
-                        withdraw_fee=Decimal(str(net.get("withdrawFee", "0"))),
-                        min_withdraw=Decimal(str(net.get("withdrawMin", "0"))),
-                        min_confirm=int(net.get("minConfirm", 1) or 1),
-                    )
-                )
+            raw_nets = item.get("networkList", [])
+            if isinstance(raw_nets, list):
+                for net in raw_nets:
+                    if not isinstance(net, dict):
+                        continue
+                    try:
+                        networks.append(
+                            CoinNetworkInfo(
+                                network=str(net.get("network", "")),
+                                deposit_enabled=bool(net.get("depositEnable", False)),
+                                withdraw_enabled=bool(net.get("withdrawEnable", False)),
+                                withdraw_fee=Decimal(str(net.get("withdrawFee", "0"))),
+                                min_withdraw=Decimal(str(net.get("withdrawMin", "0"))),
+                                min_confirm=int(net.get("minConfirm", 1) or 1),
+                            )
+                        )
+                    except (ValueError, KeyError, TypeError, InvalidOperation) as exc:
+                        logger.debug("Skipping malformed Binance network entry for {}: {}", coin, exc)
 
             dep_all = bool(item.get("depositAllEnable", False))
             wd_all = bool(item.get("withdrawAllEnable", False))
@@ -383,17 +434,20 @@ class PublicExchangeRestClient:
         for item in cfg_list:
             if not isinstance(item, dict):
                 continue
-            dep_ok = str(item.get("depositSwitch", "0")) == "1"
-            networks.append(
-                CoinNetworkInfo(
-                    network=str(item.get("chain", "")),
-                    deposit_enabled=dep_ok,
-                    withdraw_enabled=dep_ok,
-                    withdraw_fee=ZERO,
-                    min_withdraw=ZERO,
-                    min_confirm=int(item.get("blockConfirmNumber", 1) or 1),
+            try:
+                dep_ok = str(item.get("depositSwitch", "0")) == "1"
+                networks.append(
+                    CoinNetworkInfo(
+                        network=str(item.get("chain", "")),
+                        deposit_enabled=dep_ok,
+                        withdraw_enabled=dep_ok,
+                        withdraw_fee=ZERO,
+                        min_withdraw=ZERO,
+                        min_confirm=int(item.get("blockConfirmNumber", 1) or 1),
+                    )
                 )
-            )
+            except (ValueError, KeyError, TypeError, InvalidOperation) as exc:
+                logger.debug("Skipping malformed Bybit network entry for {}: {}", asset, exc)
 
         any_dep_open = any(n.deposit_enabled for n in networks)
         return CoinTransferRules(
@@ -409,7 +463,13 @@ class PublicExchangeRestClient:
     async def probe_rest_time(self, exchange: ExchangeId | str) -> RestTimeProbeResult | None:
         """Probe public REST `/time` endpoint to measure RTT and midpoint clock offset."""
         ex_key = ExchangeId.parse(exchange)
-        url = self.BINANCE_TIME_URL if ex_key is ExchangeId.BINANCE else self.BYBIT_TIME_URL
+        if ex_key is ExchangeId.BINANCE:
+            url = self.BINANCE_TIME_URL
+        elif ex_key is ExchangeId.BYBIT:
+            url = self.BYBIT_TIME_URL
+        else:
+            logger.debug("Public REST /time probe unsupported for exchange {}", ex_key)
+            return None
         try:
             payload, rtt_ms, local_send_ms = await self._get_json_timed_with_send_ms(url)
             server_time_ms = self.parse_server_time_ms(ex_key, payload)
@@ -440,16 +500,18 @@ class PublicExchangeRestClient:
         pairs: Sequence[str],
     ) -> tuple[list[SymbolTradingRules], dict[ExchangeId, int]]:
         """Fetch live symbol rules and measured REST RTTs for configured exchanges."""
-        now_ms = time.time_ns() // 1_000_000
+        now_ms = clock_now_ms()
         rules: list[SymbolTradingRules] = []
         rtts: dict[ExchangeId, int] = {}
         ex_set = {ExchangeId.parse(ex) for ex in exchanges}
 
         if ExchangeId.BINANCE in ex_set and pairs:
             symbols_json = json.dumps([to_exchange_symbol(p) for p in pairs], separators=(",", ":"))
-            url = f"{self.BINANCE_EXCHANGE_INFO_URL}?symbols={url_quote(symbols_json)}"
             try:
-                payload, rtt_ms = await self._get_json_timed(url)
+                payload, rtt_ms = await self._get_json_timed(
+                    self.BINANCE_EXCHANGE_INFO_URL,
+                    params={"symbols": symbols_json},
+                )
                 rtts[ExchangeId.BINANCE] = rtt_ms
                 rules.extend(
                     self.parse_binance_exchange_info(payload, pairs, updated_at_ms=now_ms)
@@ -460,9 +522,12 @@ class PublicExchangeRestClient:
         if ExchangeId.BYBIT in ex_set and pairs:
             async def _fetch_bybit_pair(pair: str) -> tuple[list[SymbolTradingRules], int | None]:
                 sym = to_exchange_symbol(pair)
-                url = f"{self.BYBIT_INSTRUMENTS_URL}?category=spot&symbol={sym}"
                 try:
-                    payload, rtt_ms = await self._get_json_timed(url)
+                    async with self._request_semaphore:
+                        payload, rtt_ms = await self._get_json_timed(
+                            self.BYBIT_INSTRUMENTS_URL,
+                            params={"category": "spot", "symbol": sym},
+                        )
                     return (
                         self.parse_bybit_instruments_info(payload, [pair], updated_at_ms=now_ms),
                         rtt_ms,
@@ -473,10 +538,10 @@ class PublicExchangeRestClient:
 
             bybit_results = await asyncio.gather(*(_fetch_bybit_pair(p) for p in pairs))
             bybit_rtts: list[int] = []
-            for pair_rules, rtt_ms in bybit_results:
+            for pair_rules, pair_rtt_ms in bybit_results:
                 rules.extend(pair_rules)
-                if rtt_ms is not None:
-                    bybit_rtts.append(rtt_ms)
+                if pair_rtt_ms is not None:
+                    bybit_rtts.append(pair_rtt_ms)
             if bybit_rtts:
                 rtts[ExchangeId.BYBIT] = sum(bybit_rtts) // len(bybit_rtts)
 
@@ -488,7 +553,7 @@ class PublicExchangeRestClient:
         pairs: Sequence[str],
     ) -> list[CoinTransferRules]:
         """Fetch live public deposit/withdrawal statuses for all assets in `pairs` + USDT."""
-        now_ms = time.time_ns() // 1_000_000
+        now_ms = clock_now_ms()
         assets = _extract_assets_from_pairs(pairs)
         ex_set = {ExchangeId.parse(ex) for ex in exchanges}
         statuses: list[CoinTransferRules] = []
@@ -504,9 +569,12 @@ class PublicExchangeRestClient:
 
         if ExchangeId.BYBIT in ex_set:
             async def _fetch_bybit_coin(coin: str) -> CoinTransferRules | None:
-                url = f"{self.BYBIT_DEPOSIT_ALLOWED_URL}?coin={coin}"
                 try:
-                    payload, _ = await self._get_json_timed(url)
+                    async with self._request_semaphore:
+                        payload, _ = await self._get_json_timed(
+                            self.BYBIT_DEPOSIT_ALLOWED_URL,
+                            params={"coin": coin},
+                        )
                     return self.parse_bybit_deposit_allowed(
                         payload,
                         coin,
@@ -533,10 +601,12 @@ class PublicExchangeRestClient:
         quotes: dict[ExchangeId, Quote] = {}
 
         async def _fetch_binance() -> None:
-            url = f"{self.BINANCE_BOOK_TICKER_URL}?symbol={ex_sym}"
             try:
-                payload, _ = await self._get_json_timed(url)
-                now_ms = time.time_ns() // 1_000_000
+                payload, _ = await self._get_json_timed(
+                    self.BINANCE_BOOK_TICKER_URL,
+                    params={"symbol": ex_sym},
+                )
+                now_ms = clock_now_ms()
                 quotes[ExchangeId.BINANCE] = Quote(
                     exchange=ExchangeId.BINANCE,
                     symbol=norm_pair,
@@ -550,16 +620,22 @@ class PublicExchangeRestClient:
                 logger.debug("Failed to fetch Binance bookTicker for {}: {}", norm_pair, exc)
 
         async def _fetch_bybit() -> None:
-            url = f"{self.BYBIT_ORDERBOOK_URL}?category=spot&symbol={ex_sym}&limit=1"
             try:
-                payload, _ = await self._get_json_timed(url)
-                now_ms = time.time_ns() // 1_000_000
+                payload, _ = await self._get_json_timed(
+                    self.BYBIT_ORDERBOOK_URL,
+                    params={"category": "spot", "symbol": ex_sym, "limit": 1},
+                )
+                now_ms = clock_now_ms()
                 result = payload.get("result", {})
                 bids = result.get("b", []) if isinstance(result, dict) else []
                 asks = result.get("a", []) if isinstance(result, dict) else []
                 if bids and asks:
                     ts_raw = result.get("ts") or payload.get("time")
-                    ts_ms = int(ts_raw) if ts_raw is not None else now_ms
+                    ts_ms = (
+                        int(ts_raw)
+                        if ts_raw is not None and not isinstance(ts_raw, bool)
+                        else now_ms
+                    )
                     quotes[ExchangeId.BYBIT] = Quote(
                         exchange=ExchangeId.BYBIT,
                         symbol=norm_pair,

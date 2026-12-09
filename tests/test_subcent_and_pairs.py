@@ -1,8 +1,8 @@
 """Tests for expanded spot pair compatibility, subscription batching, and sub-cent Decimal precision."""
 
-from decimal import Decimal
 import json
 import time
+from decimal import Decimal
 from unittest.mock import AsyncMock
 
 import pytest
@@ -23,7 +23,6 @@ from arb_bot.core.market_state import MarketState
 from arb_bot.core.models import OrderBookSnapshot, Quote
 from arb_bot.core.strategy import ArbitrageStrategy
 from arb_bot.services.ingestor import build_feeds, load_config
-
 
 EXPECTED_NEW_PAIRS = {
     "BNB/USDT",
@@ -91,7 +90,7 @@ async def test_bybit_subscription_batches_and_binance_bookticker_streams(
     fake_bybit_ws = FakeWs(sent_bybit)
     bybit_feed = BybitFeed(pairs=pairs, topic_type="orderbook.50")
     monkeypatch.setattr(
-        "arb_bot.adapters.exchanges.bybit.websockets.connect",
+        "arb_bot.adapters.exchanges.base_ws.websockets.connect",
         AsyncMock(return_value=fake_bybit_ws),
     )
     await bybit_feed.connect()
@@ -104,7 +103,7 @@ async def test_bybit_subscription_batches_and_binance_bookticker_streams(
     fake_binance_ws = FakeWs(sent_binance)
     binance_feed = BinanceFeed(pairs=pairs, stream_type="bookTicker")
     monkeypatch.setattr(
-        "arb_bot.adapters.exchanges.binance.websockets.connect",
+        "arb_bot.adapters.exchanges.base_ws.websockets.connect",
         AsyncMock(return_value=fake_binance_ws),
     )
     await binance_feed.connect()

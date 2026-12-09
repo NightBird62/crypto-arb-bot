@@ -3,16 +3,25 @@
 Pure domain module: strictly decimal.Decimal (zero float, zero blocking I/O).
 """
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from typing import Any
 
 from arb_bot.core.errors import TransferBlockCode
-from arb_bot.core.types import ONE, ZERO, ExchangeId, split_pair, to_strict_decimal
+from arb_bot.core.types import (
+    ONE,
+    PRICE_QUANTIZE,
+    VOLUME_QUANTIZE,
+    ZERO,
+    ExchangeId,
+    split_pair,
+    to_strict_decimal,
+)
 
-DEFAULT_STEP_SIZE = Decimal("0.00000001")
-DEFAULT_TICK_SIZE = Decimal("0.000000000001")
+DEFAULT_STEP_SIZE = VOLUME_QUANTIZE
+DEFAULT_TICK_SIZE = PRICE_QUANTIZE
 
 # Canonical chain mapping across exchanges (e.g. Binance <-> Bybit network names)
 _NETWORK_ALIASES: dict[str, str] = {
@@ -89,6 +98,25 @@ def _quantize_nearest_step(value: Decimal, step: Decimal) -> Decimal:
         return ZERO
     units = (value / step).to_integral_value(rounding=ROUND_HALF_UP)
     return (units * step).normalize() if units > ZERO else ZERO
+
+
+def _decimal_step_lcm(step_a: Decimal, step_b: Decimal) -> Decimal:
+    """Return the exact Decimal least common multiple of two positive step sizes."""
+    if step_a <= ZERO:
+        return step_b
+    if step_b <= ZERO:
+        return step_a
+    norm_a = step_a.normalize()
+    norm_b = step_b.normalize()
+    exp_a = norm_a.as_tuple().exponent
+    exp_b = norm_b.as_tuple().exponent
+    if not isinstance(exp_a, int) or not isinstance(exp_b, int):
+        return max(norm_a, norm_b)
+    min_exp = min(exp_a, exp_b)
+    scale = ONE.scaleb(-min_exp)
+    int_a = int((norm_a * scale).to_integral_exact())
+    int_b = int((norm_b * scale).to_integral_exact())
+    return (Decimal(math.lcm(int_a, int_b)) / scale).normalize()
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,7 +303,10 @@ class ExchangeRulesRegistry:
 
     def replace_withdrawal_fee_overrides(
         self,
-        overrides: Mapping[tuple[ExchangeId | str, str, str], Decimal],
+        overrides: (
+            Mapping[tuple[ExchangeId, str, str], Decimal]
+            | Mapping[tuple[str, str, str], Decimal]
+        ),
     ) -> None:
         """Atomically replace flat withdrawal fee overrides keyed by (exchange, asset, network)."""
         updated: dict[tuple[ExchangeId, str, str], Decimal] = {}
@@ -369,7 +400,7 @@ class ExchangeRulesRegistry:
 
         step_buy = buy_rules.step_size if buy_rules is not None else DEFAULT_STEP_SIZE
         step_sell = sell_rules.step_size if sell_rules is not None else DEFAULT_STEP_SIZE
-        common_step = max(step_buy, step_sell)
+        common_step = _decimal_step_lcm(step_buy, step_sell)
 
         qty = _quantize_down_step(raw_qty, common_step)
         if buy_rules is not None:
@@ -421,6 +452,142 @@ class ExchangeRulesRegistry:
             return rules.deposit_enabled
         return True
 
+    def _check_exchange_level_blocks(
+        self,
+        *,
+        asset_key: str,
+        from_key: ExchangeId,
+        to_key: ExchangeId,
+        from_rules: CoinTransferRules | None,
+        to_rules: CoinTransferRules | None,
+        require_known_wallets: bool,
+    ) -> TransferCheckResult | None:
+        if not self._block_on_suspended_transfers:
+            return None
+        if require_known_wallets and from_rules is None:
+            return TransferCheckResult(
+                allowed=False,
+                block_code=TransferBlockCode.WALLET_NOT_SYNCED,
+                reason=(
+                    f"Rebalance blocked: {asset_key} wallet status not yet synced on {from_key}"
+                ),
+            )
+        if require_known_wallets and to_rules is None:
+            return TransferCheckResult(
+                allowed=False,
+                block_code=TransferBlockCode.WALLET_NOT_SYNCED,
+                reason=(
+                    f"Rebalance blocked: {asset_key} wallet status not yet synced on {to_key}"
+                ),
+            )
+        if from_rules is not None and not self._effective_withdraw_enabled(from_rules):
+            return TransferCheckResult(
+                allowed=False,
+                block_code=TransferBlockCode.WITHDRAW_SUSPENDED,
+                reason=(
+                    f"Rebalance blocked: {asset_key} withdrawals suspended on {from_key}"
+                ),
+            )
+        if to_rules is not None and not to_rules.deposit_enabled:
+            return TransferCheckResult(
+                allowed=False,
+                block_code=TransferBlockCode.DEPOSIT_SUSPENDED,
+                reason=(
+                    f"Rebalance blocked: {asset_key} deposits suspended on {to_key}"
+                ),
+            )
+        return None
+
+    def _is_source_network_withdrawable(
+        self,
+        from_rules: CoinTransferRules,
+        src_net: CoinNetworkInfo,
+    ) -> bool:
+        if from_rules.withdraw_status_known:
+            return src_net.withdraw_enabled
+        if self._assume_withdraw_matches_deposit_when_unknown:
+            return src_net.deposit_enabled
+        return True
+
+    def _find_matching_network_candidates(
+        self,
+        *,
+        from_rules: CoinTransferRules,
+        to_rules: CoinTransferRules,
+        amount: Decimal,
+        enforce_min_withdraw: bool,
+    ) -> tuple[list[tuple[CoinNetworkInfo, CoinNetworkInfo]], Decimal | None]:
+        to_by_chain: dict[str, list[CoinNetworkInfo]] = {}
+        for net in to_rules.networks:
+            to_by_chain.setdefault(net.canonical_network, []).append(net)
+
+        candidates: list[tuple[CoinNetworkInfo, CoinNetworkInfo]] = []
+        min_withdraw_floor: Decimal | None = None
+        for src_net in from_rules.networks:
+            if self._block_on_suspended_transfers and not self._is_source_network_withdrawable(
+                from_rules, src_net
+            ):
+                continue
+            active_dst_nets = [
+                dst_net
+                for dst_net in to_by_chain.get(src_net.canonical_network, [])
+                if not self._block_on_suspended_transfers or dst_net.deposit_enabled
+            ]
+            if not active_dst_nets:
+                continue
+            if enforce_min_withdraw and src_net.min_withdraw > ZERO and amount < src_net.min_withdraw:
+                if min_withdraw_floor is None or src_net.min_withdraw < min_withdraw_floor:
+                    min_withdraw_floor = src_net.min_withdraw
+                continue
+            for dst_net in active_dst_nets:
+                candidates.append((src_net, dst_net))
+        return candidates, min_withdraw_floor
+
+    def _select_best_network_route(
+        self,
+        *,
+        asset_key: str,
+        from_key: ExchangeId,
+        amount: Decimal,
+        fallback_delay_ms: int,
+        fallback_fee_pct: Decimal,
+        candidates: Sequence[tuple[CoinNetworkInfo, CoinNetworkInfo]],
+    ) -> TransferCheckResult:
+        def _effective_candidate_fee(src_net: CoinNetworkInfo) -> Decimal:
+            if src_net.withdraw_fee > ZERO:
+                return src_net.withdraw_fee
+            override_fee = self.get_withdrawal_fee_override(
+                from_key,
+                asset_key,
+                src_net.network,
+            )
+            if override_fee is not None:
+                return override_fee
+            return amount * fallback_fee_pct
+
+        best_src, best_dst = min(
+            candidates,
+            key=lambda pair_nets: (
+                _effective_candidate_fee(pair_nets[0]),
+                pair_nets[1].min_confirm,
+            ),
+        )
+        canon = best_src.canonical_network
+        block_ms = _NETWORK_BLOCK_MS.get(canon, 5_000)
+        confirms = max(best_dst.min_confirm, 1)
+        chain_delay_ms = self._default_withdraw_processing_ms + (confirms * block_ms)
+        effective_delay_ms = (
+            max(fallback_delay_ms, chain_delay_ms) if fallback_delay_ms > 0 else chain_delay_ms
+        )
+        return TransferCheckResult(
+            allowed=True,
+            block_code=None,
+            reason=None,
+            network=canon,
+            withdraw_fee_asset=_effective_candidate_fee(best_src),
+            estimated_delay_ms=effective_delay_ms,
+        )
+
     def check_transfer(
         self,
         *,
@@ -441,74 +608,34 @@ class ExchangeRulesRegistry:
         from_rules = self.get_wallet_rules(from_key, asset_key)
         to_rules = self.get_wallet_rules(to_key, asset_key)
 
-        if self._block_on_suspended_transfers:
-            if require_known_wallets and from_rules is None:
-                return TransferCheckResult(
-                    allowed=False,
-                    block_code=TransferBlockCode.WALLET_NOT_SYNCED,
-                    reason=(
-                        f"Rebalance blocked: {asset_key} wallet status not yet synced on {from_key}"
-                    ),
-                )
-            if require_known_wallets and to_rules is None:
-                return TransferCheckResult(
-                    allowed=False,
-                    block_code=TransferBlockCode.WALLET_NOT_SYNCED,
-                    reason=(
-                        f"Rebalance blocked: {asset_key} wallet status not yet synced on {to_key}"
-                    ),
-                )
-            if from_rules is not None and not self._effective_withdraw_enabled(from_rules):
-                return TransferCheckResult(
-                    allowed=False,
-                    block_code=TransferBlockCode.WITHDRAW_SUSPENDED,
-                    reason=(
-                        f"Rebalance blocked: {asset_key} withdrawals suspended on {from_key}"
-                    ),
-                )
-            if to_rules is not None and not to_rules.deposit_enabled:
-                return TransferCheckResult(
-                    allowed=False,
-                    block_code=TransferBlockCode.DEPOSIT_SUSPENDED,
-                    reason=(
-                        f"Rebalance blocked: {asset_key} deposits suspended on {to_key}"
-                    ),
-                )
+        blocked = self._check_exchange_level_blocks(
+            asset_key=asset_key,
+            from_key=from_key,
+            to_key=to_key,
+            from_rules=from_rules,
+            to_rules=to_rules,
+            require_known_wallets=require_known_wallets,
+        )
+        if blocked is not None:
+            return blocked
 
         if from_rules is not None and to_rules is not None and from_rules.networks and to_rules.networks:
-            to_by_chain: dict[str, list[CoinNetworkInfo]] = {}
-            for net in to_rules.networks:
-                to_by_chain.setdefault(net.canonical_network, []).append(net)
-
-            candidates: list[tuple[CoinNetworkInfo, CoinNetworkInfo]] = []
-            min_withdraw_floor: Decimal | None = None
-            for src_net in from_rules.networks:
-                src_wd_ok = (
-                    src_net.withdraw_enabled
-                    if from_rules.withdraw_status_known
-                    else (
-                        src_net.deposit_enabled
-                        if self._assume_withdraw_matches_deposit_when_unknown
-                        else True
-                    )
+            candidates, min_withdraw_floor = self._find_matching_network_candidates(
+                from_rules=from_rules,
+                to_rules=to_rules,
+                amount=amount,
+                enforce_min_withdraw=enforce_min_withdraw,
+            )
+            if candidates:
+                return self._select_best_network_route(
+                    asset_key=asset_key,
+                    from_key=from_key,
+                    amount=amount,
+                    fallback_delay_ms=fallback_delay_ms,
+                    fallback_fee_pct=fallback_fee_pct,
+                    candidates=candidates,
                 )
-                if self._block_on_suspended_transfers and not src_wd_ok:
-                    continue
-                active_dst_nets = [
-                    dst_net
-                    for dst_net in to_by_chain.get(src_net.canonical_network, [])
-                    if not self._block_on_suspended_transfers or dst_net.deposit_enabled
-                ]
-                if not active_dst_nets:
-                    continue
-                if enforce_min_withdraw and src_net.min_withdraw > ZERO and amount < src_net.min_withdraw:
-                    if min_withdraw_floor is None or src_net.min_withdraw < min_withdraw_floor:
-                        min_withdraw_floor = src_net.min_withdraw
-                    continue
-                for dst_net in active_dst_nets:
-                    candidates.append((src_net, dst_net))
-
-            if not candidates and self._block_on_suspended_transfers:
+            if self._block_on_suspended_transfers:
                 if min_withdraw_floor is not None:
                     return TransferCheckResult(
                         allowed=False,
@@ -525,45 +652,6 @@ class ExchangeRulesRegistry:
                         f"Rebalance blocked: no common active transfer network for {asset_key} "
                         f"({from_key} -> {to_key})"
                     ),
-                )
-
-            if candidates:
-                def _effective_candidate_fee(src_net: CoinNetworkInfo) -> Decimal:
-                    if src_net.withdraw_fee > ZERO:
-                        return src_net.withdraw_fee
-                    override_fee = self.get_withdrawal_fee_override(
-                        from_key,
-                        asset_key,
-                        src_net.network,
-                    )
-                    if override_fee is not None:
-                        return override_fee
-                    return amount * fallback_fee_pct
-
-                best_src, best_dst = min(
-                    candidates,
-                    key=lambda pair_nets: (
-                        _effective_candidate_fee(pair_nets[0]),
-                        pair_nets[1].min_confirm,
-                    ),
-                )
-                canon = best_src.canonical_network
-                block_ms = _NETWORK_BLOCK_MS.get(canon, 5_000)
-                confirms = max(best_dst.min_confirm, 1)
-                chain_delay_ms = self._default_withdraw_processing_ms + (confirms * block_ms)
-                effective_delay_ms = (
-                    max(fallback_delay_ms, chain_delay_ms)
-                    if fallback_delay_ms > 0
-                    else chain_delay_ms
-                )
-                effective_fee = _effective_candidate_fee(best_src)
-                return TransferCheckResult(
-                    allowed=True,
-                    block_code=None,
-                    reason=None,
-                    network=canon,
-                    withdraw_fee_asset=effective_fee,
-                    estimated_delay_ms=effective_delay_ms,
                 )
 
         override_fallback = self.get_withdrawal_fee_override(from_key, asset_key, None)

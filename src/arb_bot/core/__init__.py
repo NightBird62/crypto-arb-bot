@@ -1,7 +1,9 @@
 """Core domain models, interfaces, types, and pure business logic."""
 
 from arb_bot.core.config import AppConfig
+from arb_bot.core.cooldown import TradeCooldownTracker
 from arb_bot.core.errors import (
+    BusError,
     ConfigValidationError,
     DomainError,
     ExchangeReadinessCode,
@@ -9,6 +11,7 @@ from arb_bot.core.errors import (
     ExecutionErrorCode,
     LatencyWarmupError,
     ModelValidationError,
+    RepositoryError,
     RiskCheckResult,
     RiskRejectionCode,
     TransferBlockCode,
@@ -22,8 +25,8 @@ from arb_bot.core.interfaces import (
 )
 from arb_bot.core.market_state import MarketSnapshot, MarketState
 from arb_bot.core.models import (
-    ExecutionResult,
     ExchangeTelemetry,
+    ExecutionResult,
     FillSimulation,
     OrderBookLevel,
     OrderBookSnapshot,
@@ -51,6 +54,7 @@ from arb_bot.core.types import (
     LatencyLeg,
     LatencyMode,
     OrderType,
+    RebalanceEventKind,
     Side,
 )
 
@@ -58,6 +62,7 @@ __all__ = [
     "AppConfig",
     "ArbitrageStrategy",
     "BalanceReservationResult",
+    "BusError",
     "ConfigValidationError",
     "DeferredUnwindContext",
     "DomainError",
@@ -90,11 +95,14 @@ __all__ = [
     "PortfolioValuation",
     "ProfitSummary",
     "Quote",
+    "RebalanceEventKind",
+    "RepositoryError",
     "RiskCheckResult",
     "RiskManager",
     "RiskRejectionCode",
     "SettledRebalanceFee",
     "Side",
+    "TradeCooldownTracker",
     "TradeRepository",
     "TradeSignal",
     "TransferBlockCode",

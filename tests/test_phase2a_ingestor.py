@@ -1,8 +1,8 @@
 """Unit tests for Phase 2A: RedisBus, BinanceFeed, BybitFeed, and Ingestor."""
 
-from decimal import Decimal
 import json
 import time
+from decimal import Decimal
 from unittest.mock import AsyncMock
 
 import pytest
@@ -215,15 +215,16 @@ def test_bybit_feed_orderbook_delta_zero_deletion_and_replacement() -> None:
 
 
 @pytest.mark.asyncio
-async def test_bybit_feed_stream_uses_local_timestamp_and_refreshes_quiet_bbo(
+async def test_bybit_feed_stream_preserves_server_timestamp_and_refreshes_quiet_bbo(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    stale_server_ts = 1_700_000_000_000
+    before_ms = time.time_ns() // 1_000_000
+    server_ts = before_ms - 50
     ticker_payload = json.dumps(
         {
             "topic": "tickers.SOLUSDT",
             "type": "snapshot",
-            "ts": stale_server_ts,
+            "ts": server_ts,
             "data": {
                 "symbol": "SOLUSDT",
                 "bid1Price": "145.10",
@@ -254,21 +255,20 @@ async def test_bybit_feed_stream_uses_local_timestamp_and_refreshes_quiet_bbo(
     fake_ws = FakeWebSocket()
     feed = BybitFeed(pairs=["SOL/USDT"], quote_refresh_interval_ms=10)
     monkeypatch.setattr(
-        "arb_bot.adapters.exchanges.bybit.websockets.connect",
+        "arb_bot.adapters.exchanges.base_ws.websockets.connect",
         AsyncMock(return_value=fake_ws),
     )
 
-    before_ms = time.time_ns() // 1_000_000
     stream = feed.stream_quotes()
     first = await anext(stream)
     second = await anext(stream)
     await feed.disconnect()
     await stream.aclose()
 
-    assert first.timestamp_ms >= before_ms
-    assert first.timestamp_ms != stale_server_ts
+    assert first.timestamp_ms == server_ts
     assert second.symbol == "SOL/USDT"
     assert second.bid_price == Decimal("145.10")
+    assert second.timestamp_ms >= before_ms
     assert second.timestamp_ms >= first.timestamp_ms
 
 

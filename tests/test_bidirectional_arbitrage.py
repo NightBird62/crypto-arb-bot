@@ -1,14 +1,14 @@
 """Verification tests for bidirectional (Binance <-> Bybit) arbitrage."""
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from decimal import Decimal
 from pathlib import Path
-import time
 
 import aiosqlite
-from loguru import logger
 import pytest
+from loguru import logger
 
 from arb_bot.adapters.execution.paper_executor import PaperExecutor
 from arb_bot.adapters.storage.sqlite_repo import SqliteRepository
@@ -353,11 +353,10 @@ async def test_engine_logs_routes_and_sqlite_persists_both_directions(
 
     assert len(recent) == 3
 
-    async with aiosqlite.connect(db_file) as raw_conn:
-        async with raw_conn.execute(
-            "SELECT pair, buy_exchange, sell_exchange, success FROM trades ORDER BY rowid ASC;"
-        ) as cur:
-            rows = await cur.fetchall()
+    async with aiosqlite.connect(db_file) as raw_conn, raw_conn.execute(
+        "SELECT pair, buy_exchange, sell_exchange, success FROM trades ORDER BY rowid ASC;"
+    ) as cur:
+        rows = await cur.fetchall()
 
     assert rows == [
         ("SOL/USDT", "binance", "bybit", 1),
