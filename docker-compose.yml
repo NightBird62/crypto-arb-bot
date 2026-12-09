@@ -63,11 +63,11 @@ services:
       - arb_internal
 
 networks:
-  # Odizolowana sieć wewnętrzna dla komunikacji Redis <-> Ingestor <-> Engine
-  # (engine i redis nie mają wyjścia do internetu - gwarancja Shadow Mode)
+  # Isolated internal network for Redis <-> Ingestor <-> Engine communication
+  # (engine and redis have no internet egress - enforces Shadow Mode)
   arb_internal:
     driver: bridge
     internal: true
-  # Sieć wychodząca wyłącznie dla ingestora (publiczne strumienie WebSocket CEX)
+  # Egress network exclusively for ingestor (public CEX WebSocket streams)
   arb_egress:
     driver: bridge

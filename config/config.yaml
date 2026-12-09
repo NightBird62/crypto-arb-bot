@@ -1,6 +1,6 @@
-# Konfiguracja systemu Crypto Arb Bot (v0.1 - Shadow Mode / Paper Trading)
-# UWAGA: Wartości dziesiętne zapisane jako stringi, aby uniknąć parsowania do float przez PyYAML
-# i zachować pełną precyzję decimal.Decimal.
+# Crypto Arb Bot system configuration (v0.1 - Shadow Mode / Paper Trading)
+# NOTE: Decimal values are quoted as strings to prevent PyYAML from parsing them
+# into floats and to preserve full decimal.Decimal precision.
 
 mode: "shadow"
 
@@ -9,14 +9,14 @@ exchanges:
   - "bybit"
 
 pairs:
-  # Pary bazowe / istniejące
+  # Core / baseline pairs
   - "SOL/USDT"
   - "LINK/USDT"
   - "ARB/USDT"
   - "RUNE/USDT"
   - "ZEN/USDT"
   - "UNI/USDT"
-  # Płynne / L1 / L2
+  # Liquid L1 / L2
   - "BNB/USDT"
   - "TRX/USDT"
   - "APT/USDT"
@@ -24,13 +24,13 @@ pairs:
   - "ATOM/USDT"
   - "SEI/USDT"
   - "STX/USDT"
-  # DeFi / AI & Compute / Alty
+  # DeFi / AI & Compute / Altcoins
   - "AAVE/USDT"
   - "PENDLE/USDT"
   - "RENDER/USDT"
   - "GALA/USDT"
   - "JASMY/USDT"
-  # Dynamiczne memecoiny (PEPE/USDT zamiast POPCAT/USDT niedostępnego na Binance Spot)
+  # High-beta memecoins (PEPE/USDT instead of POPCAT/USDT, which is unavailable on Binance Spot)
   - "FLOKI/USDT"
   - "BONK/USDT"
   - "PEPE/USDT"
@@ -62,7 +62,7 @@ simulation:
   enabled: true
   latency_mode: "live"
   min_live_rtt_samples: 5
-  rtt_window_size: 25
+  rtt_window_size: 15
   clock_offset_window_size: 9
   load_processing_scale_ms: "2.0"
   use_l2_orderbook: true
@@ -76,6 +76,9 @@ simulation:
   rest_metadata_sync: true
   rest_metadata_sync_interval_s: 60
   rest_rtt_probe_interval_s: 15
+  rest_probe_interval_ms: 2000
+  rest_probe_window_size: 15
+  rest_probe_timeout_ms: 1500
   rest_simulation_enabled: true
   rest_transient_5xx_bps: 25
   rest_timeout_bps: 15
