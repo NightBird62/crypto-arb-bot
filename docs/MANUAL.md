@@ -1,51 +1,51 @@
-# Podręcznik Operacyjny — Crypto Arb Bot (v0.1 Shadow Mode)
+# Operations Manual — Crypto Arb Bot (v0.1 Shadow Mode)
 
-Kompletna dokumentacja techniczna i operacyjna systemu **Crypto Arb Bot** — międzygiełdowego bota arbitrażowego CEX–CEX (Binance ↔ Bybit) działającego w trybie **Shadow Mode (Paper Trading)** na kontenerach rootless Podman.
-
----
-
-## Spis treści
-
-1. [Wprowadzenie i architektura systemu](#1-wprowadzenie-i-architektura-systemu)
-2. [Cykl życia aplikacji i orkiestracja w Podmanie](#2-cykl-życia-aplikacji-i-orkiestracja-w-podmanie)
-3. [Monitoring i diagnostyka na żywo](#3-monitoring-i-diagnostyka-na-żywo)
-4. [Baza danych SQLite i analityka handlowa](#4-baza-danych-sqlite-i-analityka-handlowa)
-5. [Przewodnik konfiguracji (`config/config.yaml`)](#5-przewodnik-konfiguracji-configconfigyaml)
-6. [Rozwiązywanie problemów (Troubleshooting)](#6-rozwiązywanie-problemów-troubleshooting)
-7. [Narzędzia deweloperskie i testy](#7-narzędzia-deweloperskie-i-testy)
+Complete technical and operational documentation for **Crypto Arb Bot** — a cross-exchange CEX–CEX arbitrage bot (Binance ↔ Bybit) operating in **Shadow Mode (Paper Trading)** on rootless Podman containers.
 
 ---
 
-## 1. Wprowadzenie i architektura systemu
+## Table of Contents
 
-### 1.1. Architektura heksagonalna i potok zdarzeniowy (Event-Driven)
+1. [Introduction & System Architecture](#1-introduction--system-architecture)
+2. [Application Lifecycle & Podman Orchestration](#2-application-lifecycle--podman-orchestration)
+3. [Live Monitoring & Diagnostics](#3-live-monitoring--diagnostics)
+4. [SQLite Database & Trade Analytics](#4-sqlite-database--trade-analytics)
+5. [Configuration Guide (`config/config.yaml`)](#5-configuration-guide-configconfigyaml)
+6. [Troubleshooting](#6-troubleshooting)
+7. [Developer Tools & Testing](#7-developer-tools--testing)
 
-System został zaprojektowany w oparciu o **architekturę heksagonalną (Porty i Adaptery)** połączoną z modelem **Event-Driven**. Logika domenowa w `src/arb_bot/core/` nie zależy od żadnych konkretnych bibliotek sieciowych ani bazodanowych — komunikuje się wyłącznie przez abstrakcyjne porty zdefiniowane w `src/arb_bot/core/interfaces.py` (`ExchangeFeed`, `MessageBus`, `ExecutionEngine`, `TradeRepository`) oraz niemutowalne modele domenowe z `src/arb_bot/core/models.py` (`Quote`, `TradeSignal`, `ExecutionResult`, `OrderBookSnapshot`).
+---
+
+## 1. Introduction & System Architecture
+
+### 1.1. Hexagonal Architecture & Event-Driven Pipeline
+
+The system is designed around **Hexagonal Architecture (Ports and Adapters)** combined with an **Event-Driven** pipeline. Domain logic in `src/arb_bot/core/` has no dependencies on specific networking or database libraries — it communicates exclusively through abstract ports defined in `src/arb_bot/core/interfaces.py` (`ExchangeFeed`, `MessageBus`, `ExecutionEngine`, `TradeRepository`) and immutable domain models in `src/arb_bot/core/models.py` (`Quote`, `TradeSignal`, `ExecutionResult`, `OrderBookSnapshot`).
 
 ```mermaid
 flowchart LR
-    subgraph Exchanges["Giełdy CEX (Publiczne WS)"]
+    subgraph Exchanges["CEX Exchanges (Public WS)"]
         BIN["Binance Spot\n@bookTicker"]
         BYB["Bybit v5 Spot\norderbook.1"]
     end
 
-    subgraph Ingestor["Serwis: ingestor"]
+    subgraph Ingestor["Service: ingestor"]
         BF["BinanceFeed\n(ExchangeFeed)"]
         YF["BybitFeed\n(ExchangeFeed)"]
     end
 
-    subgraph Bus["Serwis: redis (arb_internal)"]
+    subgraph Bus["Service: redis (arb_internal)"]
         RS[("Redis Streams\nmarket:quotes\nmaxlen ~10000")]
     end
 
-    subgraph Engine["Serwis: engine (arb_internal)"]
+    subgraph Engine["Service: engine (arb_internal)"]
         MS["MarketState\n(symbol -> exchange -> Quote)"]
-        ST["ArbitrageStrategy\n(spread brutto/netto)"]
-        RM["RiskManager\n(progi, rozmiar, rate limit)"]
-        PE["PaperExecutor\n(wirtualny portfel RAM)"]
+        ST["ArbitrageStrategy\n(gross/net spread)"]
+        RM["RiskManager\n(thresholds, sizing, rate limit)"]
+        PE["PaperExecutor\n(in-memory virtual wallets)"]
     end
 
-    subgraph Storage["Wolumen ./data"]
+    subgraph Storage["Volume ./data"]
         DB[("SQLite WAL\ndata/trades.db")]
     end
 
@@ -56,126 +56,126 @@ flowchart LR
     RS -->|"XREAD"| MS
     MS --> ST
     ST -->|"TradeSignal"| RM
-    RM -->|"Walidacja OK"| PE
+    RM -->|"Validation OK"| PE
     PE -->|"ExecutionResult"| DB
 ```
 
-Przepływ danych dzieli się na pięć wyraźnie odseparowanych etapów:
+The data pipeline consists of five clearly separated stages:
 
 1. **Ingestor (`src/arb_bot/services/ingestor.py`)**
-   - Nawiązuje trwałe, asynchroniczne połączenia WebSocket do publicznych strumieni rynkowych:
-     - `BinanceFeed` (`wss://stream.binance.com:9443/ws`) — strumień L2 `@depth20@100ms` (gdy `simulation.use_l2_orderbook: true`) lub `@bookTicker`.
-     - `BybitFeed` (`wss://stream.bybit.com/v5/public/spot`) — temat `orderbook.50.<SYMBOL>` (L2) lub `orderbook.1.<SYMBOL>` z aplikacyjnym mechanizmem `ping`/`pong` co 10 s, twardym timeoutem odpowiedzi `pong` (5 s), walidacją początkowego `snapshot` oraz monotonicznej sekwencji `u`.
-   - Oba konektory odrzucają skrzyżowane/zablokowane arkusze (`best_bid >= best_ask`), posiadają **aktywny circuit breaker WebSocket** (automatyczne zerwanie i czysty reconnect przy przekroczeniu `simulation.max_ws_rtt_ms`, timeoucie pinga lub ciszy na gnieździe), stemplują odebrane ramki lokalnym czasem odbioru **bez sztucznego odświeżania stojących kwotowań** (`quote_refresh_interval_ms: 0` domyślnie) oraz co 1 s publikują heartbeat zdrowia feedu (`healthy`, `network_rtt_ms`, `rest_rtt_ms`) do Redisa.
-2. **Szyna zdarzeń (`src/arb_bot/adapters/bus/redis_bus.py`)**
-   - `RedisBus` publikuje znormalizowane kwotowania (wraz ze zrzutem L2 `OrderBookSnapshot`) do strumienia Redis Streams `market:quotes` poleceniem `XADD` z przybliżonym limitem długości (`maxlen=10000`, `approximate=True`), a telemetrię zdrowia/RTT oraz reguły giełdowe i statusy portfeli utrzymuje w dedykowanych hashach Redisa.
-   - Przy starcie `engine` pobiera najnowsze zdarzenia rynkowe per `(symbol, exchange)` przez `fetch_latest_market_events()` (`XREVRANGE`), zasila nimi `MarketState` i wznawia `XREAD` od ostatniego ID strumienia (`count=100`, `block=1000 ms`).
-3. **Silnik decyzyjny (`src/arb_bot/services/engine.py`)**
-   - **`MarketState` (`core/market_state.py`)**: przechowuje najnowsze kwotowania i arkusze L2 w strukturze `symbol -> exchange -> Quote / OrderBookSnapshot`, weryfikuje ich rzeczywistą świeżość względem zegara systemowego (`is_quote_fresh`) oraz lokalnie konsumuje przehandlowany wolumen (`consume_liquidity`) natychmiast po wirtualnej egzekucji.
-   - **`ArbitrageStrategy` (`core/strategy.py`)**: dla każdej pary ocenia oba kierunki (`binance -> bybit` oraz `bybit -> binance`) z uwzględnieniem głębokości L2 (VWAP oraz cena krańcowa `worst_price`), wyznaczając:
-     - spread brutto: `(bid_B - ask_A) / ask_A`,
-     - spread netto: `gross_spread - (taker_fee_A + taker_fee_B)`,
-     - procentowy spread netto: `net_spread * 100`.
-     Jeśli wynik przekracza `min_spread_pct`, emitowany jest najlepszy `TradeSignal`.
-   - **Bramki zdrowia, cooldownu i ryzyka (`HybridLatencyModel`, `TradeCooldownTracker`, `RiskManager`)**: przed wpuszczeniem sygnału oraz ponownie w chwili dotarcia zlecenia (`ExecutionScheduler`) silnik weryfikuje aktywne zdrowie WebSocketu i pułap RTT obu giełd (`require_healthy_feeds`), brak niezmienionej stojącej ceny na którejkolwiek nodze w oknie `same_quote_cooldown_ms`, status transferów portfelowych oraz limity `RiskManager` (`min_spread_pct`, `trade_size_usdt`, okno 60 s `max_trades_per_min`).
-4. **Egzekucja (`src/arb_bot/adapters/execution/paper_executor.py`)**
-   - `PaperExecutor` symuluje atomowy zakup na `buy_exchange` i sprzedaż na `sell_exchange` na wirtualnych portfelach utrzymywanych wyłącznie w pamięci RAM (domyślnie `1000 USDT` oraz `1000` jednostek każdego aktywa bazowego na każdą giełdę).
-   - Wylicza wolumen `trade_size_usdt / buy_price` z kwantyzacją do `0.00000001` (`ROUND_DOWN`), nalicza prowizje taker po obu stronach i aktualizuje salda wirtualne.
-5. **Zapis (`src/arb_bot/adapters/storage/sqlite_repo.py`)**
-   - `SqliteRepository` asynchronicznie (`aiosqlite`) zapisuje każdy wynik egzekucji (`ExecutionResult`) do pliku `data/trades.db` w trybie **WAL** (`PRAGMA journal_mode=WAL`), zapewniając brak blokowania pętli `asyncio` oraz bezpieczne odczyty równoległe.
-   - Podczas zamykania usługi `engine` aktywna transakcja jest chroniona przez `asyncio.shield`, co gwarantuje dokończenie zapisu w SQLite przed zamknięciem połączenia.
+   - Maintains persistent asynchronous WebSocket connections to public market data streams:
+     - `BinanceFeed` (`wss://stream.binance.com:9443/ws`) — L2 `@depth20@100ms` stream (when `simulation.use_l2_orderbook: true`) or `@bookTicker`.
+     - `BybitFeed` (`wss://stream.bybit.com/v5/public/spot`) — `orderbook.50.<SYMBOL>` (L2) or `orderbook.1.<SYMBOL>` topic with application-level `ping`/`pong` every 10s, a hard `pong` timeout (5s), initial `snapshot` validation, and monotonic sequence `u` enforcement.
+   - Both connectors reject crossed/locked order books (`best_bid >= best_ask`), implement an **active WebSocket circuit breaker** (automatic disconnect and clean reconnect when `simulation.max_ws_rtt_ms` is exceeded, on ping timeout, or on socket silence), stamp incoming frames with local reception time **without artificially refreshing stagnant quotes** (`quote_refresh_interval_ms: 0` by default), and publish a feed health heartbeat (`healthy`, `network_rtt_ms`, `rest_rtt_ms`) to Redis every 1s.
+2. **Event Bus (`src/arb_bot/adapters/bus/redis_bus.py`)**
+   - `RedisBus` publishes normalized quotes (along with optional L2 `OrderBookSnapshot` data) to the `market:quotes` Redis Stream via `XADD` with an approximate length cap (`maxlen=10000`, `approximate=True`), while storing health/RTT telemetry, exchange rules, and wallet statuses in dedicated Redis hashes.
+   - On startup, `engine` fetches the latest market events per `(symbol, exchange)` via `fetch_latest_market_events()` (`XREVRANGE`), populates `MarketState`, and resumes `XREAD` from the latest stream ID (`count=100`, `block=1000 ms`).
+3. **Decision Engine (`src/arb_bot/services/engine.py`)**
+   - **`MarketState` (`core/market_state.py`)**: stores the latest quotes and L2 order books in a `symbol -> exchange -> Quote / OrderBookSnapshot` structure, checks actual freshness against wall-clock time (`is_quote_fresh`), and locally consumes traded liquidity (`consume_liquidity`) immediately after virtual execution.
+   - **`ArbitrageStrategy` (`core/strategy.py`)**: evaluates both directions (`binance -> bybit` and `bybit -> binance`) for each pair using L2 depth (VWAP and marginal `worst_price`), computing:
+     - gross spread: `(bid_B - ask_A) / ask_A`,
+     - net spread: `gross_spread - (taker_fee_A + taker_fee_B)`,
+     - net spread percentage: `net_spread * 100`.
+     If the result exceeds `min_spread_pct`, the best `TradeSignal` is emitted.
+   - **Health, Cooldown & Risk Gates (`HybridLatencyModel`, `TradeCooldownTracker`, `RiskManager`)**: before admitting a signal and again upon simulated order arrival (`ExecutionScheduler`), the engine verifies WebSocket health and RTT limits on both exchanges (`require_healthy_feeds`), guards against unchanged standing quotes within `same_quote_cooldown_ms`, checks wallet transfer status, and enforces `RiskManager` limits (`min_spread_pct`, `trade_size_usdt`, sliding 60s `max_trades_per_min` window).
+4. **Execution (`src/arb_bot/adapters/execution/paper_executor.py`)**
+   - `PaperExecutor` simulates an atomic buy on `buy_exchange` and sell on `sell_exchange` against virtual wallets kept strictly in RAM (defaulting to `1000 USDT` and `1000` units of each base asset per exchange).
+   - Computes volume as `trade_size_usdt / buy_price` quantized to `0.00000001` (`ROUND_DOWN`), deducts two-sided taker fees, and updates virtual balances.
+5. **Persistence (`src/arb_bot/adapters/storage/sqlite_repo.py`)**
+   - `SqliteRepository` asynchronously (`aiosqlite`) persists each `ExecutionResult` to `data/trades.db` in **WAL** mode (`PRAGMA journal_mode=WAL`), ensuring non-blocking `asyncio` execution and safe concurrent reads.
+   - During `engine` shutdown, any in-flight trade persistence is protected by `asyncio.shield` to guarantee SQLite writes complete before closing the connection.
 
-### 1.2. Zasady rygoru finansowego (`decimal.Decimal`)
+### 1.2. Financial Precision Discipline (`decimal.Decimal`)
 
-W całym systemie obowiązuje bezwzględny zakaz używania typu binarnego zmiennoprzecinkowego (`float`) dla jakichkolwiek wartości finansowych (ceny, wolumeny, spready, prowizje, P&L). Reprezentacja IEEE 754 wprowadza błędy zaokrągleń (np. `0.1 + 0.2 != 0.3`), niedopuszczalne w rozliczeniach arbitrażowych.
+Binary floating-point (`float`) is strictly prohibited across the entire system for any financial value (prices, volumes, spreads, fees, PnL). IEEE 754 representation introduces rounding artifacts (e.g., `0.1 + 0.2 != 0.3`) that are unacceptable in arbitrage accounting.
 
-Ochrona precyzji działa na wszystkich warstwach:
+Precision safeguards operate across all layers:
 
-| Warstwa | Mechanizm ochrony precyzji |
+| Layer | Precision Safeguard |
 | :--- | :--- |
-| **Modele domenowe (`core/models.py`)** | Typ `StrictDecimal` z walidatorem `BeforeValidator(_reject_float_and_bool)` natychmiast odrzuca próby przekazania `float` lub `bool` błędem `ValueError`. Modele są zamrożone (`frozen=True`). |
-| **Konfiguracja (`config/config.yaml`)** | Wszystkie parametry dziesiętne zapisywane są jako ciągi znaków (np. `"0.05"`, `"50.0"`), aby parser PyYAML nie konwertował ich do `float`. Funkcja `_parse_config_decimal()` w `engine.py` odrzuca wartości typu `float`. |
-| **Serializacja JSON (Redis Streams)** | `RedisBus.serialize_quote()` serializuje wszystkie pola `Decimal` jawnie jako stringi (`str(quote.bid_price)` itd.), a `deserialize_quote()` odtwarza dokładne wartości przez `Quote.model_validate_json()`. |
-| **Baza danych (`data/trades.db`)** | Wszystkie kolumny kwotowe i cenowe w tabeli `trades` mają typ `TEXT` (zapis przez `str(Decimal)`, odczyt przez `Decimal(str(val))`), co całkowicie eliminuje konwersję do SQLite `REAL` (`float64`). |
-| **Audyt statyczny (`tests/test_code_standards.py`)** | Automatyczne testy AST oraz skaner tokenów blokują jakiekolwiek wywołania `float(...)` oraz literały zmiennoprzecinkowe w `src/arb_bot/core/`. |
+| **Domain Models (`core/models.py`)** | `to_strict_decimal` rejects `float`, `bool`, `NaN`, and `Infinity` at construction time (`ModelValidationError`). All models are immutable (`frozen=True, slots=True`). |
+| **Configuration (`config/config.yaml`)** | All decimal parameters are quoted as strings (e.g., `"0.05"`, `"50.0"`) so PyYAML never parses them as `float`. Config validation strictly rejects `float` values. |
+| **JSON Serialization (Redis Streams)** | `RedisBus.serialize_quote()` explicitly encodes all `Decimal` fields as strings (`str(quote.bid_price)`, etc.), and `deserialize_quote()` restores exact values via strict `Decimal` validation. |
+| **Database (`data/trades.db`)** | All price, volume, fee, and PnL columns in `trades` use `TEXT` (written via `str(Decimal)`, read via `Decimal(str(val))`), eliminating SQLite `REAL` (`float64`) conversion. |
+| **Static Audit (`tests/test_code_standards.py`)** | Automated AST and token scanners fail CI if any `float(...)` call or floating-point literal appears in `src/arb_bot/core/`. |
 
-### 1.3. Tryb Paper Trading (Shadow Mode)
+### 1.3. Paper Trading Mode (Shadow Mode)
 
-Wersja **v0.1** działa wyłącznie w trybie **Shadow Mode**:
+Version **v0.1** runs exclusively in **Shadow Mode**:
 
-- **Prawdziwe dane rynkowe**: bot łączy się z produkcyjnymi, publicznymi strumieniami WebSocket giełd Binance i Bybit, przetwarzając realne kwotowania i mierząc rzeczywiste opóźnienia sieciowe oraz okazje arbitrażowe.
-- **Zerowe ryzyko kapitałowe**: brak kluczy API, brak podpisywania żądań kryptograficznych (HMAC/Ed25519), brak połączeń z prywatnymi endpointami REST giełd. Wszystkie transakcje rozliczane są wyłącznie na wirtualnym kapitale w pamięci `PaperExecutor`.
-- **Wielowarstwowe zabezpieczenie (Defense in Depth)**:
-  - **Poziom kodu**: `engine.py` przerywa start wyjątkiem `ValueError`, jeśli pole `mode` w `config/config.yaml` ma wartość inną niż `"shadow"`.
-  - **Poziom sieci kontenerowej (`docker-compose.yml`)**: kontenery `engine` oraz `redis` są podpięte wyłącznie do izolowanej sieci wewnętrznej `arb_internal` (`internal: true`), bez jakiegokolwiek routingu do internetu. Jedynym kontenerem z wyjściem zewnętrznym (`arb_egress`) jest `ingestor`, który odbiera wyłącznie publiczne strumienie rynkowe (read-only).
+- **Live market data**: the bot connects to production public WebSocket feeds on Binance and Bybit, processing real quotes and measuring real network latency and arbitrage spreads.
+- **Zero capital risk**: no API keys, no cryptographic request signing (HMAC/Ed25519), and no private exchange REST calls. All trades settle exclusively against virtual capital inside `PaperExecutor`.
+- **Defense in Depth**:
+  - **Code level**: `AppConfig` rejects startup with `ConfigValidationError` if `mode` in `config/config.yaml` is anything other than `"shadow"`.
+  - **Container network level (`docker-compose.yml`)**: `engine` and `redis` attach only to the isolated internal network `arb_internal` (`internal: true`) with zero internet routing. Only `ingestor` has external egress (`arb_egress`) to consume public read-only market streams.
 
 ---
 
-## 2. Cykl życia aplikacji i orkiestracja w Podmanie
+## 2. Application Lifecycle & Podman Orchestration
 
-Stos aplikacji składa się z trzech kontenerów zdefiniowanych w `docker-compose.yml`:
-- `crypto-arb-bot_redis_1` — szyna zdarzeń Redis 7 (Alpine, bez zapisu na dysk: `--save "" --appendonly no`, `user: "999:999"`),
-- `crypto-arb-bot_ingestor_1` — konektory WebSocket (`USER 10001:10001`),
-- `crypto-arb-bot_engine_1` — silnik arbitrażowy i zapis do SQLite (`USER 10001:10001`).
+The application stack consists of three containers defined in `docker-compose.yml`:
+- `crypto-arb-bot_redis_1` — Redis 7 event bus (Alpine, no disk persistence: `--save "" --appendonly no`, `user: "999:999"`),
+- `crypto-arb-bot_ingestor_1` — WebSocket connectors (`USER 10001:10001`),
+- `crypto-arb-bot_engine_1` — Arbitrage engine and SQLite persistence (`USER 10001:10001`).
 
-Wszystkie kontenery są utwardzone dla **rootless Podmana**: `cap_drop: ALL`, `security_opt: [no-new-privileges:true]`, relatywne wolumeny z etykietą SELinux (`:ro,Z` dla konfiguracji oraz `:Z` dla katalogu danych).
+All containers are hardened for **rootless Podman**: `cap_drop: ALL`, `security_opt: [no-new-privileges:true]`, and relative bind mounts with SELinux labels (`:ro,Z` for config and `:Z` for data).
 
-### 2.1. Uruchomienie stosu
+### 2.1. Starting the Stack
 
 ```bash
 podman-compose --in-pod false up -d
 ```
 
-> **Dlaczego flaga `--in-pod false` jest krytyczna w rootless Podmanie?**
-> Domyślnie `podman-compose` może próbować umieścić wszystkie serwisy projektu w jednym współdzielonym Podzie. W Podmanie przestrzeń nazw użytkowników (`userns`) jest współdzielona na poziomie całego Poda, co powoduje konflikt, gdy kontenery aplikacyjne (`ingestor`, `engine`) wymagają `userns_mode: "keep-id:uid=10001,gid=10001"`, podczas gdy kontener `redis` używa standardowego mapowania `user: "999:999"`. Przekazanie `--in-pod false` wymusza uruchomienie każdego serwisu jako odrębnego kontenera w sieciach Compose bez współdzielonego Poda, eliminując konflikty przestrzeni użytkowników `keep-id`.
+> **Why is `--in-pod false` critical in rootless Podman?**
+> By default, `podman-compose` may try to place all project services into a single shared Pod. Because Podman shares the user namespace (`userns`) across the entire Pod, a conflict arises when `ingestor` and `engine` require `userns_mode: "keep-id:uid=10001,gid=10001"` while `redis` uses standard `user: "999:999"`. Passing `--in-pod false` runs each service as an independent container on Compose networks without a shared Pod, preventing `keep-id` user-namespace conflicts.
 
-### 2.2. Weryfikacja statusu kontenerów
+### 2.2. Checking Container Status
 
 ```bash
 podman ps
 ```
 
-Przykładowe sprawdzenie wszystkich kontenerów (również zatrzymanych):
+Inspect all containers including stopped ones:
 
 ```bash
 podman ps -a
 ```
 
-W poprawnie działającym systemie wszystkie trzy kontenery mają status `Up`, a `crypto-arb-bot_redis_1` raportuje `(healthy)` (healthcheck `redis-cli ping` co 5 s). Serwisy `ingestor` i `engine` startują dopiero po spełnieniu warunku `service_healthy` dla Redisa.
+In a healthy deployment, all three containers show status `Up` and `crypto-arb-bot_redis_1` reports `(healthy)` (via `redis-cli ping` every 5s). `ingestor` and `engine` wait for Redis `service_healthy` before starting.
 
-### 2.3. Chwilowe pauzowanie i wznawianie (`stop` / `start`)
+### 2.3. Pausing and Resuming (`stop` / `start`)
 
-Aby tymczasowo zatrzymać przetwarzanie bez usuwania kontenerów i sieci:
+Temporarily stop processing without removing containers or networks:
 
 ```bash
 podman-compose --in-pod false stop
 ```
 
-Wznowienie wcześniej zatrzymanych kontenerów:
+Resume stopped containers:
 
 ```bash
 podman-compose --in-pod false start
 ```
 
-### 2.4. Bezpieczne zatrzymanie i usunięcie kontenerów (`down`)
+### 2.4. Clean Shutdown and Removal (`down`)
 
-Aby zamknąć aplikację oraz usunąć kontenery i sieci Compose (pliki `config/config.yaml` oraz `data/trades.db` na hoście pozostają nienaruszone):
+Stop the application and remove containers and Compose networks (`config/config.yaml` and `data/trades.db` on the host remain untouched):
 
 ```bash
 podman-compose --in-pod false down
 ```
 
-### 2.5. Szybkie przeładowanie po zmianie konfiguracji (`restart`)
+### 2.5. Reloading After Configuration Changes (`restart`)
 
-Plik `config/config.yaml` jest zamontowany jako wolumen tylko do odczytu (`./config:/app/config:ro,Z`) i wczytywany podczas startu procesu.
+`config/config.yaml` is mounted read-only (`./config:/app/config:ro,Z`) and read at process startup (and via `SIGHUP` in `engine`).
 
-- Po zmianie parametrów ryzyka (`risk.*`) lub prowizji (`fees.*`) wystarczy zrestartować sam silnik:
+- After updating risk (`risk.*`) or fee (`fees.*`) parameters, restart the engine:
 
 ```bash
 podman restart crypto-arb-bot_engine_1
 ```
 
-- Po zmianie listy par (`pairs`) lub giełd (`exchanges`) należy zrestartować oba serwisy aplikacyjne:
+- After updating `pairs` or `exchanges`, restart both application services:
 
 ```bash
 podman restart crypto-arb-bot_ingestor_1 crypto-arb-bot_engine_1
@@ -183,50 +183,50 @@ podman restart crypto-arb-bot_ingestor_1 crypto-arb-bot_engine_1
 
 ---
 
-## 3. Monitoring i diagnostyka na żywo
+## 3. Live Monitoring & Diagnostics
 
-### 3.1. Podgląd logów aplikacji (`loguru`)
+### 3.1. Viewing Application Logs (`loguru`)
 
-Logi strumieniowane są na `stdout`/`stderr` bez buforowania (`PYTHONUNBUFFERED=1`). Do ich podglądu na żywo używaj flagi `--tail`:
+Logs stream unbuffered to `stdout`/`stderr` (`PYTHONUNBUFFERED=1`). Always use `--tail` for live inspection:
 
 ```bash
-# Logi silnika decyzyjnego (sygnały, decyzje RiskManager, egzekucje PaperExecutor)
+# Engine logs (signals, RiskManager decisions, PaperExecutor executions)
 podman logs --tail 50 -f crypto-arb-bot_engine_1
 
-# Logi ingestora (połączenia WebSocket, subskrypcje, reconnecty)
+# Ingestor logs (WebSocket connections, subscriptions, reconnects)
 podman logs --tail 50 -f crypto-arb-bot_ingestor_1
 ```
 
-> **Uwaga — różnica między Podmanem a Dockerem (`--tail` vs `-n`)!**
-> W Dockerze skrót `-n 50` jest aliasem dla `--tail 50`. W Podmanie flaga `-n` oznacza **`--names`** (wyświetlanie nazwy kontenera zamiast jego ID), **nie** liczbę ostatnich linii. Użycie `podman logs -n 50` zakończy się błędem lub nieoczekiwanym zachowaniem — w Podmanie zawsze używaj pełnej flagi `--tail <liczba>`.
+> **Note — Podman vs. Docker (`--tail` vs. `-n`):**
+> In Docker, `-n 50` is an alias for `--tail 50`. In Podman, `-n` means **`--names`** (display container names instead of IDs), **not** line count. Always pass `--tail <count>` in Podman.
 
-Najważniejsze zdarzenia w logach `engine`:
-- `Bootstrapped MarketState with ... fresh quotes from Redis` — zasilenie stanu rynku najnowszymi kwotowaniami przy starcie.
-- `Engine started (Shadow Mode) | ...` — potwierdzenie aktywnej konfiguracji po starcie.
-- `TradeSignal detected | pair=... | route=... | spread_net_pct=...%` — wykrycie okazji przez `ArbitrageStrategy`.
-- `TradeSignal blocked (exchange feed unhealthy/stale)` / `In-flight TradeSignal aborted (...)` — zadziałanie circuit breakera zdrowia WebSocketu, limitu RTT lub odrzucenie przeterminowanego kwotowania w momencie dotarcia zlecenia.
-- `Signal rejected (...)` — odrzucenie sygnału przez `RiskManager` (np. przekroczony rate limit lub zbyt niski spread).
-- `Paper trade executed & saved | id=... | net_pnl_usdt=...` oraz `Cumulative net profit | total_net_pnl_usdt=...` — pomyślna wirtualna egzekucja, zapis do SQLite i aktualizacja licznika zysku.
+Key `engine` log events:
+- `Bootstrapped MarketState with ... fresh quotes from Redis` — initial market state warm-up on startup.
+- `Engine started (Shadow Mode) | ...` — active startup configuration summary.
+- `TradeSignal detected | pair=... | route=... | spread_net_pct=...%` — arbitrage opportunity found by `ArbitrageStrategy`.
+- `TradeSignal blocked (exchange feed unhealthy/stale)` / `In-flight TradeSignal aborted (...)` — WebSocket health/RTT circuit breaker or stale arrival quote rejection.
+- `Signal rejected (...)` — rejection by `RiskManager` (e.g., rate limit or insufficient spread).
+- `Paper trade executed & saved | id=... | net_pnl_usdt=...` and `Cumulative net profit | total_net_pnl_usdt=...` — virtual execution persisted to SQLite with updated cumulative PnL.
 
-### 3.2. Inspekcja szyny zdarzeń Redis Streams
+### 3.2. Inspecting the Redis Streams Event Bus
 
-#### Weryfikacja zapełnienia i przepustowości bufora (`XLEN`)
+#### Checking Stream Depth (`XLEN`)
 
 ```bash
 podman exec -it crypto-arb-bot_redis_1 redis-cli XLEN market:quotes
 ```
 
-Strumień `market:quotes` jest automatycznie przycinany przez `RedisBus` z parametrem `maxlen=10000` (`approximate=True`). W pracującym systemie:
-- wartość rosnąca od `0` w stronę `~10000` potwierdza aktywny napływ kwotowań z `ingestor`,
-- wartość `0` oznacza brak publikacji z `ingestor` (sprawdź logi `crypto-arb-bot_ingestor_1` oraz łączność sieciową).
+`RedisBus` trims `market:quotes` with `maxlen=10000` (`approximate=True`). In a running system:
+- counts growing from `0` toward `~10000` confirm active publishing from `ingestor`,
+- `0` indicates no quotes are arriving from `ingestor` (check `crypto-arb-bot_ingestor_1` logs and network connectivity).
 
-#### Podgląd ostatniego odebranego kwotowania (`XREVRANGE`)
+#### Reading the Latest Quote (`XREVRANGE`)
 
 ```bash
 podman exec -it crypto-arb-bot_redis_1 redis-cli XREVRANGE market:quotes + - COUNT 1
 ```
 
-Przykładowa odpowiedź zawiera ID wpisu Redis (w formacie `<timestamp_ms>-<seq>`) oraz pole `quote` ze zserializowanym obiektem JSON, w którym wszystkie ceny i wolumeny są ciągami znaków:
+Sample output includes the Redis stream entry ID (`<timestamp_ms>-<seq>`) and the `quote` JSON payload where all prices and volumes are encoded as strings:
 
 ```text
 1) 1) "1764602100123-0"
@@ -234,85 +234,88 @@ Przykładowa odpowiedź zawiera ID wpisu Redis (w formacie `<timestamp_ms>-<seq>
       2) "{\"exchange\": \"binance\", \"symbol\": \"SOL/USDT\", \"bid_price\": \"142.51000000\", \"bid_volume\": \"18.40000000\", \"ask_price\": \"142.52000000\", \"ask_volume\": \"12.10000000\", \"timestamp_ms\": 1764602100118}"
 ```
 
-Porównanie `timestamp_ms` wewnątrz JSON z bieżącym czasem uniksowym w milisekundach pozwala natychmiast ocenić opóźnienie ingestora.
+Comparing `timestamp_ms` inside the JSON payload against current Unix epoch milliseconds immediately reveals ingestor latency.
 
-#### Dodatkowa diagnostyka strumienia
+#### Additional Stream Diagnostics
 
 ```bash
-# Szczegółowe metadane strumienia (pierwszy/ostatni wpis, liczba wpisów)
+# Stream metadata (first/last entry, total length)
 podman exec -it crypto-arb-bot_redis_1 redis-cli XINFO STREAM market:quotes
 
-# Szybki test dostępności Redisa
+# Quick Redis connectivity check
 podman exec -it crypto-arb-bot_redis_1 redis-cli PING
 ```
 
-### 3.3. Inspektor rynku i portfeli na żywo (`inspect-pair` / `monitor`)
+### 3.3. Live Market & Wallet Inspector (`inspect-pair` / `monitor`)
 
-Moduł `arb_bot.services.admin` udostępnia nieblokujący inspektor CLI, który pozwala podejrzeć aktualne kwotowania, spready brutto/netto (`decimal.Decimal`) oraz status wpłat/wypłat dla wybranej pary bez zatrzymywania ani blokowania pracy silnika.
+`arb_bot.services.admin` provides a non-blocking CLI inspector showing live quotes, gross/net `decimal.Decimal` spreads, and deposit/withdrawal status for any pair without interrupting the running engine.
 
-#### Uruchomienie w uruchomionym stosie Podmana (odczyt z Redis)
+#### Running Inside the Podman Stack (reading from Redis)
 
 ```bash
 podman exec crypto-arb-bot_engine_1 python -m arb_bot.services.admin inspect-pair RUNE/USDT
 podman exec crypto-arb-bot_engine_1 python -m arb_bot.services.admin inspect-pair SOL/USDT --watch --interval 2
 ```
 
-#### Uruchomienie bezpośrednio z hosta (publiczne REST API giełd)
+#### Running Directly from Host (public exchange REST APIs)
 
 ```bash
 uv run python -m arb_bot.services.admin inspect-pair RUNE/USDT --live-rest
 uv run python -m arb_bot.services.admin monitor SOL/USDT --live-rest --watch
 ```
 
-Dostępne opcje komendy `inspect-pair` (alias `monitor`):
-- `--live-rest` — wymusza bezpośrednie zapytanie publicznych endpointów REST (`PublicExchangeRestClient`) zamiast odczytu cache z Redisa (automatyczny fallback działa też wtedy, gdy Redis nie jest dostępny z hosta).
-- `--watch` / `--interval <sekundy>` — cykliczne odświeżanie widoku w terminalu (domyślnie co `2 s`).
-- `--redis-url <url>` — nadpisanie adresu Redis z `config/config.yaml`.
+Available options for `inspect-pair` (alias `monitor`):
+- `--live-rest` — queries public REST endpoints directly (`PublicExchangeRestClient`) instead of reading cached Redis state (also activates automatically as fallback if Redis is unreachable from host).
+- `--watch` / `--interval <seconds>` — periodic terminal refresh (default `2s`).
+- `--redis-url <url>` — override the Redis URL from `config/config.yaml`.
 
-Inspektor prezentuje trzy tabele:
-1. **Market Quotes (Top of Book)** — `Bid (Sell)`, `Ask (Buy)`, timestamp oraz wiek kwotowania w `ms` dla Binance i Bybit.
-2. **Arbitrage Spreads (Decimal)** — wyliczony w `decimal.Decimal` spread brutto, suma prowizji taker oraz spread netto dla obu tras (`binance->bybit` i `bybit->binance`).
-3. **Wallet & Transfer Status** — status `Deposit` i `Withdraw` (`Aktywne` / `Zawieszone`) dla aktywa bazowego, czas ostatniej weryfikacji oraz dokładne źródło danych (`RedisBus` / `PublicExchangeRestClient` i odpytywany endpoint REST).
+The inspector renders four sections:
+1. **Market Quotes (Top of Book)** — `Bid (Sell)`, `Ask (Buy)`, timestamp, and quote age in `ms` for Binance and Bybit.
+2. **Arbitrage Spreads (Decimal)** — exact `decimal.Decimal` gross spread, total taker fees, and net spread for both routes (`binance->bybit` and `bybit->binance`).
+3. **Wallet & Transfer Status** — `Deposit` and `Withdraw` status (`Active` / `Suspended`) for the base asset, verification timestamp, and data source (`RedisBus` / `PublicExchangeRestClient`).
+4. **Route Execution Eligibility** — shows whether each route is `ALLOWED (transfers open)` or `BLOCKED` with reason.
 
 ---
 
-## 4. Baza danych SQLite i analityka handlowa
+## 4. SQLite Database & Trade Analytics
 
-### 4.1. Schemat tabeli `trades` (`data/trades.db`)
+### 4.1. `trades` Table Schema (`data/trades.db`)
 
-Wszystkie symulowane transakcje trafiają do bazy SQLite `data/trades.db` działającej w trybie **WAL** (`Write-Ahead Logging`), dzięki czemu zapytania analityczne `SELECT` mogą być wykonywane równolegle z pracą kontenera `engine`.
+All simulated trades are persisted to `data/trades.db` in **WAL** (`Write-Ahead Logging`) mode so analytical `SELECT` queries can run concurrently alongside the `engine` container.
 
-Definicja tabeli z `src/arb_bot/adapters/storage/sqlite_repo.py`:
+Table definition from `src/arb_bot/adapters/storage/sqlite_repo.py`:
 
 ```sql
 CREATE TABLE IF NOT EXISTS trades (
-    id TEXT PRIMARY KEY,           -- Format: <PAIR>:<UUID>, np. SOL/USDT:9f3c...
-    timestamp_ms INTEGER NOT NULL, -- Czas wykonania w milisekundach (Unix epoch)
-    pair TEXT NOT NULL,            -- Para handlowa, np. SOL/USDT
-    buy_exchange TEXT NOT NULL,    -- Giełda zakupu, np. binance
-    sell_exchange TEXT NOT NULL,   -- Giełda sprzedaży, np. bybit
-    buy_price TEXT NOT NULL,       -- Cena zakupu (Decimal jako TEXT)
-    sell_price TEXT NOT NULL,      -- Cena sprzedaży (Decimal jako TEXT)
-    volume TEXT NOT NULL,          -- Wolumen aktywa bazowego (Decimal jako TEXT)
-    net_pnl_usdt TEXT NOT NULL,    -- Zysk/strata netto po prowizjach (Decimal jako TEXT)
-    fees_total_usdt TEXT NOT NULL, -- Łączne prowizje taker obu stron (Decimal jako TEXT)
-    success INTEGER NOT NULL,      -- 1 = sukces, 0 = niepowodzenie (np. brak salda)
-    error_message TEXT             -- Opcjonalny komunikat błędu przy success = 0
+    id TEXT PRIMARY KEY,
+    timestamp_ms INTEGER NOT NULL,
+    pair TEXT NOT NULL,
+    buy_exchange TEXT NOT NULL,
+    sell_exchange TEXT NOT NULL,
+    buy_price TEXT NOT NULL,
+    sell_price TEXT NOT NULL,
+    volume TEXT NOT NULL,
+    net_pnl_usdt TEXT NOT NULL,
+    fees_total_usdt TEXT NOT NULL,
+    success INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'full_arbitrage',
+    error_code TEXT,
+    error_message TEXT
 );
 ```
 
-> **Dlaczego kolumny finansowe mają typ `TEXT`?**
-> SQLite nie posiada natywnego typu `DECIMAL` o stałej precyzji — typ `REAL` to 64-bitowy binarny `float`. Zapisywanie wartości jako `TEXT` gwarantuje bezstratny zapis i odczyt dokładnych liczb `decimal.Decimal`. Z tego samego powodu **nie należy** używać funkcji SQL `SUM(net_pnl_usdt)` do precyzyjnych raportów finansowych (SQLite dokonałoby niejawnej konwersji do `REAL`) — do agregacji kwot używaj skryptu Pythona z `Decimal` (sekcja 4.3).
+> **Why are financial columns typed as `TEXT`?**
+> SQLite has no native fixed-point `DECIMAL` type — `REAL` is a 64-bit binary `float`. Storing values as `TEXT` guarantees lossless persistence of exact `decimal.Decimal` figures. For the same reason, **do not** use SQL `SUM(net_pnl_usdt)` for exact accounting (SQLite implicitly converts `TEXT` to `REAL`); aggregate values in Python with `Decimal` (Section 4.3).
 
-### 4.2. Gotowe zapytania `sqlite3`
+### 4.2. Ready-to-Use `sqlite3` Queries
 
-#### Łączna liczba zapisanych zleceń (z podziałem na status)
+#### Total Recorded Orders (by status)
 
 ```bash
 sqlite3 data/trades.db "SELECT COUNT(*) AS total, SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) AS succeeded, SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END) AS failed FROM trades;"
 ```
 
-#### Statystyka zleceń per para i kierunek arbitrażu
+#### Order Counts by Pair and Direction
 
 ```bash
 sqlite3 -header -column data/trades.db "
@@ -327,9 +330,7 @@ ORDER BY trades_count DESC;
 "
 ```
 
-#### Wyłącznie udane transakcje (`WHERE success = 1`)
-
-Kolumna `success` w tabeli `trades` oznacza, czy próba egzekucji zakończyła się powodzeniem (`1` = udana, `0` = nieudana, powód w kolumnie `error_message`). Aby wyświetlić **wyłącznie** udane transakcje:
+#### Successful Trades Only (`WHERE success = 1`)
 
 ```bash
 sqlite3 -header -column data/trades.db "
@@ -349,7 +350,7 @@ LIMIT 20;
 "
 ```
 
-#### Historia ostatnich 20 prób egzekucji z czytelnym statusem (`UDANA` / `NIEUDANA`)
+#### Last 20 Execution Attempts with Readable Status
 
 ```bash
 sqlite3 -header -column data/trades.db "
@@ -362,7 +363,7 @@ SELECT
     volume,
     fees_total_usdt,
     net_pnl_usdt,
-    CASE WHEN success = 1 THEN 'UDANA' ELSE 'NIEUDANA' END AS status,
+    status,
     error_message
 FROM trades
 ORDER BY timestamp_ms DESC, rowid DESC
@@ -370,41 +371,39 @@ LIMIT 20;
 "
 ```
 
-*(Aby wyświetlić czas w strefie UTC zamiast lokalnej, usuń argument `'localtime'` z funkcji `datetime(...)`.)*
+*(Omit `'localtime'` in `datetime(...)` to display timestamps in UTC.)*
 
-### 4.3. Precyzyjna agregacja PnL netto i prowizji w Pythonie (`Decimal`)
-
-Poniższy jednolinijkowy skrypt uruchamiany przez `uv` wczytuje zrealizowane transakcje (`success = 1`) i sumuje `net_pnl_usdt` oraz `fees_total_usdt` z zachowaniem pełnej arytmetyki `decimal.Decimal`:
+### 4.3. Exact Python `Decimal` PnL & Fee Aggregation
 
 ```bash
 uv run python -c "import sqlite3; from decimal import Decimal; conn = sqlite3.connect('data/trades.db'); rows = conn.execute('SELECT net_pnl_usdt, fees_total_usdt FROM trades WHERE success = 1').fetchall(); pnl = sum((Decimal(r[0]) for r in rows), Decimal('0')); fees = sum((Decimal(r[1]) for r in rows), Decimal('0')); print(f'Trades: {len(rows)} | Net PnL: {pnl:.8f} USDT | Total Fees: {fees:.8f} USDT')"
 ```
 
-Przykładowy wynik:
+Sample output:
 
 ```text
 Trades: 14 | Net PnL: 0.42815023 USDT | Total Fees: 1.40085630 USDT
 ```
 
-### 4.4. Raport zysków na żądanie i pełny reset programu (`arb_bot.services.admin`)
+### 4.4. On-Demand Profit Report & Full Program Reset (`arb_bot.services.admin`)
 
-Moduł `src/arb_bot/services/admin.py` udostępnia funkcje Pythonowe (`calculate_profits()`, `print_profits()`, `reset_program()`) oraz interfejs CLI do podglądu skumulowanych zysków na żądanie i pełnego czyszczenia stanu programu.
+`src/arb_bot/services/admin.py` exposes Python helpers (`calculate_profits()`, `print_profits()`, `reset_program()`) and a CLI for inspecting cumulative profits and resetting program state.
 
-#### Wypisywanie zysków na żądanie (`profits`)
+#### Printing Profits On Demand (`profits`)
 
-W uruchomionym środowisku Podmana:
+Inside Podman:
 
 ```bash
 podman exec crypto-arb-bot_engine_1 python -m arb_bot.services.admin profits
 ```
 
-Lokalnie (bezpośrednio przez `uv`):
+Locally via `uv`:
 
 ```bash
 uv run python -m arb_bot.services.admin profits
 ```
 
-Przykładowy wydruk (wartości liczone wyłącznie w `decimal.Decimal` na podstawie tabeli `trades`):
+Sample output:
 
 ```text
 === Crypto Arb Bot — Profit Report (Shadow Mode) ===
@@ -416,26 +415,26 @@ Net PnL by pair   :
   - RUNE/USDT: 2.9908505154304200000 USDT
 ```
 
-Dodatkowo można wymusić wypisanie bieżącego licznika zysku bezpośrednio w logach działającego silnika sygnałem `SIGUSR1`:
+You can also print the live profit counter directly to the running engine logs via `SIGUSR1`:
 
 ```bash
 podman kill --signal USR1 crypto-arb-bot_engine_1
 ```
 
-#### Pełny reset całego programu (`reset`)
+#### Full Program Reset (`reset`)
 
-W uruchomionym środowisku Podmana:
+Inside Podman:
 
 ```bash
 podman exec crypto-arb-bot_engine_1 python -m arb_bot.services.admin reset
 ```
 
-Polecenie wykonuje pełny, atomowy reset:
-1. Usuwa wszystkie rekordy z tabeli `trades` w `data/trades.db` i wykonuje `PRAGMA wal_checkpoint(TRUNCATE);` (zerując trwały licznik zysków).
-2. Usuwa bufor strumienia `market:quotes` w Redisie (`RedisBus.clear_stream()`).
-3. Wysyła sygnał `SIGHUP` do działającego procesu `Engine` (PID 1), co bez restartu kontenera zeruje `cumulative_net_pnl_usdt`, czyści `MarketState` i okno rate limitera `RiskManager` oraz przywraca początkowe wirtualne salda w `PaperExecutor`.
+This performs an atomic reset:
+1. Deletes all records from `trades`, `rebalance_fees`, and `portfolio_snapshots` in `data/trades.db` and runs `PRAGMA wal_checkpoint(TRUNCATE);`.
+2. Clears the `market:quotes` Redis stream (`RedisBus.clear_stream()`).
+3. Sends `SIGHUP` to the running `Engine` process, resetting `cumulative_net_pnl_usdt`, clearing `MarketState` and `RiskManager` rate-limit history, and restoring initial virtual balances in `PaperExecutor` without restarting the container.
 
-Przykładowy wynik:
+Sample output:
 
 ```text
 === Crypto Arb Bot — Full Reset Complete ===
@@ -446,28 +445,28 @@ Redis stream wiped: True
 Engine RAM reset  : True
 ```
 
-*(Przy uruchamianiu lokalnie bez działającego Redisa dodaj flagę `--no-redis`: `uv run python -m arb_bot.services.admin reset --no-redis`. Aby zresetować sam stan w pamięci działającego silnika bez czyszczenia bazy, można wysłać `podman kill --signal HUP crypto-arb-bot_engine_1` lub zrestartować kontener `podman restart crypto-arb-bot_engine_1`.)*
+*(When running locally without Redis, pass `--no-redis`: `uv run python -m arb_bot.services.admin reset --no-redis`. To reset only the in-memory engine state without wiping the database, send `podman kill --signal HUP crypto-arb-bot_engine_1` or restart `crypto-arb-bot_engine_1`.)*
 
 ---
 
-## 5. Przewodnik konfiguracji (`config/config.yaml`)
+## 5. Configuration Guide (`config/config.yaml`)
 
-Plik `config/config.yaml` steruje zarówno usługą `ingestor`, jak i `engine`.
+`config/config.yaml` configures both `ingestor` and `engine`.
 
-> **Zasada formatowania YAML:** Wszystkie wartości dziesiętne (`min_spread_pct`, `default_trade_size_usdt`, prowizje `fees.*`) **muszą być ujęte w cudzysłowy** (np. `"0.05"`). Zapisanie liczby bez cudzysłowu sprawi, że PyYAML zinterpretuje ją jako `float`, co zostanie celowo zablokowane przez `_parse_config_decimal()` przy starcie silnika.
+> **YAML Formatting Rule:** All decimal fields (`min_spread_pct`, `default_trade_size_usdt`, `fees.*`) **must be quoted as strings** (e.g., `"0.05"`). Unquoted decimals are parsed as `float` by PyYAML and intentionally rejected by `AppConfig` validation at startup.
 
-### 5.1. Pełna referencja parametrów
+### 5.1. Parameter Reference
 
 ```yaml
-# Tryb działania - w v0.1 dozwolona jest wyłącznie wartość "shadow"
+# Execution mode - v0.1 strictly enforces "shadow"
 mode: "shadow"
 
-# Lista aktywnych giełd (minimum 2 dla strategii arbitrażowej)
+# Active exchanges (minimum 2 for cross-exchange arbitrage)
 exchanges:
   - "binance"
   - "bybit"
 
-# Monitorowane pary w znormalizowanym formacie BASE/QUOTE
+# Monitored pairs in canonical BASE/QUOTE format
 pairs:
   - "SOL/USDT"
   - "LINK/USDT"
@@ -477,24 +476,24 @@ pairs:
   - "UNI/USDT"
   - "RENDER/USDT"
 
-# Parametry strategii i zarządzania ryzykiem
+# Strategy and risk management parameters
 risk:
-  min_spread_pct: "0.05"          # Minimalny spread NETTO w % (po prowizjach obu stron)
-  max_quote_age_ms: 2000          # Maksymalny wiek kwotowania w ms względem zegara hosta
-  max_trades_per_min: 10          # Limit transakcji w przesuwnym oknie 60 sekund
-  default_trade_size_usdt: "25.0" # Nominalna wartość pojedynczej transakcji w USDT
-  pair_cooldown_ms: 5000          # Minimalny odstęp między transakcjami na tej samej parze
-  same_quote_cooldown_ms: 30000   # Blokada powtórzeń na tej samej trasie, gdy cena kupna LUB sprzedaży stoi w miejscu
-  failure_cooldown_ms: 30000      # Cooldown trasy po nieudanej próbie egzekucji / blokadzie feedu
-  enforce_wallet_transfer_checks: true  # Blokuje handel na parach z zawieszonymi wpłatami/wypłatami
+  min_spread_pct: "0.05"                # Minimum NET spread in % (after two-sided fees)
+  max_quote_age_ms: 2000                # Maximum quote age in ms relative to host clock
+  max_trades_per_min: 10                # Max trades in sliding 60s window
+  default_trade_size_usdt: "25.0"       # Nominal trade size per leg in USDT
+  pair_cooldown_ms: 5000                # Minimum interval between trades on the same pair
+  same_quote_cooldown_ms: 30000         # Suppresses repeats when buy OR sell price has not moved
+  failure_cooldown_ms: 30000            # Route cooldown after failed execution or feed block
+  enforce_wallet_transfer_checks: true  # Blocks trading on pairs with suspended deposits/withdrawals
 
-# Parametry realizmu rynkowego i circuit breakera symulacji
+# Market realism simulation and circuit breaker parameters
 simulation:
   enabled: true
-  use_l2_orderbook: true          # Subskrypcja L2 (@depth20@100ms / orderbook.50) i wycena po głębokości księgi
-  quote_refresh_interval_ms: 0    # 0 = zakaz sztucznego odświeżania timestampów stojących kwotowań
-  max_ws_rtt_ms: 1500             # Pułap RTT (ms) wyzwalający circuit breaker WebSocket i blokadę giełdy
-  require_healthy_feeds: true     # Wymaga świeżej, zdrowej telemetrii WS dla obu giełd przed egzekucją
+  use_l2_orderbook: true                # Subscribe to L2 (@depth20@100ms / orderbook.50)
+  quote_refresh_interval_ms: 0          # 0 = do not artificially refresh stagnant quote timestamps
+  max_ws_rtt_ms: 1500                   # RTT threshold (ms) triggering WebSocket circuit breaker
+  require_healthy_feeds: true           # Require fresh healthy WS telemetry on both legs
   telemetry_sync_interval_ms: 1000
   telemetry_ttl_ms: 20000
   order_type: "limit_ioc"
@@ -512,125 +511,124 @@ simulation:
       order_processing_ms: 60
       fallback_jitter_ms: 40
 
-# Opcjonalna sekcja prowizji taker (ułamki dziesiętne: "0.001" = 0.1% = 10 bps)
-# Jeśli pominięta, silnik używa domyślnie default_taker_fee: "0.001" dla każdej giełdy.
+# Optional taker fee section (fractions: "0.001" = 0.1% = 10 bps)
 fees:
   default_taker_fee: "0.001"
   exchanges:
     binance: "0.001"
     bybit: "0.001"
 
-# Ścieżka pliku bazy SQLite (można nadpisać zmienną środowiskową DB_PATH)
+# SQLite database path (overridable via DB_PATH env var)
 storage:
   db_path: "data/trades.db"
 
-# Konfiguracja szyny Redis Streams (url można nadpisać zmienną REDIS_URL)
+# Redis Streams configuration (url overridable via REDIS_URL env var)
 redis:
   url: "redis://redis:6379/0"
   stream: "market:quotes"
 ```
 
-Szczegółowy opis kluczowych parametrów:
+Key parameter details:
 
-| Parametr | Typ w YAML | Domyślnie | Opis i wpływ na działanie systemu |
+| Parameter | YAML Type | Default | Description & Impact |
 | :--- | :--- | :--- | :--- |
-| `pairs` | `list[str]` | `SOL/USDT`, `LINK/USDT`, `ARB/USDT` | Lista par subskrybowanych przez `ingestor` (L2 `@depth20@100ms` / `orderbook.50` przy włączonym `simulation.use_l2_orderbook`, w przeciwnym razie `@bookTicker` / `orderbook.1`) i inicjalizowanych w portfelach `PaperExecutor`. |
-| `risk.min_spread_pct` | `str` (`Decimal`) | `"0.05"` | Minimalny wymagany **spread netto w procentach** (`0.05` oznacza `0.05%`, czyli `5 bps` ponad sumę prowizji obu giełd). Przy domyślnych prowizjach `0.1% + 0.1% = 0.20%` oznacza to wymagany spread brutto co najmniej `0.25%`. |
-| `risk.max_quote_age_ms` | `int` | `2000` | Maksymalny dopuszczalny wiek kwotowania w milisekundach. Starsze kwotowania są odrzucane przez `MarketState.is_quote_fresh()` jako nieaktualne (*stale*). |
-| `risk.max_trades_per_min` | `int` | `10` | Twardy limit liczby przepuszczonych transakcji w przesuwnym oknie 60 000 ms (`RiskManager`). Chroni przed nadmiernym obrotem przy gwałtownej zmienności. |
-| `risk.default_trade_size_usdt` | `str` (`Decimal`) | `"50.0"` | Wielkość pojedynczego zlecenia w USDT. `PaperExecutor` wylicza z niej wolumen aktywa bazowego (`trade_size_usdt / buy_price`). |
-| `risk.enforce_wallet_transfer_checks` | `bool` | `true` | Określa, czy sygnały mają być blokowane przy zawieszonych wpłatach/wypłatach (`TradeSignal blocked (wallet transfers suspended)`). W trybie `shadow` ustawienie `false` umożliwia symulację na parach z zablokowanymi transferami (np. `RUNE/USDT`); poza trybem `shadow` kontrola jest zawsze wymuszana. |
-| `risk.same_quote_cooldown_ms` | `int` | `30000` | Blokuje powtórne uderzenie tej samej trasy, jeśli cena `buy_price` **lub** `sell_price` nie zmieniła się od poprzedniej udanej transakcji (zapobiega wielokrotnemu handlowaniu przeciwko tej samej stojącej ofercie w Shadow Mode). |
-| `simulation.quote_refresh_interval_ms` | `int` | `0` | Interwał sztucznego odświeżania stojących BBO. W trybie produkcyjnym musi wynosić `0`, aby `max_quote_age_ms` odrzucał zamrożone/opóźnione strumienie. |
-| `simulation.max_ws_rtt_ms` | `int` | `1500` | Maksymalne dopuszczalne RTT (w ms) dla WebSocketu i REST. Przekroczenie progu wyzwala reconnect w `ingestorze` oraz blokadę giełdy w `engine`. |
-| `simulation.require_healthy_feeds` | `bool` | `true` | Wymusza fail-closed w `HybridLatencyModel`: brak świeżej telemetrii zdrowia WS (starszej niż `telemetry_ttl_ms`) lub flaga `healthy=false` blokuje nowe sygnały i przerywa zlecenia in-flight. |
-| `fees.default_taker_fee` | `str` (`Decimal`) | `"0.001"` | Domyślna stawka prowizji taker jako ułamek (`"0.001"` = `0.1%`). Wykorzystywana zarówno w kalkulacji spreadu netto (`ArbitrageStrategy`), jak i w rozliczeniu portfela (`PaperExecutor`). |
-| `fees.exchanges.<name>` | `str` (`Decimal`) | *(brak — fallback do `default_taker_fee`)* | Nadpisanie stawki taker dla konkretnej giełdy (np. niższy tier VIP na Binance lub Bybit). |
+| `pairs` | `list[str]` | `SOL/USDT`, `LINK/USDT`, `ARB/USDT` | Pairs subscribed by `ingestor` (L2 `@depth20@100ms` / `orderbook.50` when `simulation.use_l2_orderbook` is enabled, otherwise `@bookTicker` / `orderbook.1`) and initialized in `PaperExecutor` wallets. |
+| `risk.min_spread_pct` | `str` (`Decimal`) | `"0.05"` | Minimum required **net spread percentage** (`0.05` = `0.05%` = `5 bps` above combined fees). With `0.1% + 0.1% = 0.20%` taker fees, gross spread must be at least `0.25%`. |
+| `risk.max_quote_age_ms` | `int` | `2000` | Maximum allowed quote age in ms. Older quotes are rejected as stale by `MarketState.is_quote_fresh()`. |
+| `risk.max_trades_per_min` | `int` | `10` | Hard cap on trades in a sliding 60,000 ms window (`RiskManager`). |
+| `risk.default_trade_size_usdt` | `str` (`Decimal`) | `"50.0"` | Target notional size in USDT (`trade_size_usdt / buy_price` base quantity). |
+| `risk.enforce_wallet_transfer_checks` | `bool` | `true` | Blocks pairs with suspended deposits/withdrawals. In `shadow` mode, `false` allows simulation on suspended pairs; non-shadow modes always enforce checks. |
+| `risk.same_quote_cooldown_ms` | `int` | `30000` | Blocks repeated fills on the same route if `buy_price` **or** `sell_price` has not changed since the last successful trade. |
+| `simulation.quote_refresh_interval_ms` | `int` | `0` | Synthetic BBO refresh interval. Must be `0` in production Shadow Mode so `max_quote_age_ms` rejects frozen/lagging feeds. |
+| `simulation.max_ws_rtt_ms` | `int` | `1500` | Max acceptable WebSocket/REST RTT (ms). Exceeding it triggers reconnect in `ingestor` and blocks trading in `engine`. |
+| `simulation.require_healthy_feeds` | `bool` | `true` | Enforces fail-closed checks in `HybridLatencyModel`: missing/stale telemetry (`> telemetry_ttl_ms`) or `healthy=false` blocks new signals and aborts in-flight orders. |
+| `fees.default_taker_fee` | `str` (`Decimal`) | `"0.001"` | Default taker fee fraction (`"0.001"` = `0.1%`) used by both `ArbitrageStrategy` and `PaperExecutor`. |
+| `fees.exchanges.<name>` | `str` (`Decimal`) | *(fallback to `default_taker_fee`)* | Per-exchange taker fee override (e.g., VIP fee tiers). |
 
-### 5.2. Wskazówki kalibracyjne
+### 5.2. Calibration Tips
 
-#### Tryb rygorystyczny (produkcyjny Shadow Mode)
+#### Strict Mode (Production Shadow Mode)
 
-Stosowany do wiarygodnej oceny realnej rentowności strategii na żywym rynku:
+Used to evaluate realistic live-market profitability:
 
 ```yaml
 risk:
-  min_spread_pct: "0.05"          # Zysk netto min. +0.05% po opłatach (rozważ "0.10" na bufor poślizgu)
-  max_quote_age_ms: 2000          # Rygorystyczne okno świeżości danych (2 s)
-  max_trades_per_min: 10          # Kontrolowana częstotliwość egzekucji
-  default_trade_size_usdt: "50.0" # Konserwatywny rozmiar pozycji
+  min_spread_pct: "0.05"          # Min +0.05% net profit after fees
+  max_quote_age_ms: 2000          # Strict 2s freshness window
+  max_trades_per_min: 10          # Controlled execution cadence
+  default_trade_size_usdt: "50.0" # Conservative position size
 
 fees:
-  default_taker_fee: "0.001"      # Standardowe 0.10% taker na giełdach spot (0.20% round-trip)
+  default_taker_fee: "0.001"      # Standard 0.10% spot taker fee (0.20% round-trip)
   exchanges:
     binance: "0.001"
     bybit: "0.001"
 ```
 
-#### Tryb testowy (weryfikacja potoku decyzyjnego i zapisu w SQLite)
+#### Test Mode (Verifying Pipeline & SQLite Persistence)
 
-Na płynnych rynkach CEX–CEX realny spread netto przekraczający `0.25%` brutto pojawia się stosunkowo rzadko (zwykle podczas skoków zmienności). Aby szybko przetestować działanie potoku na żywych danych bez czekania na anomalię rynkową:
+On liquid CEX–CEX markets, gross spreads exceeding `0.25%` occur relatively infrequently. To test the live pipeline without waiting for volatility spikes:
 
-1. **Test potoku decyzyjnego z tymczasowym progiem testowym**:
-   Gdy `min_spread_pct` jest ustawione jako wartość `<= 0` (np. `"-0.25"`), zarówno `ArbitrageStrategy`, jak i `RiskManager` przepuszczają sygnały spełniające skonfigurowany próg, co pozwala wymusić zapisy w `data/trades.db` bez zmiany prowizji.
-   > **Uwaga bezpieczeństwa:** Gdy `min_spread_pct > 0` (np. `"0.001"` lub `"0.05"`), `RiskManager.validate()` ściśle wymusza `spread_net_pct > 0` oraz `estimated_profit_usdt > 0`, gwarantując brak stratnych transakcji.
+1. **Decision Pipeline Test with Temporary Threshold**:
+   When `min_spread_pct <= 0` (e.g., `"-0.25"`), both `ArbitrageStrategy` and `RiskManager` admit signals meeting that threshold, allowing verification of SQLite writes without altering fees.
+   > **Safety Note:** Whenever `min_spread_pct > 0`, `RiskManager.check()` strictly requires `spread_net_pct > 0` and `estimated_profit_usdt > 0`, preventing unprofitable trades.
 
-2. **Wymuszenie wirtualnych zleceń i weryfikacja zapisu w `data/trades.db`**:
-   Aby sygnały przeszły również przez bezpiecznik `RiskManager` i zapisały wiersze w SQLite bez modyfikowania kodu źródłowego, tymczasowo wyzeruj prowizje taker i ustaw minimalny dodatni próg spreadu:
+2. **Forcing Virtual Orders & SQLite Writes**:
+   Temporarily zero taker fees and set a tiny positive spread threshold:
 
 ```yaml
 risk:
-  min_spread_pct: "0.0001"        # Minimalny dodatni spread (0.0001%) przechodzący RiskManager
-  max_quote_age_ms: 5000          # Szersze okno na czas testu
-  max_trades_per_min: 5           # Ograniczenie liczby testowych wpisów w bazie
+  min_spread_pct: "0.0001"        # Minimal positive spread passing RiskManager
+  max_quote_age_ms: 5000          # Wider window during testing
+  max_trades_per_min: 5           # Cap test writes
   default_trade_size_usdt: "50.0"
 
 fees:
-  default_taker_fee: "0.0"        # Tymczasowe wyzerowanie opłat na czas testu end-to-end
+  default_taker_fee: "0.0"        # Temporarily zeroed for end-to-end test
 ```
 
-Po zapisaniu zmian przeładuj silnik:
+Reload the engine after saving:
 
 ```bash
 podman restart crypto-arb-bot_engine_1
 ```
 
-Po potwierdzeniu wpisów w `data/trades.db` **bezwzględnie przywróć** wartości rygorystyczne (`min_spread_pct: "0.05"`, prowizje `"0.001"`) i ponownie uruchom `podman restart crypto-arb-bot_engine_1`.
+After verifying rows in `data/trades.db`, **restore** the strict production settings (`min_spread_pct: "0.05"`, fees `"0.001"`) and restart `crypto-arb-bot_engine_1`.
 
 ---
 
-## 6. Rozwiązywanie problemów (Troubleshooting)
+## 6. Troubleshooting
 
-### 6.1. Komunikaty `Skipping stale buy/sell quote`
+### 6.1. `Skipping stale buy/sell quote` Messages
 
-**Objaw:** W logach debugowych silnika pojawiają się wpisy:
+**Symptom:** Debug logs show entries such as:
 ```text
 Skipping stale buy quote | pair=ARB/USDT | exchange=bybit | ts=...
 ```
 
-**Przyczyna:**
-Giełdowe strumienie top-of-book (`@bookTicker` na Binance, `orderbook.1` na Bybit) działają zdarzeniowo — wysyłają komunikat dopiero wtedy, gdy zmieni się najlepsza cena bid/ask lub jej wolumen. Na mniej płynnych parach (np. `ARB/USDT`) lub w okresach niskiej zmienności arkusz L1 na jednej z giełd może pozostać niezmieniony dłużej niż `2000 ms`. Wówczas `MarketState.is_quote_fresh()` uznaje ostatnie znane kwotowanie za przestarzałe (`current_time_ms - quote.timestamp_ms > max_quote_age_ms`). Dodatkową przyczyną bywa rozjazd zegara systemowego hosta względem czasu UTC giełd.
+**Cause:**
+Exchange top-of-book streams (`@bookTicker` on Binance, `orderbook.1` on Bybit) are event-driven — updates are sent only when best bid/ask price or volume changes. On quieter pairs or during low volatility, L1 quotes on one exchange may stay unchanged longer than `2000 ms`, causing `MarketState.is_quote_fresh()` to classify them as stale (`current_time_ms - quote.timestamp_ms > max_quote_age_ms`). Host clock drift relative to exchange UTC time can also contribute.
 
-**Rozwiązanie:**
-1. Sprawdź synchronizację czasu NTP na hoście:
+**Resolution:**
+1. Verify NTP time synchronization on the host:
    ```bash
    timedatectl status
    ```
-   Upewnij się, że `System clock synchronized: yes`.
-2. Skalibruj `risk.max_quote_age_ms` w `config/config.yaml`:
-   - Dla par o wysokiej płynności (`SOL/USDT`): `1500`–`2000` ms.
-   - Dla par o mniejszej aktywności L1 (`ARB/USDT`, `LINK/USDT`): zwiększ próg do `3000`–`5000` ms i przeładuj silnik (`podman restart crypto-arb-bot_engine_1`). Pamiętaj, że zbyt wysokie okno (np. `> 10000 ms`) zwiększa ryzyko fałszywych sygnałów opartych na nieaktualnej cenie.
+   Confirm `System clock synchronized: yes`.
+2. Tune `risk.max_quote_age_ms` in `config/config.yaml`:
+   - For high-liquidity pairs (`SOL/USDT`): `1500`–`2000` ms.
+   - For quieter pairs (`ARB/USDT`, `LINK/USDT`): increase to `3000`–`5000` ms and restart `engine` (`podman restart crypto-arb-bot_engine_1`). Avoid excessively large windows (`> 10000 ms`), which increase stale-price false signals.
 
-### 6.2. Ostrzeżenie `SIGTERM failed ... resorting to SIGKILL` przy zamykaniu ingestora
+### 6.2. `SIGTERM failed ... resorting to SIGKILL` When Stopping Ingestor
 
-**Objaw:** Podczas wykonywania `podman-compose --in-pod false down` lub `stop` dla kontenera `ingestor` Podman czeka 10 sekund, po czym wyświetla ostrzeżenie o nieudanym `SIGTERM` i zabija proces sygnałem `SIGKILL`.
+**Symptom:** Running `podman-compose --in-pod false down` or `stop` on `ingestor` waits 10 seconds, then logs a `SIGTERM` timeout warning and kills the container with `SIGKILL`.
 
-**Przyczyna:**
-Proces Pythona uruchomiony bezpośrednio jako **PID 1** wewnątrz kontenera podlega specjalnej semantyce sygnałów jądra Linux (PID 1 ignoruje sygnały bez jawnie zarejestrowanego handlera, a dodatkowo podczas zamykania `asyncio.TaskGroup` otwarte połączenie WebSocket może oczekiwać na zakończenie ramki zamykającej `close handshake` dłużej niż timeout Podmana).
+**Cause:**
+Python running directly as **PID 1** inside a container is subject to Linux PID 1 signal rules, and closing open WebSocket connections during `asyncio.TaskGroup` teardown may wait longer than Podman's default stop timeout for the WebSocket close handshake.
 
-**Metody zapobiegania:**
-1. **Dodanie procesu `init` w `docker-compose.yml` (zalecane):**
-   Dodaj `init: true` w definicji serwisów `ingestor` oraz `engine`. Podman uruchomi wówczas lekki proces init (`catatonit`) jako PID 1, który niezawodnie przekazuje sygnały `SIGTERM`/`SIGINT` do procesu Pythona i sprząta procesy zombie:
+**Mitigation:**
+1. **Enable `init: true` in `docker-compose.yml` (recommended):**
+   Adding `init: true` to `ingestor` and `engine` starts `catatonit` as PID 1, reliably forwarding `SIGTERM`/`SIGINT` and reaping zombies:
    ```yaml
    services:
      ingestor:
@@ -640,31 +638,31 @@ Proces Pythona uruchomiony bezpośrednio jako **PID 1** wewnątrz kontenera podl
        init: true
        # ...
    ```
-2. **Obsługa sygnałów w pętli `asyncio`:**
-   Usługi `ingestor.py` i `engine.py` rejestrują handlery `loop.add_signal_handler(sig, _handle_shutdown, sig)` dla `SIGINT` i `SIGTERM`. Jeśli zamykanie gniazda WebSocket w `feed.disconnect()` blokuje się po stronie zdalnego serwera, upewnij się, że operacja `ws.close()` jest wykonywana z krótkim limitem czasu (np. `asyncio.wait_for(..., timeout=2.0)`) lub użyj `podman stop -t 15 crypto-arb-bot_ingestor_1`, aby dać pętli zdarzeń więcej czasu na czyste zamknięcie.
+2. **Signal handling in `asyncio`:**
+   `ingestor.py` and `engine.py` register `loop.add_signal_handler` for `SIGINT` and `SIGTERM`. Ensure `ws.close()` completes with a short timeout or pass `podman stop -t 15 crypto-arb-bot_ingestor_1` to allow extra shutdown time.
 
-### 6.3. Problem z uprawnieniami wolumenu `data/` w rootless Podmanie
+### 6.3. `data/` Volume Permission Errors in Rootless Podman
 
-**Objaw:** Kontener `crypto-arb-bot_engine_1` przerywa pracę z błędem `PermissionError`, `sqlite3.OperationalError: attempt to write a readonly database` lub `unable to open database file` przy próbie zapisu do `/app/data/trades.db` (albo plików `trades.db-wal` / `trades.db-shm`).
+**Symptom:** `crypto-arb-bot_engine_1` exits with `PermissionError`, `sqlite3.OperationalError: attempt to write a readonly database`, or `unable to open database file` when accessing `/app/data/trades.db` (or `trades.db-wal` / `trades.db-shm`).
 
-**Przyczyna:**
-Kontener `engine` uruchamia się jako nieuprzywilejowany użytkownik `appuser` (`UID 10001`, `GID 10001`) z mapowaniem `userns_mode: "keep-id:uid=10001,gid=10001"`. Jeśli katalog `./data` lub istniejący plik `data/trades.db` na hoście należy do innego UID w przestrzeni nazw użytkownika rootless Podmana (np. utworzony wcześniej z innym mapowaniem lub przez innego użytkownika), proces wewnątrz kontenera nie ma praw zapisu.
+**Cause:**
+`engine` runs as unprivileged `appuser` (`UID 10001`, `GID 10001`) with `userns_mode: "keep-id:uid=10001,gid=10001"`. If `./data` or an existing `data/trades.db` on the host is owned by a different UID inside the rootless Podman user namespace, the container process lacks write permissions.
 
-**Rozwiązanie:**
-Nadaj właściwe uprawnienia wewnątrz przestrzeni nazw użytkownika Podmana za pomocą `podman unshare` (nie używaj zwykłego `sudo chown`, które zmienia właściciela w głównej przestrzeni nazw hosta zamiast w mapowaniu rootless):
+**Resolution:**
+Fix ownership inside Podman's user namespace using `podman unshare` (do not use `sudo chown`, which modifies host UIDs rather than the rootless mapping):
 
 ```bash
 podman unshare chown -R 10001:10001 data
 ```
 
-Dodatkowo upewnij się, że w `docker-compose.yml` montowanie wolumenu zachowuje flagę SELinux `:Z`:
+Also verify `docker-compose.yml` mounts the volume with the SELinux `:Z` label:
 
 ```yaml
 volumes:
   - ./data:/app/data:Z
 ```
 
-Po korekcie uprawnień zrestartuj silnik:
+Then restart the engine:
 
 ```bash
 podman restart crypto-arb-bot_engine_1
@@ -672,58 +670,58 @@ podman restart crypto-arb-bot_engine_1
 
 ---
 
-## 7. Narzędzia deweloperskie i testy
+## 7. Developer Tools & Testing
 
-Zależności projektu zarządzane są wyłącznie przez **`uv`** (`uv sync`, `uv add`).
+Project dependencies are managed exclusively with **`uv`** (`uv sync`, `uv add`).
 
-### 7.1. Uruchamianie zestawu testów jednostkowych i integracyjnych
+### 7.1. Running the Unit & Integration Test Suite
 
 ```bash
 uv run pytest -v
 ```
 
-Zestaw testów (75 testów) weryfikuje:
-- kontrakty modeli i portów (`tests/test_core_contracts.py`),
-- logikę ingestora, konektorów WebSocket i bootstrapu Redisa (`tests/test_phase2a_ingestor.py`),
-- integrację silnika, `MarketState`, `RiskManager` i `SqliteRepository` (`tests/test_phase2b_engine.py`),
-- dwukierunkowy arbitraż i asymetryczne prowizje (`tests/test_bidirectional_arbitrage.py`),
-- symulację opóźnień, głębokości L2, poślizgu, częściowych wykonań i rebalansingu (`tests/test_realistic_simulation.py`),
-- reguły giełdowe, blokadę zawieszonych portfeli, circuit breaker zdrowia feedu, spójność L2 i konsumpcję płynności (`tests/test_realistic_market.py`),
-- kompatybilność rozszerzonej listy par i precyzję sub-centową (`tests/test_subcent_and_pairs.py`),
-- raportowanie zysków na żądanie i pełny reset programu (`tests/test_admin_and_reset.py`),
-- arytmetykę `Decimal` z precyzją ≥ 8 miejsc po przecinku (`tests/test_math.py`),
-- progi ryzyka, świeżość kwotowań i rate limiter (`tests/test_risk.py`),
-- wirtualną egzekucję i rozliczanie prowizji w `PaperExecutor` (`tests/test_paper_executor.py`),
-- statyczny audyt standardów kodu (`tests/test_code_standards.py`).
+The test suite verifies:
+- core model and port contracts (`tests/test_core_contracts.py`),
+- ingestor, WebSocket connectors, and Redis bootstrap (`tests/test_phase2a_ingestor.py`),
+- engine integration, `MarketState`, `RiskManager`, and `SqliteRepository` (`tests/test_phase2b_engine.py`),
+- bidirectional arbitrage and asymmetric fees (`tests/test_bidirectional_arbitrage.py`),
+- latency, L2 depth, slippage, partial fills, and rebalancing (`tests/test_realistic_simulation.py`),
+- exchange rules, suspended wallet blocking, feed health circuit breakers, L2 consistency, and liquidity consumption (`tests/test_realistic_market.py`),
+- extended pair coverage and sub-cent precision (`tests/test_subcent_and_pairs.py`),
+- on-demand profit reporting, pair inspection, and full reset (`tests/test_admin_and_reset.py`),
+- `Decimal` arithmetic precision >= 8 decimal places (`tests/test_math.py`),
+- risk thresholds, quote freshness, and rate limiting (`tests/test_risk.py`),
+- virtual execution and fee accounting in `PaperExecutor` (`tests/test_paper_executor.py`),
+- static code standards audit (`tests/test_code_standards.py`).
 
-### 7.2. Weryfikacja braku zmiennych i wywołań `float`
+### 7.2. Verifying Absence of `float` Calls and Literals
 
-Szybka weryfikacja z poziomu powłoki (brak wyniku oznacza brak naruszeń):
+Quick shell check (empty output means zero violations):
 
 ```bash
 grep -rn "float(" src/arb_bot/core/
 ```
 
-Pełny audyt statyczny (wykrywający zarówno wywołania `float(...)`, jak i literały zmiennoprzecinkowe typu `0.05` oraz niedozwolone importy standardowego modułu `logging` zamiast `loguru`):
+Full static audit (detecting `float(...)` calls, floating-point literals like `0.05`, and forbidden `logging` imports):
 
 ```bash
 uv run pytest tests/test_code_standards.py -v
 ```
 
-### 7.3. Przebudowa obrazów kontenerowych po zmianach w kodzie
+### 7.3. Rebuilding Container Images After Code Changes
 
-Po każdej modyfikacji kodu w `src/arb_bot/` lub zależności w `pyproject.toml` / `uv.lock` przebuduj obrazy i odtwórz kontenery:
+After modifying code in `src/arb_bot/` or dependencies in `pyproject.toml` / `uv.lock`, rebuild images and recreate containers:
 
 ```bash
-# Przebudowa obrazów na podstawie Containerfile
+# Rebuild images from Containerfile
 podman-compose build
 
-# Zatrzymanie starych kontenerów i uruchomienie stosu z nowymi obrazami
+# Stop old containers and start the stack with rebuilt images
 podman-compose --in-pod false down
 podman-compose --in-pod false up -d
 ```
 
-W razie potrzeby wymuszenia czystej przebudowy bez warstwy cache:
+To force a clean rebuild without layer cache:
 
 ```bash
 podman-compose build --no-cache

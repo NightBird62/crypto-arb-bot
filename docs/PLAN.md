@@ -1,29 +1,34 @@
-# Plan wdrożenia (v0.1)
+# Implementation Plan (v0.1)
 
-## Faza 1: Fundament i kontrakty (Architect / Infra)
-- [x] Utworzyć strukturę katalogów src/arb_bot/{core,adapters,services} oraz config/, data/, tests/.
-- [x] Utworzyć pyproject.toml, Containerfile (Dockerfile), docker-compose.yml, config/config.yaml.
-- [x] Zaimplementować i zamrozić core/models.py oraz core/interfaces.py.
-- [x] Zweryfikować budowanie środowiska (uv sync).
+## Phase 1: Foundation and Contracts (Architect / Infra)
+- [x] Create directory layout `src/arb_bot/{core,adapters,services}` as well as `config/`, `data/`, and `tests/`.
+- [x] Create `pyproject.toml`, `Containerfile`, `docker-compose.yml`, and `config/config.yaml`.
+- [x] Implement and freeze `core/models.py` and `core/interfaces.py`.
+- [x] Verify environment build (`uv sync`).
 
-## Faza 2A: Ingestor i Szyna Zdarzeń (Backend / Network Engineer)
-- [x] Zaimplementować adapter szyny zdarzeń `RedisBus` (`src/arb_bot/adapters/bus/redis_bus.py`) na bazie `redis.asyncio` i Redis Streams (`market:quotes`, `maxlen=10000`, `approximate=True`).
-- [x] Zaimplementować konektor WebSocket `BinanceFeed` (`src/arb_bot/adapters/exchanges/binance.py`) dla `@bookTicker` z mapowaniem symboli, konwersją do `Decimal` i exponential backoff.
-- [x] Zaimplementować konektor WebSocket `BybitFeed` (`src/arb_bot/adapters/exchanges/bybit.py`) dla `orderbook.1` z cyklicznym ping/pong co 20s, konwersją do `Decimal` i exponential backoff.
-- [x] Zaimplementować usługę `Ingestor` (`src/arb_bot/services/ingestor.py`) z `asyncio.TaskGroup`, obsługą `SIGINT`/`SIGTERM` oraz logowaniem przez `loguru`.
+## Phase 2A: Ingestor and Event Bus (Backend / Network Engineer)
+- [x] Implement event bus adapter `RedisBus` (`src/arb_bot/adapters/bus/redis_bus.py`) backed by `redis.asyncio` and Redis Streams (`market:quotes`, `maxlen=10000`, `approximate=True`).
+- [x] Implement WebSocket connector `BinanceFeed` (`src/arb_bot/adapters/exchanges/binance.py`) for `@bookTicker` with symbol mapping, `Decimal` conversion, and exponential backoff.
+- [x] Implement WebSocket connector `BybitFeed` (`src/arb_bot/adapters/exchanges/bybit.py`) for `orderbook.1` with periodic 20s ping/pong, `Decimal` conversion, and exponential backoff.
+- [x] Implement `Ingestor` service (`src/arb_bot/services/ingestor.py`) using `asyncio.TaskGroup`, `SIGINT`/`SIGTERM` handling, and `loguru` logging.
 
-## Faza 2B: Silnik Arbitrażowy, Ryzyko i Paper Trading (Quant / Core Systems Engineer)
-- [x] Zaimplementować stan rynku `MarketState` (`src/arb_bot/core/market_state.py`) ze strukturą `symbol -> exchange -> Quote` oraz weryfikacją świeżości kwotowań (`is_quote_fresh`).
-- [x] Zaimplementować strategię `ArbitrageStrategy` (`src/arb_bot/core/strategy.py`) obliczającą spread brutto i netto dla relacji `Binance <-> Bybit` wyłącznie na `decimal.Decimal`.
-- [x] Zaimplementować menedżer ryzyka `RiskManager` (`src/arb_bot/core/risk.py`) z kontrolą progu spreadu, wielkości pozycji (`trade_size_usdt`) i rate limiterem w przesuwnym oknie czasowym.
-- [x] Zaimplementować asynchroniczne repozytorium `SqliteRepository` (`src/arb_bot/adapters/storage/sqlite_repo.py`) na bazie `aiosqlite` przechowujące wartości `Decimal` jako `TEXT`.
-- [x] Zaimplementować symulator `PaperExecutor` (`src/arb_bot/adapters/execution/paper_executor.py`) w trybie Shadow Mode ze śledzeniem wirtualnego salda i rozliczaniem opłat taker.
-- [x] Zaimplementować główną usługę `Engine` (`src/arb_bot/services/engine.py`) łączącą subskrypcję `RedisBus`, potok decyzyjny, zapis do SQLite, logowanie `loguru` oraz graceful shutdown (`SIGINT`/`SIGTERM`).
+## Phase 2B: Arbitrage Engine, Risk, and Paper Trading (Quant / Core Systems Engineer)
+- [x] Implement market state `MarketState` (`src/arb_bot/core/market_state.py`) with `symbol -> exchange -> Quote` structure and quote freshness verification (`is_quote_fresh`).
+- [x] Implement strategy `ArbitrageStrategy` (`src/arb_bot/core/strategy.py`) computing gross and net spreads for `Binance <-> Bybit` strictly using `decimal.Decimal`.
+- [x] Implement risk manager `RiskManager` (`src/arb_bot/core/risk.py`) enforcing spread thresholds, position sizing (`trade_size_usdt`), and sliding-window rate limiting.
+- [x] Implement async repository `SqliteRepository` (`src/arb_bot/adapters/storage/sqlite_repo.py`) backed by `aiosqlite`, storing `Decimal` values as `TEXT`.
+- [x] Implement simulator `PaperExecutor` (`src/arb_bot/adapters/execution/paper_executor.py`) in Shadow Mode with virtual wallet tracking and taker fee settlement.
+- [x] Implement main service `Engine` (`src/arb_bot/services/engine.py`) wiring `RedisBus` subscriptions, decision pipeline, SQLite persistence, `loguru` logging, and graceful shutdown (`SIGINT`/`SIGTERM`).
 
-## Faza 3: Testy QA, Audyt Bezpieczeństwa i Weryfikacja Rootless Podmana (QA & Security Engineer)
-- [x] Zaimplementować testy matematyki i precyzji `Decimal` (`tests/test_math.py`) weryfikujące spread brutto/netto, dokładność >= 8 miejsc po przecinku oraz brak typu `float` w wynikach strategii.
-- [x] Zaimplementować testy ryzyka i filtracji rynku (`tests/test_risk.py`) obejmujące świeżość kwotowań (`2500 ms` vs `150 ms` przy progu `2000 ms`), rate limiter (`11.` transakcja blokowana przy limicie `10/min`) oraz próg minimalnego spreadu (`0.04%` odrzucane przy progu `0.05%`).
-- [x] Zaimplementować testy symulacji portfela (`tests/test_paper_executor.py`) weryfikujące wirtualną egzekucję oraz dokładność aktualizacji salda USDT po uwzględnieniu prowizji Taker po obu stronach.
-- [x] Zaimplementować audyt statyczny standardów kodu (`tests/test_code_standards.py`) sprawdzający brak wywołań `float(` oraz literałów zmiennoprzecinkowych w `src/arb_bot/core/`.
-- [x] Uruchomić pełny zestaw testów `uv run pytest -v` (31/31 testów zaliczonych).
-- [x] Zweryfikować i utwardzić `Containerfile` oraz `docker-compose.yml` pod kątem rootless Podmana (`USER 10001:10001`, `userns_mode: keep-id:uid=10001,gid=10001`, `cap_drop: ALL`, `no-new-privileges:true`, relatywne wolumeny w katalogu użytkownika z `:Z`).
+## Phase 3: QA Tests, Security Audit, and Rootless Podman Verification (QA & Security Engineer)
+- [x] Implement math and `Decimal` precision tests (`tests/test_math.py`) verifying gross/net spreads, precision >= 8 decimal places, and absence of `float` in strategy outputs.
+- [x] Implement risk and market-filter tests (`tests/test_risk.py`) covering quote freshness (`2500 ms` vs `150 ms` against `2000 ms` threshold), rate limiter (11th trade blocked at `10/min` limit), and minimum spread threshold (`0.04%` rejected at `0.05%` threshold).
+- [x] Implement portfolio simulation tests (`tests/test_paper_executor.py`) verifying virtual execution and exact USDT balance updates after two-sided taker fees.
+- [x] Implement static code standards audit (`tests/test_code_standards.py`) checking for zero `float(` calls and zero floating-point literals in `src/arb_bot/core/`.
+- [x] Run full test suite `uv run pytest -v` (171/171 tests passing).
+- [x] Verify and harden `Containerfile` and `docker-compose.yml` for rootless Podman (`USER 10001:10001`, `userns_mode: keep-id:uid=10001,gid=10001`, `cap_drop: ALL`, `no-new-privileges:true`, relative user-owned volumes with `:Z`).
+
+## Phase 4: Realism Upgrades & Audit Hardening
+- [x] Implement L2 order book depth simulation, hybrid/live `RestLatencyProber` + `HybridLatencyModel`, non-blocking `ExecutionScheduler`, delayed one-leg unwinds, `SimulatedRestOrderClient`, and `PortfolioLedger` MTM snapshots.
+- [x] Enforce strict hexagonal boundary purity (`core/` free of `time`, `loguru`, `float`, and `getattr`/`inspect`), typed `ExecutionStatus` / `DomainError` variants, and global `mypy --strict`.
+- [x] Harden timestamp normalization (single exchange-clock correction across WS feeds and `MarketState`), graceful shutdown in-flight persistence draining, bounded idle loop wakeups, `SqliteRepository` concurrency lock + `RepositoryError` + incremental `ProfitSummary` cache, and `PaperExecutor`/`PortfolioLedger` edge-case fixes.
