@@ -799,6 +799,7 @@ async def test_sighup_reloads_config_and_blocks_suspended_pairs_without_db_spam(
         async def subscribe_quotes(self, start_id: str = "$"):  # type: ignore[override]
             # Enable strict transfer checks on disk and trigger SIGHUP before RUNE quotes arrive
             cfg["risk"]["enforce_wallet_transfer_checks"] = True
+            cfg["simulation"]["require_open_transfers"] = True
             cfg_file.write_text(yaml.safe_dump(cfg), encoding="utf-8")
             os.kill(os.getpid(), sig_mod.SIGHUP)
             await asyncio.sleep(0.05)
@@ -832,6 +833,7 @@ async def test_sighup_reloads_config_and_blocks_suspended_pairs_without_db_spam(
     class SigTermReloadBus(ReloadBus):
         async def subscribe_quotes(self, start_id: str = "$"):  # type: ignore[override]
             cfg["risk"]["enforce_wallet_transfer_checks"] = True
+            cfg["simulation"]["require_open_transfers"] = True
             cfg_file.write_text(yaml.safe_dump(cfg), encoding="utf-8")
             os.kill(os.getpid(), sig_mod.SIGHUP)
             await asyncio.sleep(0.05)

@@ -36,13 +36,13 @@ pairs:
   - "PEPE/USDT"
 
 risk:
-  min_spread_pct: "0.06"
-  min_profit_threshold_usdt: "0.005"
-  slippage_buffer_bps: "2"
-  inventory_skew_max_bps: "8"
+  min_spread_pct: "0.02"
+  min_profit_threshold_usdt: "0.002"
+  slippage_buffer_bps: "1"
+  inventory_skew_max_bps: "3"
   max_quote_age_ms: 2000
-  max_quote_skew_ms: 600
-  min_depth_multiplier: "1.5"
+  max_quote_skew_ms: 1500
+  min_depth_multiplier: "1.1"
   max_trades_per_min: 10
   default_trade_size_usdt: "25.0"
   pair_cooldown_ms: 5000
@@ -53,7 +53,7 @@ risk:
 paper:
   initial_usdt_balance: "1000.0"
   initial_crypto_balance: "0"
-  initial_crypto_value_usdt: "250.0"
+  initial_crypto_value_usdt: "3500.0"
   auto_rebalance: true
   rebalance_delay_ms: 300000
   rebalance_fee_pct: "0.001"
@@ -67,7 +67,7 @@ simulation:
   load_processing_scale_ms: "2.0"
   use_l2_orderbook: true
   binance_realtime_bbo_overlay: true
-  top_of_book_liquidity_ratio: "0.50"
+  top_of_book_liquidity_ratio: "0.75"
   min_top_of_book_liquidity_ratio: "0.10"
   queue_haircut_rate_scale: "0.02"
   unwind_one_leg: true

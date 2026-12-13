@@ -63,6 +63,8 @@ class BybitFeed(BaseWebSocketFeed):
         self._l2_books: dict[str, dict[str, dict[Decimal, Decimal]]] = {}
         self._has_snapshot: set[str] = set()
         self._last_seq_u: dict[str, int] = {}
+        self._resyncing_symbols: set[str] = set()
+        self._resync_tasks: set[asyncio.Task[None]] = set()
 
     def _build_connect_url(self) -> str:
         return self._ws_url
@@ -72,6 +74,10 @@ class BybitFeed(BaseWebSocketFeed):
         self._l2_books.clear()
         self._has_snapshot.clear()
         self._last_seq_u.clear()
+        self._resyncing_symbols.clear()
+        for task in list(self._resync_tasks):
+            task.cancel()
+        self._resync_tasks.clear()
 
     def _invalidate_symbol_book(self, raw_symbol: str, symbol: str) -> None:
         """Purge cached L2 and BBO state for a single desynchronized symbol."""
@@ -84,6 +90,41 @@ class BybitFeed(BaseWebSocketFeed):
         self._last_seq_u.pop(raw_symbol, None)
         self._last_orderbooks.pop(symbol, None)
         self._last_quotes.pop(symbol, None)
+
+    async def _resync_symbol_topic(self, raw_symbol: str, symbol: str) -> None:
+        """Attempt per-symbol unsubscribe + subscribe resync before falling back to full reconnect."""
+        ws = self._ws
+        if ws is None:
+            self._resyncing_symbols.discard(raw_symbol)
+            self._mark_unhealthy(f"resync_no_ws({symbol})")
+            return
+        topic = f"{self._topic_type}.{raw_symbol}"
+        try:
+            await ws.send(json.dumps({"op": "unsubscribe", "args": [topic]}))
+            await ws.send(json.dumps({"op": "subscribe", "args": [topic]}))
+            logger.info("Triggered per-symbol Bybit resync | symbol={} | topic={}", symbol, topic)
+        except Exception as exc:
+            self._resyncing_symbols.discard(raw_symbol)
+            reason = f"resync_failed({symbol})"
+            logger.warning("Bybit per-symbol resync failed ({}); marking unhealthy: {}", reason, exc)
+            self._mark_unhealthy(reason)
+
+    def _schedule_symbol_resync(self, raw_symbol: str, symbol: str) -> bool:
+        """Schedule a per-symbol resync if a live WS and event loop exist and none is pending."""
+        if self._ws is None or raw_symbol in self._resyncing_symbols:
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        self._resyncing_symbols.add(raw_symbol)
+        task = loop.create_task(
+            self._resync_symbol_topic(raw_symbol, symbol),
+            name=f"bybit-resync-{raw_symbol}",
+        )
+        self._resync_tasks.add(task)
+        task.add_done_callback(self._resync_tasks.discard)
+        return True
 
     async def _on_connected(self, ws: ClientConnection) -> None:
         for idx in range(0, len(self._topics), 10):
@@ -245,11 +286,17 @@ class BybitFeed(BaseWebSocketFeed):
                 return False, None
             if seq_u > prev_u + 1:
                 reason = f"sequence_gap({symbol}:{prev_u}->{seq_u})"
+                self._invalidate_symbol_book(raw_symbol, symbol)
+                if self._schedule_symbol_resync(raw_symbol, symbol):
+                    logger.warning(
+                        "Bybit orderbook sequence gap detected ({}); invalidating book and resyncing symbol",
+                        reason,
+                    )
+                    return False, None
                 logger.warning(
                     "Bybit orderbook sequence gap detected ({}); invalidating book and reconnecting",
                     reason,
                 )
-                self._invalidate_symbol_book(raw_symbol, symbol)
                 self._mark_unhealthy(reason)
                 return False, reason
 
@@ -278,6 +325,7 @@ class BybitFeed(BaseWebSocketFeed):
                 return ParsedWsMessage()
             self._l2_books[raw_symbol] = l2_book
             self._has_snapshot.add(raw_symbol)
+            self._resyncing_symbols.discard(raw_symbol)
             if seq_u is not None:
                 self._last_seq_u[raw_symbol] = seq_u
             else:
@@ -363,6 +411,7 @@ class BybitFeed(BaseWebSocketFeed):
                     return ParsedWsMessage()
                 state.clear()
                 self._has_snapshot.add(raw_symbol)
+                self._resyncing_symbols.discard(raw_symbol)
                 if seq_u is not None:
                     self._last_seq_u[raw_symbol] = seq_u
                 else:

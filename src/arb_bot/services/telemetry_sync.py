@@ -98,6 +98,9 @@ class TelemetrySyncService:
         self._rules_registry = rules_registry
         self._telemetry_sync_interval_ms = telemetry_sync_interval_ms
         self._last_sync_ms = 0
+        self._last_logged_rules_count: int | None = None
+        self._last_logged_wallet_count: int | None = None
+        self._last_logged_suspended: tuple[str, ...] | None = None
 
     def update_interval(self, interval_ms: int) -> None:
         """Update sync interval during live configuration reload."""
@@ -106,6 +109,9 @@ class TelemetrySyncService:
     def reset(self) -> None:
         """Reset last-sync timestamp so next sync executes immediately."""
         self._last_sync_ms = 0
+        self._last_logged_rules_count = None
+        self._last_logged_wallet_count = None
+        self._last_logged_suspended = None
 
     async def sync(self, now_ms: int, *, force: bool = False) -> None:
         """Pull latest telemetry, symbol rules, and wallet rules from the bus if due."""
@@ -136,10 +142,35 @@ class TelemetrySyncService:
                 for rule in await self._bus.fetch_exchange_rules():
                     self._rules_registry.update_symbol_rules(rule)
             except _SYNC_ERRORS as exc:
-                logger.debug("Bus exchange rules sync skipped: {}", exc)
+                logger.warning("Bus exchange rules sync skipped: {}", exc)
 
             try:
                 for wallet_rule in await self._bus.fetch_wallet_statuses():
                     self._rules_registry.update_wallet_rules(wallet_rule)
             except _SYNC_ERRORS as exc:
-                logger.debug("Bus wallet status sync skipped: {}", exc)
+                logger.warning("Bus wallet status sync skipped: {}", exc)
+
+            rules_count = len(self._rules_registry.list_symbol_rules())
+            wallet_rules = self._rules_registry.list_wallet_rules()
+            wallet_count = len(wallet_rules)
+            suspended = tuple(
+                sorted(
+                    f"{w.exchange}:{w.asset}(dep={w.deposit_enabled},wd={w.withdraw_enabled})"
+                    for w in wallet_rules
+                    if not w.deposit_enabled or not w.withdraw_enabled
+                )
+            )
+            if (rules_count > 0 or wallet_count > 0) and (
+                rules_count != self._last_logged_rules_count
+                or wallet_count != self._last_logged_wallet_count
+                or suspended != self._last_logged_suspended
+            ):
+                self._last_logged_rules_count = rules_count
+                self._last_logged_wallet_count = wallet_count
+                self._last_logged_suspended = suspended
+                logger.info(
+                    "Synced exchange metadata from bus | symbol_rules={} | wallet_statuses={} | suspended={}",
+                    rules_count,
+                    wallet_count,
+                    list(suspended),
+                )

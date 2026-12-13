@@ -259,9 +259,18 @@ class PortfolioLedger:
             self._rules_registry = rules_registry
 
     @property
+    def initial_crypto_value_usdt(self) -> Decimal | None:
+        """Configured USDT-equivalent target per pair for lazy base-asset seeding."""
+        return self._initial_crypto_value_usdt
+
+    @property
     def pending_transfers_count(self) -> int:
         """Number of simulated inter-exchange transfers currently in transit."""
         return len(self._pending_transfers)
+
+    def has_asset(self, exchange: ExchangeId | str, asset: str) -> bool:
+        """Return True if `asset` has been initialized in `exchange`'s wallet."""
+        return asset.upper() in self._balances.get(ExchangeId.parse(exchange), {})
 
     def get_balance(self, exchange: ExchangeId | str, asset: str) -> Decimal:
         """Return current virtual balance for `(exchange, asset)`."""

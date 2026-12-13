@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from loguru import logger
 
@@ -23,7 +23,7 @@ from arb_bot.adapters.storage.sqlite_repo import SqliteRepository
 from arb_bot.clock import now_ms as clock_now_ms
 from arb_bot.core.config import AppConfig, SimulationConfig
 from arb_bot.core.cooldown import TradeCooldownTracker
-from arb_bot.core.errors import DomainError, ExecutionErrorCode
+from arb_bot.core.errors import DomainError, ExecutionErrorCode, TransferBlockCode
 from arb_bot.core.exchange_rules import (
     ExchangeRulesRegistry,
     parse_wallet_overrides_mapping,
@@ -178,6 +178,11 @@ _STATUS_LOG_META: dict[ExecutionStatus, tuple[str, str]] = {
 }
 
 
+@runtime_checkable
+class _SupportsQuoteSeeding(Protocol):
+    def seed_pair_from_quote(self, quote: Quote) -> bool: ...
+
+
 @dataclass(frozen=True, slots=True)
 class QuoteProcessingContext:
     """Bundled domain ports, state, and policies required to evaluate an incoming quote."""
@@ -195,6 +200,12 @@ class QuoteProcessingContext:
     require_open_transfers: bool = False
     require_known_wallets: bool = False
     require_live_feed_health: bool = False
+    rejection_counts: dict[str, int] | None = None
+
+
+def _record_engine_rejection(ctx: QuoteProcessingContext, reason: str) -> None:
+    if ctx.rejection_counts is not None:
+        ctx.rejection_counts[reason] = ctx.rejection_counts.get(reason, 0) + 1
 
 
 def _consume_execution_liquidity(
@@ -348,10 +359,13 @@ async def process_quote(
 
     ts_ms = now_ms if now_ms is not None else clock_now_ms()
     ctx.market_state.update_quote(quote)
+    if isinstance(ctx.executor, _SupportsQuoteSeeding):
+        ctx.executor.seed_pair_from_quote(quote)
     if orderbook is not None:
         ctx.market_state.update_orderbook(orderbook, received_at_ms=ts_ms)
 
     if ctx.scheduler is not None and ctx.scheduler.has_pending_for_pair(quote.symbol):
+        _record_engine_rejection(ctx, "scheduler_pending")
         return None
 
     # Hot-path allocation guard: skip wallet snapshot copy unless a positive spread exists
@@ -373,6 +387,7 @@ async def process_quote(
         return None
 
     if ctx.cooldown_tracker is not None and ctx.cooldown_tracker.is_in_cooldown(trade_signal, ts_ms):
+        _record_engine_rejection(ctx, "cooldown")
         return None
 
     feeds_ok, feed_reason = _check_route_feeds_ready(
@@ -383,6 +398,7 @@ async def process_quote(
         now_ms=ts_ms,
     )
     if not feeds_ok:
+        _record_engine_rejection(ctx, "feed_unhealthy")
         if ctx.cooldown_tracker is not None:
             ctx.cooldown_tracker.record_failure(trade_signal, ts_ms)
         logger.warning(
@@ -405,10 +421,17 @@ async def process_quote(
             require_known_wallets=ctx.require_known_wallets,
         )
         if not xfer_check.allowed:
+            block_reason = (
+                "WALLET_NOT_SYNCED"
+                if xfer_check.block_code is TransferBlockCode.WALLET_NOT_SYNCED
+                else "WALLET_SUSPENDED"
+            )
+            _record_engine_rejection(ctx, block_reason)
             if ctx.cooldown_tracker is not None:
                 ctx.cooldown_tracker.record_failure(trade_signal, ts_ms)
             logger.warning(
-                "TradeSignal blocked (wallet transfers suspended) | pair={} | route={}->{} | reason={}",
+                "TradeSignal blocked ({}) | pair={} | route={}->{} | reason={}",
+                block_reason,
                 trade_signal.pair,
                 trade_signal.buy_exchange,
                 trade_signal.sell_exchange,
@@ -440,12 +463,15 @@ async def process_quote(
         effective_min_spread_pct=eff_min_spread,
     )
     if not risk_check.allowed:
+        code_val = risk_check.code.value if risk_check.code is not None else "unknown"
+        _record_engine_rejection(ctx, f"risk_{code_val}")
         logger.warning("Signal rejected ({}) | {}", risk_check.code, risk_check.reason)
         return None
 
     if ctx.scheduler is not None:
         pending = ctx.scheduler.submit(trade_signal, ts_ms, market_state=ctx.market_state)
         if pending is None:
+            _record_engine_rejection(ctx, "scheduler_queue_full")
             logger.warning(
                 "TradeSignal skipped (execution scheduler queue full) | pair={} | route={}->{} | pending={}",
                 trade_signal.pair,
@@ -524,6 +550,20 @@ class EngineRuntime:
         self._rest_client = rest_client
         self._rest_rate_limiter = rest_rate_limiter
 
+        enforce_checks, eff_req_open, _ = config.resolve_transfer_flags()
+        self._enforce_wallet_transfer_checks = enforce_checks
+        self._effective_require_open_transfers = eff_req_open
+        self._expect_live_wallet_metadata = (
+            simulation_enabled
+            and config.simulation.rest_metadata_sync
+            and bus.supports_live_wallet_metadata
+        )
+        self._expect_live_feed_health = (
+            simulation_enabled
+            and config.simulation.require_healthy_feeds
+            and bus.supports_live_telemetry
+        )
+
         self._market_state = MarketState()
         self._strategy = ArbitrageStrategy(
             min_spread_pct=config.risk.min_spread_pct,
@@ -538,19 +578,8 @@ class EngineRuntime:
             min_profit_threshold_usdt=config.risk.min_profit_threshold_usdt,
             slippage_buffer_bps=config.risk.slippage_buffer_bps,
             rules_registry=rules_registry,
-        )
-        enforce_checks, eff_req_open, _ = config.resolve_transfer_flags()
-        self._enforce_wallet_transfer_checks = enforce_checks
-        self._effective_require_open_transfers = eff_req_open
-        self._expect_live_wallet_metadata = (
-            simulation_enabled
-            and config.simulation.rest_metadata_sync
-            and bus.supports_live_wallet_metadata
-        )
-        self._expect_live_feed_health = (
-            simulation_enabled
-            and config.simulation.require_healthy_feeds
-            and bus.supports_live_telemetry
+            require_open_transfers=eff_req_open,
+            require_known_wallets=self._expect_live_wallet_metadata,
         )
 
         self._risk_manager = RiskManager(
@@ -589,6 +618,7 @@ class EngineRuntime:
         self._pending_config_reload = False
         self._in_flight_tasks: set[asyncio.Task[Any]] = set()
         self._stream_start_id = "$"
+        self._rejection_counts: dict[str, int] = {}
         self._quote_context = self._build_quote_context()
 
     def _build_quote_context(self) -> QuoteProcessingContext:
@@ -606,6 +636,7 @@ class EngineRuntime:
             require_open_transfers=self._effective_require_open_transfers,
             require_known_wallets=self._expect_live_wallet_metadata,
             require_live_feed_health=self._expect_live_feed_health,
+            rejection_counts=self._rejection_counts,
         )
 
     def apply_config(self, reloaded: AppConfig) -> None:
@@ -670,6 +701,8 @@ class EngineRuntime:
             inventory_skew_max_bps=risk.inventory_skew_max_bps,
             min_profit_threshold_usdt=risk.min_profit_threshold_usdt,
             slippage_buffer_bps=risk.slippage_buffer_bps,
+            require_open_transfers=self._effective_require_open_transfers,
+            require_known_wallets=self._expect_live_wallet_metadata,
         )
         if self._scheduler is not None:
             self._scheduler.update_parameters(
@@ -1157,16 +1190,41 @@ class EngineRuntime:
         if (
             self._rules_registry is None
             or not self._bus.supports_live_wallet_metadata
-            or self._all_wallets_and_rules_synced()
         ):
             return
-        for _ in range(20):
-            if self._shutdown_event.is_set():
-                break
-            await asyncio.sleep(0.5)
-            await self._telemetry_sync.sync(clock_now_ms(), force=True)
-            if self._all_wallets_and_rules_synced():
-                break
+        if not self._all_wallets_and_rules_synced():
+            for _ in range(20):
+                if self._shutdown_event.is_set():
+                    break
+                await asyncio.sleep(0.5)
+                await self._telemetry_sync.sync(clock_now_ms(), force=True)
+                if self._all_wallets_and_rules_synced():
+                    break
+        if self._all_wallets_and_rules_synced():
+            logger.info(
+                "Initial exchange metadata ready | symbol_rules={} | wallet_statuses={}",
+                len(self._rules_registry.list_symbol_rules()),
+                len(self._rules_registry.list_wallet_rules()),
+            )
+            return
+        expected_assets = {"USDT"} | {
+            p.split("/", 1)[0].strip().upper()
+            for p in self._config.pairs
+            if "/" in p
+        }
+        missing = [
+            f"{ex.value}:{asset}"
+            for ex in self._config.exchanges
+            for asset in sorted(expected_assets)
+            if self._rules_registry.get_wallet_rules(ex, asset) is None
+        ]
+        logger.warning(
+            "Initial wallet/rules sync incomplete after startup wait | symbol_rules={} | "
+            "wallet_statuses={} | missing_wallets={}",
+            len(self._rules_registry.list_symbol_rules()),
+            len(self._rules_registry.list_wallet_rules()),
+            missing[:10],
+        )
 
     async def _dispatch_quote_event(
         self,
@@ -1311,6 +1369,16 @@ class EngineRuntime:
             )
             mtm_write_task = self._track_shielded_task(self._repo.save_portfolio_snapshot(snapshot))
             await asyncio.shield(mtm_write_task)
+            combined_rejections = self._strategy.get_rejection_counts(reset=True)
+            if self._rejection_counts:
+                for k, v in self._rejection_counts.items():
+                    combined_rejections[k] = combined_rejections.get(k, 0) + v
+                self._rejection_counts.clear()
+            if combined_rejections:
+                breakdown = ", ".join(
+                    f"{k}={v}" for k, v in sorted(combined_rejections.items(), key=lambda kv: -kv[1])
+                )
+                logger.info("Pre-trade rejection telemetry (interval) | {}", breakdown)
             logger.debug(
                 "Persisted MTM portfolio snapshot | equity={} | initial={} | realized={} | "
                 "reb_fees={} | unrealized={} | unpriced={}",

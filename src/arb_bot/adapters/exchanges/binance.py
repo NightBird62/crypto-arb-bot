@@ -107,7 +107,7 @@ class BinanceFeed(BaseWebSocketFeed):
             name="binance-ws-rtt-probe",
         )
 
-    def _accept_depth_update_id(self, symbol: str, payload: dict[str, Any]) -> bool:
+    def _accept_depth_update_id(self, symbol: str, payload: dict[str, Any]) -> tuple[bool, int | None]:
         raw_seq = payload.get("lastUpdateId")
         if raw_seq is None:
             raw_seq = payload.get("u")
@@ -118,9 +118,9 @@ class BinanceFeed(BaseWebSocketFeed):
                 symbol,
                 raw_seq,
             )
-            return False
+            return False, None
         if seq_id is None:
-            return True
+            return True, None
         prev_id = self._last_depth_update_id.get(symbol)
         if prev_id is not None and seq_id <= prev_id:
             logger.debug(
@@ -129,9 +129,9 @@ class BinanceFeed(BaseWebSocketFeed):
                 seq_id,
                 prev_id,
             )
-            return False
+            return False, seq_id
         self._last_depth_update_id[symbol] = seq_id
-        return True
+        return True, seq_id
 
     def _accept_bbo_update_id(self, symbol: str, payload: dict[str, Any]) -> tuple[bool, int | None]:
         seq_id, is_malformed = self._parse_sequence_id(payload.get("u"))
@@ -169,7 +169,8 @@ class BinanceFeed(BaseWebSocketFeed):
         else:
             return ParsedWsMessage()
 
-        if not self._accept_depth_update_id(symbol, payload):
+        accepted, depth_seq_id = self._accept_depth_update_id(symbol, payload)
+        if not accepted:
             return ParsedWsMessage()
 
         bids = self._parse_decimal_levels(payload.get("bids") or [], descending=True)
@@ -178,6 +179,42 @@ class BinanceFeed(BaseWebSocketFeed):
             return ParsedWsMessage()
 
         timestamp_ms, has_server_ts = self._parse_server_timestamp_ms(payload.get("E"))
+        bbo_seq_id = self._last_bbo_update_id.get(symbol)
+        bbo_quote = self._last_quotes.get(symbol)
+        if depth_seq_id is not None and bbo_seq_id is not None and depth_seq_id < bbo_seq_id:
+            if (
+                self._enable_realtime_bbo
+                and bbo_quote is not None
+                and bbo_quote.bid_volume > ZERO
+                and bbo_quote.ask_volume > ZERO
+            ):
+                overlaid_bids = (
+                    (bbo_quote.bid_price, bbo_quote.bid_volume),
+                    *(lvl for lvl in bids if lvl[0] < bbo_quote.bid_price),
+                )
+                overlaid_asks = (
+                    (bbo_quote.ask_price, bbo_quote.ask_volume),
+                    *(lvl for lvl in asks if lvl[0] > bbo_quote.ask_price),
+                )
+                try:
+                    self._last_orderbooks[symbol] = OrderBookSnapshot(
+                        exchange=ExchangeId.BINANCE,
+                        symbol=symbol,
+                        bids=overlaid_bids,
+                        asks=overlaid_asks,
+                        timestamp_ms=max(timestamp_ms, bbo_quote.timestamp_ms),
+                    )
+                    return ParsedWsMessage(quote=bbo_quote, has_server_ts=has_server_ts)
+                except ModelValidationError:
+                    pass
+            logger.debug(
+                "Ignoring delayed Binance depth20 frame older than BBO | symbol={} | depth_id={} < bbo_id={}",
+                symbol,
+                depth_seq_id,
+                bbo_seq_id,
+            )
+            return ParsedWsMessage()
+
         try:
             snapshot = OrderBookSnapshot(
                 exchange=ExchangeId.BINANCE,

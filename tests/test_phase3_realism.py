@@ -310,6 +310,6 @@ async def test_engine_periodic_mtm_snapshot_and_sighup_fee_override_reload(
     await repo.close()
 
     assert latest_snap is not None
-    assert latest_snap.total_equity_usdt == Decimal("2000.00000000")
-    assert latest_snap.initial_equity_usdt == Decimal("2000.00000000")
+    assert latest_snap.total_equity_usdt == Decimal("5500.00000000")
+    assert latest_snap.initial_equity_usdt == Decimal("5500.00000000")
     assert latest_snap.unrealized_inventory_pnl_usdt == Decimal("0.00000000")

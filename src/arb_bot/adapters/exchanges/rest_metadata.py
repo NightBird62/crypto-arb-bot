@@ -102,6 +102,13 @@ class PublicExchangeRestClient:
     BINANCE_BOOK_TICKER_URL = "https://api.binance.com/api/v3/ticker/bookTicker"
     BYBIT_ORDERBOOK_URL = "https://api.bybit.com/v5/market/orderbook"
     BYBIT_DEPOSIT_ALLOWED_URL = "https://api.bybit.com/v5/asset/deposit/query-allowed-list"
+    _DEFAULT_HEADERS: Mapping[str, str] = {
+        "Accept": "application/json",
+        "User-Agent": (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
+    }
 
     def __init__(
         self,
@@ -136,7 +143,10 @@ class PublicExchangeRestClient:
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(timeout=self._timeout)
+            self._session = aiohttp.ClientSession(
+                timeout=self._timeout,
+                headers=dict(self._DEFAULT_HEADERS),
+            )
         return self._session
 
     async def close(self) -> None:
@@ -387,8 +397,21 @@ class PublicExchangeRestClient:
         wanted = {a.strip().upper() for a in assets}
         results: list[CoinTransferRules] = []
 
+        code = payload.get("code")
+        if code is not None and str(code) != "000000":
+            logger.warning(
+                "Unexpected Binance public wallet status response code={} message={}",
+                code,
+                payload.get("message"),
+            )
+            return results
+
         raw_data = payload.get("data", [])
         if not isinstance(raw_data, list):
+            logger.warning(
+                "Malformed Binance public wallet status payload: expected list in 'data', got {}",
+                type(raw_data).__name__,
+            )
             return results
 
         for item in raw_data:
@@ -465,16 +488,23 @@ class PublicExchangeRestClient:
             )
 
         networks: list[CoinNetworkInfo] = []
+        any_wd_field = False
         for item in cfg_list:
             if not isinstance(item, dict):
                 continue
             try:
                 dep_ok = str(item.get("depositSwitch", "0")) == "1"
+                raw_wd = item.get("withdrawSwitch")
+                if raw_wd is not None:
+                    any_wd_field = True
+                    wd_ok = str(raw_wd) == "1"
+                else:
+                    wd_ok = dep_ok
                 networks.append(
                     CoinNetworkInfo(
                         network=str(item.get("chain", "")),
                         deposit_enabled=dep_ok,
-                        withdraw_enabled=dep_ok,
+                        withdraw_enabled=wd_ok,
                         withdraw_fee=ZERO,
                         min_withdraw=ZERO,
                         min_confirm=int(item.get("blockConfirmNumber", 1) or 1),
@@ -484,13 +514,14 @@ class PublicExchangeRestClient:
                 logger.debug("Skipping malformed Bybit network entry for {}: {}", asset, exc)
 
         any_dep_open = any(n.deposit_enabled for n in networks)
+        any_wd_open = any(n.withdraw_enabled for n in networks)
         return CoinTransferRules(
             exchange=ExchangeId.BYBIT,
             asset=asset.strip().upper(),
             deposit_enabled=any_dep_open,
-            withdraw_enabled=any_dep_open,
+            withdraw_enabled=any_wd_open,
             networks=tuple(networks),
-            withdraw_status_known=False,
+            withdraw_status_known=any_wd_field,
             updated_at_ms=updated_at_ms,
         )
 
@@ -595,31 +626,69 @@ class PublicExchangeRestClient:
         if ExchangeId.BINANCE in ex_set:
             try:
                 payload, _ = await self._get_json_timed(self.BINANCE_WALLET_STATUS_URL)
-                statuses.extend(
-                    self.parse_binance_wallet_list(payload, assets, updated_at_ms=now_ms)
+                binance_wallets = self.parse_binance_wallet_list(
+                    payload, assets, updated_at_ms=now_ms
                 )
+                if not binance_wallets and assets:
+                    logger.warning(
+                        "Binance public wallet status returned 0 matching assets (expected {})",
+                        len(assets),
+                    )
+                statuses.extend(binance_wallets)
             except _HTTP_ERRORS as exc:
                 logger.warning("Failed to fetch Binance public wallet status: {}", exc)
 
         if ExchangeId.BYBIT in ex_set:
             async def _fetch_bybit_coin(coin: str) -> CoinTransferRules | None:
                 try:
-                    async with self._request_semaphore:
-                        payload, _ = await self._get_json_timed(
-                            self.BYBIT_DEPOSIT_ALLOWED_URL,
-                            params={"coin": coin},
-                        )
+                    merged_cfg: list[dict[str, Any]] = []
+                    cursor: str | None = None
+                    last_payload: dict[str, Any] | None = None
+                    for _page in range(5):
+                        req_params: dict[str, str | int] = {"coin": coin, "limit": 35}
+                        if cursor:
+                            req_params["cursor"] = cursor
+                        async with self._request_semaphore:
+                            payload, _ = await self._get_json_timed(
+                                self.BYBIT_DEPOSIT_ALLOWED_URL,
+                                params=req_params,
+                            )
+                        last_payload = payload
+                        res_obj = payload.get("result")
+                        if not isinstance(res_obj, dict):
+                            break
+                        page_list = res_obj.get("configList")
+                        if isinstance(page_list, list):
+                            merged_cfg.extend(
+                                item for item in page_list if isinstance(item, dict)
+                            )
+                        next_cursor = res_obj.get("nextPageCursor")
+                        if not isinstance(next_cursor, str) or not next_cursor or not page_list:
+                            break
+                        cursor = next_cursor
+                    if last_payload is None:
+                        return None
+                    combined_payload: dict[str, Any] = {
+                        "retCode": last_payload.get("retCode"),
+                        "result": {"configList": merged_cfg},
+                    }
                     return self.parse_bybit_deposit_allowed(
-                        payload,
+                        combined_payload,
                         coin,
                         updated_at_ms=now_ms,
                     )
                 except _HTTP_ERRORS as exc:
-                    logger.debug("Failed to fetch Bybit deposit status for {}: {}", coin, exc)
+                    logger.warning("Failed to fetch Bybit deposit status for {}: {}", coin, exc)
                     return None
 
             bybit_coins = await asyncio.gather(*(_fetch_bybit_coin(c) for c in assets))
-            statuses.extend(item for item in bybit_coins if item is not None)
+            bybit_wallets = [item for item in bybit_coins if item is not None]
+            if not bybit_wallets and assets:
+                logger.warning(
+                    "Bybit public wallet status returned 0 matching assets (expected {})",
+                    len(assets),
+                )
+            statuses.extend(bybit_wallets)
 
         return statuses
 

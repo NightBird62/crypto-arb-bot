@@ -394,10 +394,19 @@ async def _sync_rules_and_wallets_once(
                     "Suspended wallet transfers detected via REST | {}",
                     ", ".join(suspended),
                 )
+        elif exchanges and pairs:
+            logger.warning(
+                "REST metadata sync returned 0 wallet statuses for exchanges={}",
+                [ex.value for ex in exchanges],
+            )
+        wallets_by_ex: dict[str, int] = {}
+        for w in wallets:
+            wallets_by_ex[w.exchange.value] = wallets_by_ex.get(w.exchange.value, 0) + 1
         logger.info(
-            "Synced REST exchange metadata | symbol_rules={} | wallet_statuses={} | rest_rtts={}",
+            "Synced REST exchange metadata | symbol_rules={} | wallet_statuses={} ({}) | rest_rtts={}",
             len(rules),
             len(wallets),
+            wallets_by_ex,
             rtts,
         )
     except _BUS_ERRORS as exc:

@@ -64,7 +64,7 @@ async def test_whole_app_edge_cases_and_profitability_with_production_config(
     # Verify all Phase 1-3 realism settings remain strictly enabled in production config
     assert cfg["simulation"]["latency_mode"] == "live"
     assert cfg["simulation"]["min_live_rtt_samples"] == 5
-    assert Decimal(cfg["simulation"]["top_of_book_liquidity_ratio"]) == Decimal("0.50")
+    assert Decimal(cfg["simulation"]["top_of_book_liquidity_ratio"]) == Decimal("0.75")
     assert cfg["simulation"]["delayed_one_leg_unwind"] is True
     assert cfg["simulation"]["unwind_one_leg"] is True
     assert cfg["simulation"]["order_type"] == "limit_ioc"
@@ -74,6 +74,7 @@ async def test_whole_app_edge_cases_and_profitability_with_production_config(
     cfg["storage"] = {"db_path": str(db_file)}
     cfg["pairs"] = ["SOL/USDT", "ARB/USDT", "RUNE/USDT"]
     cfg["risk"]["failure_cooldown_ms"] = 10
+    cfg["simulation"]["require_open_transfers"] = True
     cfg["simulation"]["telemetry_sync_interval_ms"] = 10
     cfg["simulation"]["mtm_snapshot_interval_sec"] = 1
     cfg["simulation"]["seed"] = 42

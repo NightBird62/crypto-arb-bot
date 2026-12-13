@@ -3,6 +3,7 @@
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 
+from arb_bot.core.errors import TransferBlockCode
 from arb_bot.core.exchange_rules import ExchangeRulesRegistry
 from arb_bot.core.market_state import MarketSnapshot, MarketState
 from arb_bot.core.models import OrderBookLevel, Quote, TradeSignal
@@ -45,6 +46,8 @@ class ArbitrageStrategy:
         *,
         rules_registry: ExchangeRulesRegistry | None = None,
         require_bbo_full_depth: bool = False,
+        require_open_transfers: bool = False,
+        require_known_wallets: bool = False,
     ) -> None:
         if len(exchanges) < 2:
             raise ValueError("ArbitrageStrategy requires at least two exchanges.")
@@ -95,12 +98,25 @@ class ArbitrageStrategy:
         self._taker_fees: dict[ExchangeId, Decimal] = parse_taker_fees_map(taker_fees)
         self._rules_registry = rules_registry
         self._require_bbo_full_depth = bool(require_bbo_full_depth)
+        self._require_open_transfers = bool(require_open_transfers)
+        self._require_known_wallets = bool(require_known_wallets)
 
         self._exchanges: tuple[ExchangeId, ...] = tuple(
             dict.fromkeys(ExchangeId.parse(ex) for ex in exchanges)
         )
         if len(self._exchanges) < 2:
             raise ValueError("ArbitrageStrategy requires at least two distinct exchanges.")
+        self._rejection_counts: dict[str, int] = {}
+
+    def _record_rejection(self, reason: str) -> None:
+        self._rejection_counts[reason] = self._rejection_counts.get(reason, 0) + 1
+
+    def get_rejection_counts(self, *, reset: bool = False) -> dict[str, int]:
+        """Return accumulated pre-trade rejection counts, optionally clearing them."""
+        counts = dict(self._rejection_counts)
+        if reset:
+            self._rejection_counts.clear()
+        return counts
 
     @property
     def inventory_skew_max_bps(self) -> Decimal:
@@ -131,6 +147,8 @@ class ArbitrageStrategy:
         min_profit_threshold_usdt: Decimal | str | None = None,
         slippage_buffer_bps: Decimal | str | None = None,
         rules_registry: ExchangeRulesRegistry | None = None,
+        require_open_transfers: bool | None = None,
+        require_known_wallets: bool | None = None,
     ) -> None:
         """Dynamically update strategy parameters during live configuration reload."""
         if max_quote_age_ms is not None:
@@ -183,6 +201,10 @@ class ArbitrageStrategy:
             self._taker_fees = parse_taker_fees_map(taker_fees)
         if rules_registry is not None:
             self._rules_registry = rules_registry
+        if require_open_transfers is not None:
+            self._require_open_transfers = bool(require_open_transfers)
+        if require_known_wallets is not None:
+            self._require_known_wallets = bool(require_known_wallets)
 
     @staticmethod
     def _walk_l2_levels(
@@ -323,27 +345,33 @@ class ArbitrageStrategy:
         """Zero-allocation pre-check: True if any fresh directional pair has `sell_bid > buy_ask`."""
         pair_quotes = market_state.get_pair_quotes(pair)
         if len(pair_quotes) < 2:
+            self._record_rejection("missing_pair_quotes")
             return False
+        saw_fresh_pair = False
+        saw_stale = False
         for buy_ex in self._exchanges:
             buy_q = pair_quotes.get(buy_ex)
-            if (
-                buy_q is None
-                or buy_q.ask_volume <= ZERO
-                or not market_state.is_quote_fresh(buy_q, self._max_quote_age_ms, now_ms=now_ms)
-            ):
+            if buy_q is None or buy_q.ask_volume <= ZERO:
+                continue
+            if not market_state.is_quote_fresh(buy_q, self._max_quote_age_ms, now_ms=now_ms):
+                saw_stale = True
                 continue
             for sell_ex in self._exchanges:
                 if sell_ex == buy_ex:
                     continue
                 sell_q = pair_quotes.get(sell_ex)
-                if (
-                    sell_q is None
-                    or sell_q.bid_volume <= ZERO
-                    or not market_state.is_quote_fresh(sell_q, self._max_quote_age_ms, now_ms=now_ms)
-                ):
+                if sell_q is None or sell_q.bid_volume <= ZERO:
                     continue
+                if not market_state.is_quote_fresh(sell_q, self._max_quote_age_ms, now_ms=now_ms):
+                    saw_stale = True
+                    continue
+                saw_fresh_pair = True
                 if sell_q.bid_price > buy_q.ask_price:
                     return True
+        if saw_stale and not saw_fresh_pair:
+            self._record_rejection("stale_quote")
+        else:
+            self._record_rejection("no_positive_spread")
         return False
 
     def _resolve_leg_book_prices(
@@ -423,11 +451,13 @@ class ArbitrageStrategy:
         ):
             return None
         if not market_state.is_quote_fresh(sell_quote, self._max_quote_age_ms, now_ms=now_ms):
+            self._record_rejection("stale_quote")
             return None
         if (
             self._max_quote_skew_ms is not None
             and market_state.quote_skew_ms(buy_quote, sell_quote) > self._max_quote_skew_ms
         ):
+            self._record_rejection("quote_skew")
             return None
 
         initial_vol = self._trade_size_usdt / buy_quote.ask_price
@@ -443,6 +473,7 @@ class ArbitrageStrategy:
             now_ms=now_ms,
         )
         if buy_resolved is None:
+            self._record_rejection("insufficient_depth")
             return None
         eff_ask_vwap, worst_ask_px, buy_book_ts = buy_resolved
 
@@ -459,6 +490,7 @@ class ArbitrageStrategy:
             now_ms=now_ms,
         )
         if sell_resolved is None:
+            self._record_rejection("insufficient_depth")
             return None
         eff_bid_vwap, worst_bid_px, sell_book_ts = sell_resolved
 
@@ -468,10 +500,26 @@ class ArbitrageStrategy:
             and sell_book_ts is not None
             and abs(buy_book_ts - sell_book_ts) > self._max_quote_skew_ms
         ):
+            self._record_rejection("quote_skew")
             return None
 
         if eff_bid_vwap <= eff_ask_vwap or worst_bid_px <= worst_ask_px:
+            self._record_rejection("crossed_vwap")
             return None
+
+        if self._rules_registry is not None and self._require_open_transfers:
+            xfer_check = self._rules_registry.is_pair_transferable(
+                pair=pair,
+                buy_exchange=buy_exchange,
+                sell_exchange=sell_exchange,
+                require_known_wallets=self._require_known_wallets,
+            )
+            if not xfer_check.allowed:
+                if xfer_check.block_code is TransferBlockCode.WALLET_NOT_SYNCED:
+                    self._record_rejection("WALLET_NOT_SYNCED")
+                else:
+                    self._record_rejection("WALLET_SUSPENDED")
+                return None
 
         if self._rules_registry is not None:
             sizing = self._rules_registry.round_arbitrage_sizing(
@@ -483,6 +531,7 @@ class ArbitrageStrategy:
                 sell_price=worst_bid_px,
             )
             if sizing.error is not None or sizing.buy_qty <= ZERO:
+                self._record_rejection("exchange_rules")
                 return None
             target_vol = sizing.buy_qty
 
@@ -509,6 +558,7 @@ class ArbitrageStrategy:
             slippage_buffer_bps=self._slippage_buffer_bps,
         )
         if spread_net_pct < route_min_spread_pct or expected_net_pnl <= self._min_profit_threshold_usdt:
+            self._record_rejection("spread_below_hurdle")
             return None
 
         if worst_ask_px != eff_ask_vwap or worst_bid_px != eff_bid_vwap:
@@ -538,6 +588,7 @@ class ArbitrageStrategy:
                 marginal_net_pct < route_min_spread_pct
                 or marginal_expected_net_pnl <= self._min_profit_threshold_usdt
             ):
+                self._record_rejection("spread_below_hurdle")
                 return None
 
         return TradeSignal(

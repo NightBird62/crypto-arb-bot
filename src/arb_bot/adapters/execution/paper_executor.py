@@ -41,6 +41,7 @@ from arb_bot.core.portfolio import (
 from arb_bot.core.types import (
     ONE,
     TEN_THOUSAND,
+    TWO,
     VOLUME_QUANTIZE,
     ZERO,
     ExchangeId,
@@ -175,11 +176,22 @@ class PaperExecutor(ExecutionEngine):
         self._require_open_transfers = bool(require_open_transfers)
         self._require_known_wallets = bool(require_known_wallets)
 
-        eff_init_crypto_val = (
+        raw_init_crypto_val = (
             initial_crypto_value_usdt
             if initial_crypto_value_usdt is not None
             else paper_cfg.initial_crypto_value_usdt
         )
+        eff_init_crypto_val: Decimal | None = None
+        if raw_init_crypto_val is not None:
+            total_crypto_budget = to_strict_decimal(
+                raw_init_crypto_val, "initial_crypto_value_usdt"
+            )
+            if total_crypto_budget < ZERO:
+                raise ValueError("initial_crypto_value_usdt must be non-negative.")
+            unique_pairs = tuple(dict.fromkeys(p.strip().upper() for p in pairs if p.strip()))
+            unique_exchanges = tuple(dict.fromkeys(ExchangeId.parse(ex) for ex in exchanges))
+            slots = max(1, len(unique_pairs) * len(unique_exchanges))
+            eff_init_crypto_val = total_crypto_budget / Decimal(slots)
         self._ledger = PortfolioLedger(
             initial_usdt_balance=(
                 initial_usdt_balance
@@ -263,6 +275,32 @@ class PaperExecutor(ExecutionEngine):
         """Return an immutable snapshot of per-exchange wallet balances."""
         return self._ledger.snapshot()
 
+    def seed_pair_from_quote(self, quote: Quote) -> bool:
+        """Lazily seed initial base-asset inventory for `quote.symbol` when `initial_crypto_value_usdt > 0`."""
+        target_val = self._ledger.initial_crypto_value_usdt
+        if target_val is None or target_val <= ZERO or "/" not in quote.symbol:
+            return False
+        if quote.bid_price <= ZERO or quote.ask_price <= ZERO:
+            return False
+        base_asset, quote_asset = split_pair(quote.symbol)
+        if self._ledger.has_asset(quote.exchange, base_asset):
+            return False
+        mid_price = (quote.bid_price + quote.ask_price) / TWO
+        self._ledger.ensure_wallet_assets(
+            quote.exchange,
+            base_asset,
+            quote_asset,
+            reference_price=mid_price,
+        )
+        logger.info(
+            "Seeded initial paper crypto inventory | pair={} | exchange={} | ref_price={} | target_usdt={}",
+            quote.symbol,
+            quote.exchange,
+            mid_price,
+            target_val,
+        )
+        return True
+
     def reset_balances(self) -> None:
         """Restore virtual exchange wallets to their initial configured balances."""
         self._ledger.reset()
@@ -300,6 +338,15 @@ class PaperExecutor(ExecutionEngine):
             if isinstance(market_snapshot, MarketState)
             else market_snapshot
         )
+        target_val = self._ledger.initial_crypto_value_usdt
+        if target_val is not None and target_val > ZERO:
+            for pair, ex_quotes in snap.quotes.items():
+                if "/" not in pair:
+                    continue
+                for q in ex_quotes.values():
+                    if q.bid_price > ZERO and q.ask_price > ZERO:
+                        self.seed_pair_from_quote(q)
+                        break
         return self._ledger.compute_portfolio_valuation(
             snap,
             max_quote_age_ms=max_quote_age_ms,
