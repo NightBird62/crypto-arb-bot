@@ -24,7 +24,6 @@ from arb_bot.core.errors import BusError
 from arb_bot.core.exchange_rules import (
     CoinTransferRules,
     ExchangeRulesRegistry,
-    parse_wallet_overrides_mapping,
 )
 from arb_bot.core.interfaces import ExecutionEngine, MessageBus, TradeRepository
 from arb_bot.core.market_state import MarketState
@@ -38,6 +37,7 @@ from arb_bot.core.types import (
     ExecutionStatus,
     normalize_pair,
 )
+from arb_bot.services.wiring import build_populated_rules_registry
 
 
 def _load_optional_app_config(config_path: str | Path) -> AppConfig:
@@ -600,15 +600,7 @@ async def inspect_pair_snapshot(
         )
     )
 
-    sim = app_cfg.simulation
-    _, _, effective_block_suspended = app_cfg.resolve_transfer_flags()
-    registry = ExchangeRulesRegistry(
-        assume_withdraw_matches_deposit_when_unknown=sim.assume_withdraw_matches_deposit_when_unknown,
-        default_exchange_withdraw_processing_ms=sim.withdraw_processing_ms,
-        block_on_suspended_transfers=effective_block_suspended,
-    )
-    registry.replace_wallet_overrides(parse_wallet_overrides_mapping(sim.wallet_overrides_raw))
-    registry.replace_withdrawal_fee_overrides(sim.withdrawal_fee_overrides)
+    registry = build_populated_rules_registry(app_cfg)
     for w in wallets.values():
         registry.update_wallet_rules(w)
     for w in quote_wallets.values():

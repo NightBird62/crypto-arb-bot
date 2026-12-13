@@ -1,7 +1,6 @@
 """Shared async WebSocket transport base class for ExchangeFeed adapters."""
 
 import asyncio
-import json
 import random
 from abc import abstractmethod
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -14,6 +13,7 @@ from loguru import logger
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import WebSocketException
 
+from arb_bot.adapters.exchanges._http_common import parse_json_object
 from arb_bot.clock import monotonic_ms
 from arb_bot.clock import now_ms as clock_now_ms
 from arb_bot.core.errors import ModelValidationError
@@ -101,6 +101,13 @@ class BaseWebSocketFeed(ExchangeFeed):
             return f"{normalized[:-4]}/USDT"
         return normalized
 
+    def _invalidate_cached_books(self) -> None:
+        """Immediately purge cached quotes, L2 orderbooks, and subclass sequence state."""
+        self._last_quotes.clear()
+        self._last_orderbooks.clear()
+        self._last_emitted_ms.clear()
+        self._reset_exchange_state()
+
     def _mark_unhealthy(self, reason: str) -> None:
         self._healthy = False
         self._unhealthy_reason = reason
@@ -144,12 +151,7 @@ class BaseWebSocketFeed(ExchangeFeed):
 
     @staticmethod
     def _parse_json_object(raw_message: str | bytes) -> dict[str, Any] | None:
-        try:
-            text = raw_message.decode("utf-8") if isinstance(raw_message, bytes) else raw_message
-            payload = json.loads(text)
-        except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
-            return None
-        return payload if isinstance(payload, dict) else None
+        return parse_json_object(raw_message)
 
     @staticmethod
     def _parse_server_timestamp_ms(raw_ts: object) -> tuple[int, bool]:
@@ -161,7 +163,45 @@ class BaseWebSocketFeed(ExchangeFeed):
         return clock_now_ms(), False
 
     @staticmethod
+    def _parse_sequence_id(raw_seq: object) -> tuple[int | None, bool]:
+        """Parse an optional integer sequence ID; return `(parsed_int_or_none, is_malformed)`."""
+        if raw_seq is None:
+            return None, False
+        if isinstance(raw_seq, bool):
+            return None, True
+        try:
+            parsed = int(str(raw_seq).strip())
+        except (TypeError, ValueError):
+            return None, True
+        if parsed < 0:
+            return None, True
+        return parsed, False
+
+    @staticmethod
+    def _parse_decimal_pair(raw_price: object, raw_volume: object) -> tuple[Decimal, Decimal] | None:
+        """Parse `(price, volume)` into finite non-negative Decimals without touching float."""
+        if raw_price is None or raw_volume is None:
+            return None
+        if isinstance(raw_price, (bool, float)) or isinstance(raw_volume, (bool, float)):
+            return None
+        p_str = str(raw_price).strip()
+        v_str = str(raw_volume).strip()
+        if not p_str or not v_str:
+            return None
+        try:
+            price = raw_price if isinstance(raw_price, Decimal) else Decimal(p_str)
+            volume = raw_volume if isinstance(raw_volume, Decimal) else Decimal(v_str)
+        except (TypeError, ValueError, InvalidOperation):
+            return None
+        if not price.is_finite() or not volume.is_finite():
+            return None
+        if price <= ZERO or volume < ZERO:
+            return None
+        return price, volume
+
+    @classmethod
     def _parse_decimal_levels(
+        cls,
         raw_levels: object,
         *,
         descending: bool,
@@ -172,14 +212,11 @@ class BaseWebSocketFeed(ExchangeFeed):
         for level in raw_levels:
             if not isinstance(level, (list, tuple)) or len(level) < 2:
                 continue
-            try:
-                price = Decimal(str(level[0]))
-                volume = Decimal(str(level[1]))
-            except (IndexError, TypeError, ValueError, InvalidOperation):
+            parsed = cls._parse_decimal_pair(level[0], level[1])
+            if parsed is None:
                 continue
-            if not price.is_finite() or not volume.is_finite():
-                continue
-            if price > ZERO and volume > ZERO:
+            price, volume = parsed
+            if volume > ZERO:
                 agg[price] = agg.get(price, ZERO) + volume
         return tuple(sorted(agg.items(), key=lambda lvl: lvl[0], reverse=descending))
 
@@ -352,13 +389,10 @@ class BaseWebSocketFeed(ExchangeFeed):
         if self._ws is not None:
             return
 
-        self._last_quotes.clear()
-        self._last_orderbooks.clear()
-        self._last_emitted_ms.clear()
+        self._invalidate_cached_books()
         self._seen_symbols.clear()
         self._pong_event.clear()
         self._last_ping_sent_mono_ms = None
-        self._reset_exchange_state()
 
         url = self._build_connect_url()
         self._ws = await websockets.connect(
@@ -378,9 +412,12 @@ class BaseWebSocketFeed(ExchangeFeed):
         await self._on_connected(self._ws)
         self._ping_task = self._create_keepalive_task(self._ws)
 
-    async def _cleanup_connection(self) -> None:
-        """Cancel keepalive task and close active WebSocket connection."""
+    async def _cleanup_connection(self, *, invalidate_books: bool = True) -> None:
+        """Cancel keepalive task, close active WebSocket, and purge stale orderbook caches."""
         ex_label = self._exchange.value.capitalize()
+        if invalidate_books:
+            self._invalidate_cached_books()
+
         if self._ping_task is not None:
             self._ping_task.cancel()
             try:
@@ -401,10 +438,11 @@ class BaseWebSocketFeed(ExchangeFeed):
                 self._ws = None
 
     async def disconnect(self) -> None:
-        """Gracefully stop stream and close WebSocket connection."""
+        """Gracefully stop stream, invalidate cached books, and close WebSocket connection."""
         self._running = False
         had_ws = self._ws is not None
-        await self._cleanup_connection()
+        self._mark_unhealthy("stopped")
+        await self._cleanup_connection(invalidate_books=True)
         if had_ws:
             logger.info("Disconnected from {} WebSocket", self._exchange.value.capitalize())
 
@@ -433,6 +471,7 @@ class BaseWebSocketFeed(ExchangeFeed):
     ) -> Quote | None:
         ex_label = self._exchange.value.capitalize()
         if parsed.reconnect_reason is not None:
+            self._invalidate_cached_books()
             raise TimeoutError(
                 f"{ex_label} WebSocket circuit breaker ({parsed.reconnect_reason}); reconnecting"
             )
@@ -450,6 +489,7 @@ class BaseWebSocketFeed(ExchangeFeed):
                 if feed_delay > self._max_ws_rtt_ms:
                     reason = f"feed_delay_exceeded({feed_delay}ms>{self._max_ws_rtt_ms}ms)"
                     self._mark_unhealthy(reason)
+                    self._invalidate_cached_books()
                     raise TimeoutError(
                         f"{ex_label} feed lag {feed_delay}ms exceeded max {self._max_ws_rtt_ms}ms"
                     )
@@ -503,6 +543,7 @@ class BaseWebSocketFeed(ExchangeFeed):
                 silence_ms = now_mono_ms - self._last_rx_monotonic_ms
                 if silence_ms > self._liveness_timeout_ms:
                     self._mark_unhealthy(f"ws_silent({silence_ms}ms)")
+                    self._invalidate_cached_books()
                     raise TimeoutError(
                         f"{ex_label} WebSocket silent for {silence_ms}ms; reconnecting"
                     ) from None
@@ -565,6 +606,7 @@ class BaseWebSocketFeed(ExchangeFeed):
                     break
                 if self._healthy:
                     self._mark_unhealthy(f"disconnected({type(exc).__name__})")
+                await self._cleanup_connection(invalidate_books=True)
                 delay_s = self._compute_backoff_delay(backoff_s)
                 logger.warning(
                     "{} WebSocket error: {}. Reconnecting in {:.2f}s...",
@@ -574,10 +616,9 @@ class BaseWebSocketFeed(ExchangeFeed):
                 )
                 backoff_s = min(backoff_s * 2, self._max_backoff_s)
                 if self._running:
-                    await self._cleanup_connection()
                     await asyncio.sleep(delay_s)
                 continue
             finally:
                 if not self._running:
                     self._mark_unhealthy("stopped")
-                await self._cleanup_connection()
+                await self._cleanup_connection(invalidate_books=True)

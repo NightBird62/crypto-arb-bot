@@ -7,8 +7,7 @@ zero private order or withdrawal endpoints.
 
 import asyncio
 import json
-import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -16,6 +15,14 @@ from typing import Any
 import aiohttp
 from loguru import logger
 
+from arb_bot.adapters.exchanges._http_common import (
+    ExchangeHttpBackoffGate,
+    ExchangeQuarantinedError,
+    close_owned_session,
+    compute_ntp_clock_offset_ms,
+    loads_decimal,
+    parse_exchange_server_time_ms,
+)
 from arb_bot.clock import monotonic_ms
 from arb_bot.clock import now_ms as clock_now_ms
 from arb_bot.core.errors import DomainError
@@ -31,8 +38,10 @@ from arb_bot.core.types import ZERO, ExchangeId, split_pair, to_exchange_symbol
 
 _HTTP_ERRORS = (
     aiohttp.ClientError,
+    ExchangeQuarantinedError,
     OSError,
     TimeoutError,
+    UnicodeDecodeError,
     json.JSONDecodeError,
     ValueError,
     KeyError,
@@ -71,6 +80,15 @@ def _precision_decimals_to_step(decimals: int) -> Decimal:
     return Decimal("1").scaleb(-decimals)
 
 
+def _infer_exchange_from_url(url: str) -> ExchangeId | None:
+    lowered = url.lower()
+    if "binance" in lowered:
+        return ExchangeId.BINANCE
+    if "bybit" in lowered:
+        return ExchangeId.BYBIT
+    return None
+
+
 class PublicExchangeRestClient:
     """Async aiohttp client fetching live symbol filters, wallet status, and REST RTT."""
 
@@ -90,14 +108,31 @@ class PublicExchangeRestClient:
         *,
         timeout_s: int = 10,
         max_concurrent_requests: int = 5,
+        max_5xx_retries: int = 1,
+        base_5xx_backoff_ms: int = 250,
         session: aiohttp.ClientSession | None = None,
+        backoff_gate: ExchangeHttpBackoffGate | None = None,
+        now_ms_fn: Callable[[], int] = clock_now_ms,
     ) -> None:
         if max_concurrent_requests < 1:
             raise ValueError("max_concurrent_requests must be at least 1.")
+        if max_5xx_retries < 0:
+            raise ValueError("max_5xx_retries must be non-negative.")
         self._timeout = aiohttp.ClientTimeout(total=timeout_s)
         self._request_semaphore = asyncio.Semaphore(max_concurrent_requests)
+        self._max_5xx_retries = max_5xx_retries
         self._external_session = session
         self._session: aiohttp.ClientSession | None = session
+        self._now_ms_fn = now_ms_fn
+        self._backoff_gate = backoff_gate or ExchangeHttpBackoffGate(
+            base_5xx_ms=base_5xx_backoff_ms,
+            now_ms_fn=now_ms_fn,
+        )
+
+    @property
+    def backoff_gate(self) -> ExchangeHttpBackoffGate:
+        """Return the per-exchange HTTP 429/418 quarantine and 5xx backoff gate."""
+        return self._backoff_gate
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -106,11 +141,8 @@ class PublicExchangeRestClient:
 
     async def close(self) -> None:
         """Close the owned aiohttp ClientSession if any."""
-        if self._session is not None and self._session is not self._external_session:
-            if not self._session.closed:
-                await self._session.close()
-                if sys.platform == "win32":
-                    await asyncio.sleep(0.25)
+        await close_owned_session(self._session, self._external_session)
+        if self._session is not self._external_session:
             self._session = None
 
     async def _get_json_timed_with_send_ms(
@@ -118,17 +150,50 @@ class PublicExchangeRestClient:
         url: str,
         *,
         params: Mapping[str, str | int] | None = None,
+        exchange: ExchangeId | None = None,
     ) -> tuple[dict[str, Any], int, int]:
+        ex_id = exchange if exchange is not None else _infer_exchange_from_url(url)
         session = await self._get_session()
-        local_send_ms = clock_now_ms()
-        start_mono_ms = monotonic_ms()
-        async with session.get(url, params=params) as resp:
-            resp.raise_for_status()
-            payload = await resp.json(loads=json.loads)
-        rtt_ms = max(1, monotonic_ms() - start_mono_ms)
-        if not isinstance(payload, dict):
-            raise ValueError(f"Expected JSON object from {url}, got {type(payload).__name__}")
-        return payload, rtt_ms, local_send_ms
+
+        for attempt in range(self._max_5xx_retries + 1):
+            if ex_id is not None:
+                self._backoff_gate.assert_not_quarantined(ex_id)
+
+            local_send_ms = self._now_ms_fn()
+            start_mono_ms = monotonic_ms()
+            try:
+                async with session.get(url, params=params) as resp:
+                    status = int(resp.status)
+                    if status >= 400:
+                        resp.raise_for_status()
+                        raise ValueError(f"HTTP {status} error from {url}")
+                    raw_body = await resp.read()
+            except aiohttp.ClientResponseError as exc:
+                delay_ms = (
+                    self._backoff_gate.record_http_error(
+                        ex_id,
+                        exc.status,
+                        exc.headers,
+                    )
+                    if ex_id is not None
+                    else 0
+                )
+                if 500 <= exc.status < 600 and attempt < self._max_5xx_retries:
+                    await asyncio.sleep(max(0.01, delay_ms / 1000.0))
+                    continue
+                raise
+
+            rtt_ms = max(1, monotonic_ms() - start_mono_ms)
+            payload = loads_decimal(raw_body)
+            if not isinstance(payload, dict):
+                raise ValueError(
+                    f"Expected JSON object from {url}, got {type(payload).__name__}"
+                )
+            if ex_id is not None:
+                self._backoff_gate.record_success(ex_id)
+            return payload, rtt_ms, local_send_ms
+
+        raise RuntimeError(f"Exhausted HTTP retries for {url}")
 
     async def _get_json_timed(
         self,
@@ -146,43 +211,12 @@ class PublicExchangeRestClient:
         server_time_ms: int,
     ) -> int:
         """Compute exchange clock offset (ms): server_time_ms - (local_send_ms + rtt_ms // 2)."""
-        return server_time_ms - (local_send_ms + (rtt_ms // 2))
+        return compute_ntp_clock_offset_ms(local_send_ms, rtt_ms, server_time_ms)
 
     @staticmethod
-    def parse_server_time_ms(exchange: ExchangeId | str, payload: dict[str, Any]) -> int | None:
+    def parse_server_time_ms(exchange: ExchangeId | str, payload: Mapping[str, Any]) -> int | None:
         """Parse server timestamp (ms) from Binance `/api/v3/time` or Bybit `/v5/market/time`."""
-        ex_key = ExchangeId.parse(exchange)
-        if ex_key is ExchangeId.BINANCE:
-            raw = payload.get("serverTime")
-            if raw is not None and not isinstance(raw, bool):
-                try:
-                    return int(raw)
-                except (TypeError, ValueError):
-                    return None
-            return None
-
-        result = payload.get("result")
-        if isinstance(result, dict):
-            time_nano = result.get("timeNano")
-            if time_nano is not None and not isinstance(time_nano, bool):
-                try:
-                    return int(str(time_nano)) // 1_000_000
-                except (TypeError, ValueError):
-                    pass
-        top_time = payload.get("time")
-        if top_time is not None and not isinstance(top_time, bool):
-            try:
-                return int(top_time)
-            except (TypeError, ValueError):
-                pass
-        if isinstance(result, dict):
-            time_sec = result.get("timeSecond")
-            if time_sec is not None and not isinstance(time_sec, bool):
-                try:
-                    return int(str(time_sec)) * 1000
-                except (TypeError, ValueError):
-                    pass
-        return None
+        return parse_exchange_server_time_ms(exchange, payload)
 
     @staticmethod
     def _extract_binance_filters(
@@ -500,7 +534,7 @@ class PublicExchangeRestClient:
         pairs: Sequence[str],
     ) -> tuple[list[SymbolTradingRules], dict[ExchangeId, int]]:
         """Fetch live symbol rules and measured REST RTTs for configured exchanges."""
-        now_ms = clock_now_ms()
+        now_ms = self._now_ms_fn()
         rules: list[SymbolTradingRules] = []
         rtts: dict[ExchangeId, int] = {}
         ex_set = {ExchangeId.parse(ex) for ex in exchanges}
@@ -553,7 +587,7 @@ class PublicExchangeRestClient:
         pairs: Sequence[str],
     ) -> list[CoinTransferRules]:
         """Fetch live public deposit/withdrawal statuses for all assets in `pairs` + USDT."""
-        now_ms = clock_now_ms()
+        now_ms = self._now_ms_fn()
         assets = _extract_assets_from_pairs(pairs)
         ex_set = {ExchangeId.parse(ex) for ex in exchanges}
         statuses: list[CoinTransferRules] = []
@@ -606,7 +640,7 @@ class PublicExchangeRestClient:
                     self.BINANCE_BOOK_TICKER_URL,
                     params={"symbol": ex_sym},
                 )
-                now_ms = clock_now_ms()
+                now_ms = self._now_ms_fn()
                 quotes[ExchangeId.BINANCE] = Quote(
                     exchange=ExchangeId.BINANCE,
                     symbol=norm_pair,
@@ -625,7 +659,7 @@ class PublicExchangeRestClient:
                     self.BYBIT_ORDERBOOK_URL,
                     params={"category": "spot", "symbol": ex_sym, "limit": 1},
                 )
-                now_ms = clock_now_ms()
+                now_ms = self._now_ms_fn()
                 result = payload.get("result", {})
                 bids = result.get("b", []) if isinstance(result, dict) else []
                 asks = result.get("a", []) if isinstance(result, dict) else []

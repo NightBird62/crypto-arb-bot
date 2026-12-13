@@ -3,7 +3,7 @@
 import asyncio
 import json
 from collections.abc import Callable
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any, Literal
 
 from loguru import logger
@@ -73,6 +73,18 @@ class BybitFeed(BaseWebSocketFeed):
         self._has_snapshot.clear()
         self._last_seq_u.clear()
 
+    def _invalidate_symbol_book(self, raw_symbol: str, symbol: str) -> None:
+        """Purge cached L2 and BBO state for a single desynchronized symbol."""
+        if raw_symbol in self._l2_books:
+            self._l2_books[raw_symbol]["bids"].clear()
+            self._l2_books[raw_symbol]["asks"].clear()
+        if raw_symbol in self._book_state:
+            self._book_state[raw_symbol].clear()
+        self._has_snapshot.discard(raw_symbol)
+        self._last_seq_u.pop(raw_symbol, None)
+        self._last_orderbooks.pop(symbol, None)
+        self._last_quotes.pop(symbol, None)
+
     async def _on_connected(self, ws: ClientConnection) -> None:
         for idx in range(0, len(self._topics), 10):
             batch = self._topics[idx : idx + 10]
@@ -90,8 +102,9 @@ class BybitFeed(BaseWebSocketFeed):
             name="bybit-ws-ping",
         )
 
-    @staticmethod
+    @classmethod
     def _apply_orderbook_levels(
+        cls,
         state: dict[str, tuple[Decimal, Decimal]],
         side_key: str,
         levels: list[Any],
@@ -103,22 +116,20 @@ class BybitFeed(BaseWebSocketFeed):
         for level in levels:
             if not isinstance(level, (list, tuple)) or len(level) < 2:
                 continue
-            try:
-                price = Decimal(str(level[0]))
-                volume = Decimal(str(level[1]))
-            except (IndexError, TypeError, ValueError, InvalidOperation):
+            parsed = cls._parse_decimal_pair(level[0], level[1])
+            if parsed is None:
                 continue
-            if not price.is_finite() or not volume.is_finite():
-                continue
-            if volume > ZERO and price > ZERO:
+            price, volume = parsed
+            if volume > ZERO:
                 state[side_key] = (price, volume)
                 updated = True
             elif side_key in state and (len(levels) == 1 or state[side_key][0] == price):
                 state.pop(side_key, None)
         return updated
 
-    @staticmethod
+    @classmethod
     def _apply_ticker_side(
+        cls,
         state: dict[str, tuple[Decimal, Decimal]],
         data: dict[str, Any],
         *,
@@ -130,18 +141,11 @@ class BybitFeed(BaseWebSocketFeed):
         size_raw = data.get(size_key)
         if price_raw is None or size_raw is None:
             return False
-        p_str = str(price_raw).strip()
-        s_str = str(size_raw).strip()
-        if not p_str or not s_str:
+        if not str(price_raw).strip() or not str(size_raw).strip():
             return False
-        try:
-            price = Decimal(p_str)
-            vol = Decimal(s_str)
-        except (TypeError, ValueError, InvalidOperation):
-            price = ZERO
-            vol = ZERO
-        if price.is_finite() and vol.is_finite() and price > ZERO and vol > ZERO:
-            state[side_key] = (price, vol)
+        parsed = cls._parse_decimal_pair(price_raw, size_raw)
+        if parsed is not None and parsed[1] > ZERO:
+            state[side_key] = parsed
             return True
         state.pop(side_key, None)
         return False
@@ -161,8 +165,9 @@ class BybitFeed(BaseWebSocketFeed):
         )
         return bid_ok or ask_ok
 
-    @staticmethod
+    @classmethod
     def _apply_l2_levels(
+        cls,
         l2_book: dict[str, dict[Decimal, Decimal]],
         side_key: str,
         levels: list[Any],
@@ -175,13 +180,10 @@ class BybitFeed(BaseWebSocketFeed):
         for level in levels:
             if not isinstance(level, (list, tuple)) or len(level) < 2:
                 continue
-            try:
-                price = Decimal(str(level[0]))
-                volume = Decimal(str(level[1]))
-            except (IndexError, TypeError, ValueError, InvalidOperation):
+            parsed = cls._parse_decimal_pair(level[0], level[1])
+            if parsed is None:
                 continue
-            if not price.is_finite() or not volume.is_finite() or price <= ZERO:
-                continue
+            price, volume = parsed
             if volume > ZERO:
                 side_map[price] = volume
                 updated = True
@@ -194,32 +196,65 @@ class BybitFeed(BaseWebSocketFeed):
         op = payload.get("op")
         if op == "subscribe":
             if payload.get("success") is False:
-                logger.error("Bybit subscription failed: {}", payload)
-            else:
-                logger.info("Bybit subscription confirmed: {}", payload.get("ret_msg", "ok"))
+                reason = f"bybit_subscribe_failed({payload.get('ret_msg', 'rejected')})"
+                logger.error("Bybit subscription failed ({}); reconnecting", payload)
+                self._mark_unhealthy(reason)
+                return True, ParsedWsMessage(reconnect_reason=reason)
+            logger.info("Bybit subscription confirmed: {}", payload.get("ret_msg", "ok"))
             return True, ParsedWsMessage()
         if op in {"ping", "pong"} or payload.get("ret_msg") == "pong":
             breaker_reason = self._record_pong_rtt()
             return True, ParsedWsMessage(reconnect_reason=breaker_reason)
         return False, ParsedWsMessage()
 
-    def _accept_sequence(self, raw_symbol: str, symbol: str, seq_u: int | None) -> bool:
+    def _validate_delta_sequence(
+        self,
+        raw_symbol: str,
+        symbol: str,
+        seq_u: int | None,
+        *,
+        is_malformed_u: bool,
+    ) -> tuple[bool, str | None]:
+        """Validate delta sequence number `u`; invalidate & reconnect on sequence gaps."""
         if raw_symbol not in self._has_snapshot:
             logger.debug("Ignoring Bybit delta before initial snapshot for {}", symbol)
-            return False
-        if seq_u is None:
-            return True
+            return False, None
+
         prev_u = self._last_seq_u.get(raw_symbol)
-        if prev_u is not None and seq_u <= prev_u:
-            logger.debug(
-                "Ignoring non-monotonic Bybit delta | symbol={} | u={} <= prev_u={}",
-                symbol,
-                seq_u,
-                prev_u,
+        if is_malformed_u or (prev_u is not None and seq_u is None):
+            reason = f"missing_or_malformed_seq({symbol}:prev_u={prev_u})"
+            logger.warning(
+                "Bybit delta missing/malformed sequence u ({}); invalidating book and reconnecting",
+                reason,
             )
-            return False
+            self._invalidate_symbol_book(raw_symbol, symbol)
+            self._mark_unhealthy(reason)
+            return False, reason
+
+        if seq_u is None:
+            return True, None
+
+        if prev_u is not None:
+            if seq_u <= prev_u:
+                logger.debug(
+                    "Ignoring duplicate/out-of-order Bybit delta | symbol={} | u={} <= prev_u={}",
+                    symbol,
+                    seq_u,
+                    prev_u,
+                )
+                return False, None
+            if seq_u > prev_u + 1:
+                reason = f"sequence_gap({symbol}:{prev_u}->{seq_u})"
+                logger.warning(
+                    "Bybit orderbook sequence gap detected ({}); invalidating book and reconnecting",
+                    reason,
+                )
+                self._invalidate_symbol_book(raw_symbol, symbol)
+                self._mark_unhealthy(reason)
+                return False, reason
+
         self._last_seq_u[raw_symbol] = seq_u
-        return True
+        return True, None
 
     def _parse_orderbook_50(
         self,
@@ -231,8 +266,11 @@ class BybitFeed(BaseWebSocketFeed):
         state: dict[str, tuple[Decimal, Decimal]],
         is_reset_snapshot: bool,
         seq_u: int | None,
+        is_malformed_u: bool,
     ) -> ParsedWsMessage:
         if is_reset_snapshot:
+            if is_malformed_u:
+                return ParsedWsMessage()
             l2_book: dict[str, dict[Decimal, Decimal]] = {"bids": {}, "asks": {}}
             self._apply_l2_levels(l2_book, "bids", data.get("b") or [])
             self._apply_l2_levels(l2_book, "asks", data.get("a") or [])
@@ -242,9 +280,17 @@ class BybitFeed(BaseWebSocketFeed):
             self._has_snapshot.add(raw_symbol)
             if seq_u is not None:
                 self._last_seq_u[raw_symbol] = seq_u
+            else:
+                self._last_seq_u.pop(raw_symbol, None)
         else:
-            if not self._accept_sequence(raw_symbol, symbol, seq_u):
-                return ParsedWsMessage()
+            accepted, reconnect_reason = self._validate_delta_sequence(
+                raw_symbol,
+                symbol,
+                seq_u,
+                is_malformed_u=is_malformed_u,
+            )
+            if not accepted:
+                return ParsedWsMessage(reconnect_reason=reconnect_reason)
             l2_book = self._l2_books.setdefault(raw_symbol, {"bids": {}, "asks": {}})
             bid_upd = self._apply_l2_levels(l2_book, "bids", data.get("b") or [])
             ask_upd = self._apply_l2_levels(l2_book, "asks", data.get("a") or [])
@@ -286,12 +332,7 @@ class BybitFeed(BaseWebSocketFeed):
                 "Crossed Bybit L2 orderbook detected ({}); invalidating book and reconnecting",
                 reason,
             )
-            l2_book["bids"].clear()
-            l2_book["asks"].clear()
-            state.clear()
-            self._has_snapshot.discard(raw_symbol)
-            self._last_seq_u.pop(raw_symbol, None)
-            self._last_orderbooks.pop(symbol, None)
+            self._invalidate_symbol_book(raw_symbol, symbol)
             self._mark_unhealthy(reason)
             return ParsedWsMessage(reconnect_reason=reason)
 
@@ -312,17 +353,29 @@ class BybitFeed(BaseWebSocketFeed):
         state: dict[str, tuple[Decimal, Decimal]],
         is_reset_snapshot: bool,
         seq_u: int | None,
+        is_malformed_u: bool,
     ) -> ParsedWsMessage:
         if topic.startswith("tickers."):
             updated = self._apply_ticker_snapshot(state, data)
         elif topic.startswith("orderbook.1."):
             if is_reset_snapshot:
+                if is_malformed_u:
+                    return ParsedWsMessage()
                 state.clear()
                 self._has_snapshot.add(raw_symbol)
                 if seq_u is not None:
                     self._last_seq_u[raw_symbol] = seq_u
-            elif not self._accept_sequence(raw_symbol, symbol, seq_u):
-                return ParsedWsMessage()
+                else:
+                    self._last_seq_u.pop(raw_symbol, None)
+            else:
+                accepted, reconnect_reason = self._validate_delta_sequence(
+                    raw_symbol,
+                    symbol,
+                    seq_u,
+                    is_malformed_u=is_malformed_u,
+                )
+                if not accepted:
+                    return ParsedWsMessage(reconnect_reason=reconnect_reason)
             bid_upd = self._apply_orderbook_levels(state, "bid", data.get("b") or [])
             ask_upd = self._apply_orderbook_levels(state, "ask", data.get("a") or [])
             updated = bid_upd or ask_upd
@@ -347,9 +400,7 @@ class BybitFeed(BaseWebSocketFeed):
             )
         except ModelValidationError as exc:
             logger.warning("Crossed/invalid Bybit BBO rejected | symbol={} | err={}", symbol, exc)
-            state.clear()
-            self._has_snapshot.discard(raw_symbol)
-            self._last_seq_u.pop(raw_symbol, None)
+            self._invalidate_symbol_book(raw_symbol, symbol)
             return ParsedWsMessage()
 
         self._last_quotes[symbol] = quote
@@ -377,11 +428,7 @@ class BybitFeed(BaseWebSocketFeed):
         symbol = self.map_symbol(raw_symbol)
         state = self._book_state.setdefault(raw_symbol, {})
         msg_type = str(payload.get("type", "")).lower()
-        seq_u_raw = data.get("u")
-        try:
-            seq_u = int(seq_u_raw) if seq_u_raw is not None else None
-        except (TypeError, ValueError):
-            seq_u = None
+        seq_u, is_malformed_u = self._parse_sequence_id(data.get("u"))
         is_reset_snapshot = msg_type == "snapshot" or seq_u == 1
 
         if topic.startswith("orderbook.50."):
@@ -393,6 +440,7 @@ class BybitFeed(BaseWebSocketFeed):
                 state=state,
                 is_reset_snapshot=is_reset_snapshot,
                 seq_u=seq_u,
+                is_malformed_u=is_malformed_u,
             )
         return self._parse_ticker_or_bbo(
             topic=topic,
@@ -403,4 +451,5 @@ class BybitFeed(BaseWebSocketFeed):
             state=state,
             is_reset_snapshot=is_reset_snapshot,
             seq_u=seq_u,
+            is_malformed_u=is_malformed_u,
         )

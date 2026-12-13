@@ -12,6 +12,37 @@ from arb_bot.core.types import THOUSAND, ZERO, ExchangeId, Side, to_strict_int
 MAX_L2_UPDATE_WINDOW_SAMPLES = 10_000
 
 
+def _lookup_clock_offset_ms(
+    clock_offsets_ms: Mapping[ExchangeId, int],
+    exchange: ExchangeId | str,
+) -> int:
+    return clock_offsets_ms.get(ExchangeId.parse(exchange), 0)
+
+
+def _normalize_timestamp_ms(
+    clock_offsets_ms: Mapping[ExchangeId, int],
+    exchange: ExchangeId | str,
+    timestamp_ms: int,
+) -> int:
+    return timestamp_ms - _lookup_clock_offset_ms(clock_offsets_ms, exchange)
+
+
+def _compute_quote_skew_ms(
+    clock_offsets_ms: Mapping[ExchangeId, int],
+    quote_a: Quote,
+    quote_b: Quote,
+) -> int:
+    ts_a = _normalize_timestamp_ms(clock_offsets_ms, quote_a.exchange, quote_a.timestamp_ms)
+    ts_b = _normalize_timestamp_ms(clock_offsets_ms, quote_b.exchange, quote_b.timestamp_ms)
+    return abs(ts_a - ts_b)
+
+
+def _is_timestamp_within_age(timestamp_ms: int, max_age_ms: int, *, now_ms: int) -> bool:
+    if max_age_ms < 0:
+        raise ValueError("max_age_ms must be non-negative.")
+    return (now_ms - timestamp_ms) <= max_age_ms
+
+
 @dataclass(frozen=True, slots=True)
 class MarketSnapshot:
     """Immutable point-in-time market view safe for concurrent MTM & strategy reads."""
@@ -22,21 +53,19 @@ class MarketSnapshot:
 
     def get_clock_offset(self, exchange: ExchangeId | str) -> int:
         """Return calibrated clock offset (ms) for `exchange`, defaulting to 0."""
-        return self.clock_offsets_ms.get(ExchangeId.parse(exchange), 0)
+        return _lookup_clock_offset_ms(self.clock_offsets_ms, exchange)
 
     def normalize_timestamp_ms(self, exchange: ExchangeId | str, timestamp_ms: int) -> int:
         """Normalize an exchange timestamp into local clock time using calibrated clock offset."""
-        return timestamp_ms - self.get_clock_offset(exchange)
+        return _normalize_timestamp_ms(self.clock_offsets_ms, exchange, timestamp_ms)
 
     def normalize_quote_timestamp_ms(self, quote: Quote) -> int:
         """Normalize a Quote's exchange timestamp into local clock time."""
-        return self.normalize_timestamp_ms(quote.exchange, quote.timestamp_ms)
+        return _normalize_timestamp_ms(self.clock_offsets_ms, quote.exchange, quote.timestamp_ms)
 
     def quote_skew_ms(self, quote_a: Quote, quote_b: Quote) -> int:
         """Compute cross-exchange quote timestamp skew (ms) after clock-offset normalization."""
-        ts_a = self.normalize_quote_timestamp_ms(quote_a)
-        ts_b = self.normalize_quote_timestamp_ms(quote_b)
-        return abs(ts_a - ts_b)
+        return _compute_quote_skew_ms(self.clock_offsets_ms, quote_a, quote_b)
 
     def get_quote(self, symbol: str, exchange: ExchangeId | str) -> Quote | None:
         """Retrieve the latest quote for a specific trading pair and exchange."""
@@ -57,15 +86,12 @@ class MarketSnapshot:
     @staticmethod
     def is_quote_fresh_raw(quote: Quote, max_age_ms: int, *, now_ms: int) -> bool:
         """Check `quote` freshness using its raw exchange timestamp without clock offsets."""
-        if max_age_ms < 0:
-            raise ValueError("max_age_ms must be non-negative.")
-        return (now_ms - quote.timestamp_ms) <= max_age_ms
+        return _is_timestamp_within_age(quote.timestamp_ms, max_age_ms, now_ms=now_ms)
 
     def is_quote_fresh(self, quote: Quote, max_age_ms: int, *, now_ms: int) -> bool:
         """Return True if `quote` is fresh relative to `now_ms` after clock normalization."""
-        if max_age_ms < 0:
-            raise ValueError("max_age_ms must be non-negative.")
-        return (now_ms - self.normalize_quote_timestamp_ms(quote)) <= max_age_ms
+        normalized_ts = self.normalize_quote_timestamp_ms(quote)
+        return _is_timestamp_within_age(normalized_ts, max_age_ms, now_ms=now_ms)
 
 
 class MarketState:
@@ -109,21 +135,19 @@ class MarketState:
 
     def get_clock_offset(self, exchange: ExchangeId | str) -> int:
         """Return calibrated clock offset (ms) for `exchange`, defaulting to 0."""
-        return self._clock_offsets_ms.get(ExchangeId.parse(exchange), 0)
+        return _lookup_clock_offset_ms(self._clock_offsets_ms, exchange)
 
     def normalize_timestamp_ms(self, exchange: ExchangeId | str, timestamp_ms: int) -> int:
         """Normalize an exchange timestamp into local clock time using calibrated clock offset."""
-        return timestamp_ms - self.get_clock_offset(exchange)
+        return _normalize_timestamp_ms(self._clock_offsets_ms, exchange, timestamp_ms)
 
     def normalize_quote_timestamp_ms(self, quote: Quote) -> int:
         """Normalize a Quote's exchange timestamp into local clock time."""
-        return self.normalize_timestamp_ms(quote.exchange, quote.timestamp_ms)
+        return _normalize_timestamp_ms(self._clock_offsets_ms, quote.exchange, quote.timestamp_ms)
 
     def quote_skew_ms(self, quote_a: Quote, quote_b: Quote) -> int:
         """Compute cross-exchange quote timestamp skew (ms) after clock-offset normalization."""
-        ts_a = self.normalize_quote_timestamp_ms(quote_a)
-        ts_b = self.normalize_quote_timestamp_ms(quote_b)
-        return abs(ts_a - ts_b)
+        return _compute_quote_skew_ms(self._clock_offsets_ms, quote_a, quote_b)
 
     def update_quote(self, quote: Quote) -> None:
         """Store or overwrite the latest quote for its symbol and exchange."""
@@ -163,6 +187,22 @@ class MarketState:
         if not window:
             return ZERO
         return (Decimal(len(window)) * THOUSAND) / Decimal(self._update_rate_window_ms)
+
+    def invalidate_exchange(self, exchange: ExchangeId | str) -> None:
+        """Purge all cached quotes and orderbooks for `exchange` upon feed disconnection."""
+        ex_id = ExchangeId.parse(exchange)
+        for ex_map in self._quotes.values():
+            ex_map.pop(ex_id, None)
+        for book_map in self._orderbooks.values():
+            book_map.pop(ex_id, None)
+
+    def invalidate_symbol_exchange(self, symbol: str, exchange: ExchangeId | str) -> None:
+        """Purge cached quote and orderbook for a single `(symbol, exchange)` pair."""
+        ex_id = ExchangeId.parse(exchange)
+        if symbol in self._quotes:
+            self._quotes[symbol].pop(ex_id, None)
+        if symbol in self._orderbooks:
+            self._orderbooks[symbol].pop(ex_id, None)
 
     def clear(self) -> None:
         """Remove all stored quotes, orderbooks, clock offsets, and update-rate counters."""
@@ -209,14 +249,14 @@ class MarketState:
             remaining = volume
             updated_levels: list[OrderBookLevel] = []
             for px, vol in raw_levels:
-                if remaining > ZERO:
-                    if vol <= remaining:
-                        remaining -= vol
-                        continue
-                    updated_levels.append((px, vol - remaining))
-                    remaining = ZERO
-                else:
+                if remaining <= ZERO:
                     updated_levels.append((px, vol))
+                    continue
+                if vol <= remaining:
+                    remaining -= vol
+                    continue
+                updated_levels.append((px, vol - remaining))
+                remaining = ZERO
 
             levels_tuple = tuple(updated_levels)
             new_book = (
@@ -271,12 +311,9 @@ class MarketState:
     @staticmethod
     def is_quote_fresh_raw(quote: Quote, max_age_ms: int, *, now_ms: int) -> bool:
         """Check `quote` freshness using its raw exchange timestamp without clock offsets."""
-        if max_age_ms < 0:
-            raise ValueError("max_age_ms must be non-negative.")
-        return (now_ms - quote.timestamp_ms) <= max_age_ms
+        return _is_timestamp_within_age(quote.timestamp_ms, max_age_ms, now_ms=now_ms)
 
     def is_quote_fresh(self, quote: Quote, max_age_ms: int, *, now_ms: int) -> bool:
         """Return True if `quote` is fresh relative to `now_ms` after clock normalization."""
-        if max_age_ms < 0:
-            raise ValueError("max_age_ms must be non-negative.")
-        return (now_ms - self.normalize_quote_timestamp_ms(quote)) <= max_age_ms
+        normalized_ts = self.normalize_quote_timestamp_ms(quote)
+        return _is_timestamp_within_age(normalized_ts, max_age_ms, now_ms=now_ms)

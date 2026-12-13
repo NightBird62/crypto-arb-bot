@@ -49,6 +49,7 @@ from arb_bot.core.types import (
     OrderType,
     RebalanceEventKind,
     Side,
+    parse_taker_fees_map,
     split_pair,
     to_strict_decimal,
 )
@@ -151,12 +152,7 @@ class PaperExecutor(ExecutionEngine):
             raise ValueError("default_taker_fee must be non-negative.")
 
         raw_taker_fees = taker_fees if taker_fees is not None else fees_cfg.exchanges
-        self._taker_fees: dict[ExchangeId, Decimal] = {}
-        for ex, fee in raw_taker_fees.items():
-            parsed_fee = to_strict_decimal(fee, f"taker_fees[{ex}]")
-            if parsed_fee < ZERO:
-                raise ValueError(f"Taker fee for {ex} must be non-negative.")
-            self._taker_fees[ExchangeId.parse(ex)] = parsed_fee
+        self._taker_fees: dict[ExchangeId, Decimal] = parse_taker_fees_map(raw_taker_fees)
 
         self._unwind_one_leg = bool(
             unwind_one_leg if unwind_one_leg is not None else sim_cfg.unwind_one_leg
@@ -343,13 +339,7 @@ class PaperExecutor(ExecutionEngine):
                 raise ValueError("default_taker_fee must be non-negative.")
             self._default_taker_fee = parsed_default
         if taker_fees is not None:
-            updated_fees: dict[ExchangeId, Decimal] = {}
-            for ex, fee in taker_fees.items():
-                parsed_fee = to_strict_decimal(fee, f"taker_fees[{ex}]")
-                if parsed_fee < ZERO:
-                    raise ValueError(f"Taker fee for {ex} must be non-negative.")
-                updated_fees[ExchangeId.parse(ex)] = parsed_fee
-            self._taker_fees = updated_fees
+            self._taker_fees = parse_taker_fees_map(taker_fees)
         if unwind_one_leg is not None:
             self._unwind_one_leg = bool(unwind_one_leg)
         if order_type is not None:

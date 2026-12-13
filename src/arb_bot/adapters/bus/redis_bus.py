@@ -11,8 +11,10 @@ from typing import Annotated, Any, TypeVar
 import redis.asyncio as aioredis
 from loguru import logger
 from pydantic import BaseModel, BeforeValidator, ConfigDict, ValidationError
-from redis.exceptions import RedisError
+from redis.exceptions import RedisError, ResponseError
 
+from arb_bot.adapters.exchanges._http_common import loads_decimal
+from arb_bot.clock import now_ms as clock_now_ms
 from arb_bot.core.errors import BusError, DomainError
 from arb_bot.core.exchange_rules import (
     DEFAULT_STEP_SIZE,
@@ -243,7 +245,7 @@ _PARSE_ERRORS = (
 
 
 class RedisBus(MessageBus):
-    """Async Redis Streams implementation of the MessageBus interface."""
+    """Async Redis Streams implementation of MessageBus with consumer groups, XACK, and backlog coalescing."""
 
     def __init__(
         self,
@@ -255,7 +257,19 @@ class RedisBus(MessageBus):
         latency_hash: str = "arb:exchange:latency",
         rules_hash: str = "arb:exchange:rules",
         wallet_hash: str = "arb:exchange:wallet_status",
+        *,
+        consumer_group: str | None = None,
+        consumer_name: str = "engine-0",
+        read_count: int = 100,
+        coalesce_backlog: bool = True,
+        max_event_age_ms: int | None = None,
+        now_ms_fn: Callable[[], int] = clock_now_ms,
     ) -> None:
+        if read_count <= 0:
+            raise ValueError("read_count must be strictly positive.")
+        if max_event_age_ms is not None and max_event_age_ms < 0:
+            raise ValueError("max_event_age_ms must be non-negative.")
+
         self._redis_url = redis_url
         self._stream = stream
         self._maxlen = maxlen
@@ -263,6 +277,12 @@ class RedisBus(MessageBus):
         self._latency_hash = latency_hash
         self._rules_hash = rules_hash
         self._wallet_hash = wallet_hash
+        self._consumer_group = consumer_group.strip() if consumer_group else None
+        self._consumer_name = consumer_name.strip() or "engine-0"
+        self._read_count = read_count
+        self._coalesce_backlog = bool(coalesce_backlog)
+        self._max_event_age_ms = max_event_age_ms
+        self._now_ms_fn = now_ms_fn
         self._client: aioredis.Redis = (
             client
             if client is not None
@@ -282,6 +302,11 @@ class RedisBus(MessageBus):
     @property
     def supports_live_wallet_metadata(self) -> bool:
         return True
+
+    @property
+    def consumer_group(self) -> str | None:
+        """Configured Redis Streams consumer group name, or None for direct XREAD mode."""
+        return self._consumer_group
 
     @staticmethod
     def serialize_quote(quote: Quote) -> str:
@@ -418,27 +443,186 @@ class RedisBus(MessageBus):
         events, latest_id = await self.fetch_latest_market_events(count=count)
         return [quote for quote, _ in events], latest_id
 
+    async def _drain_stale_pending_entries(self, group_name: str) -> None:
+        """Acknowledge any leftover PEL entries for this consumer from a previous crashed session."""
+        while True:
+            pending_entries: Any = await self._client.xreadgroup(
+                groupname=group_name,
+                consumername=self._consumer_name,
+                streams={self._stream: "0"},
+                count=500,
+            )
+            if not pending_entries:
+                return
+            pel_ids: list[str] = [
+                _decode_str(msg_id)
+                for _sname, messages in pending_entries
+                for msg_id, _fields in messages
+            ]
+            if not pel_ids:
+                return
+            await self._client.xack(self._stream, group_name, *pel_ids)
+            logger.info(
+                "Drained and XACKed {} stale pending entries from Redis group '{}'",
+                len(pel_ids),
+                group_name,
+            )
+
+    async def _ensure_consumer_group(self, group_name: str, start_id: str) -> None:
+        """Idempotently initialize Redis consumer group, drain stale PEL, and align cursor."""
+        group_id = "$" if start_id in ("$", ">") else start_id
+        try:
+            await self._client.xgroup_create(
+                name=self._stream,
+                groupname=group_name,
+                id=group_id,
+                mkstream=True,
+            )
+            logger.info(
+                "Created Redis consumer group '{}' on stream '{}' (start_id={})",
+                group_name,
+                self._stream,
+                group_id,
+            )
+            return
+        except ResponseError as exc:
+            if "BUSYGROUP" not in str(exc).upper():
+                raise
+
+        await self._drain_stale_pending_entries(group_name)
+        if start_id not in (">", "0", "0-0"):
+            try:
+                await self._client.xgroup_setid(
+                    name=self._stream,
+                    groupname=group_name,
+                    id=group_id,
+                )
+            except ResponseError as exc:
+                logger.debug("Redis XGROUP SETID skipped on '{}': {}", self._stream, exc)
+
+    def _extract_and_coalesce_batch(
+        self,
+        entries: Sequence[tuple[Any, Sequence[tuple[Any, Mapping[Any, Any] | None]]]],
+    ) -> tuple[list[tuple[Quote, OrderBookSnapshot | None]], list[str], str | None]:
+        """Parse batch entries, collect all IDs for XACK, and coalesce superseded stale ticks."""
+        ack_ids: list[str] = []
+        last_id: str | None = None
+        parsed_events: list[tuple[Quote, OrderBookSnapshot | None]] = []
+
+        for _stream_name, messages in entries:
+            for message_id, fields in messages:
+                msg_id_str = _decode_str(message_id)
+                ack_ids.append(msg_id_str)
+                last_id = msg_id_str
+                try:
+                    parsed = self._parse_stream_fields(fields)
+                except _PARSE_ERRORS as exc:
+                    logger.warning(
+                        "Skipping malformed Redis stream entry {}: {}",
+                        msg_id_str,
+                        exc,
+                    )
+                    continue
+                if parsed is None:
+                    logger.warning(
+                        "Skipping Redis stream entry {} missing 'quote' field",
+                        msg_id_str,
+                    )
+                    continue
+                parsed_events.append(parsed)
+
+        if self._coalesce_backlog and len(parsed_events) > 1:
+            # Collapse superseded ticks for the same (symbol, exchange), keeping chronological order
+            # of each pair's newest tick in the batch.
+            dedup: dict[tuple[str, ExchangeId], tuple[Quote, OrderBookSnapshot | None]] = {}
+            for quote, book in parsed_events:
+                key = (quote.symbol, quote.exchange)
+                dedup.pop(key, None)
+                dedup[key] = (quote, book)
+            dropped = len(parsed_events) - len(dedup)
+            if dropped > 0:
+                logger.debug(
+                    "Coalesced {} superseded ticks in Redis read batch (kept {})",
+                    dropped,
+                    len(dedup),
+                )
+            parsed_events = list(dedup.values())
+
+        if self._max_event_age_ms is not None and parsed_events:
+            now_ms = self._now_ms_fn()
+            max_age = self._max_event_age_ms
+            fresh_events = [
+                (q, b)
+                for q, b in parsed_events
+                if (now_ms - q.timestamp_ms) <= max_age
+            ]
+            expired = len(parsed_events) - len(fresh_events)
+            if expired > 0:
+                logger.warning(
+                    "Dropped {} stale Redis market ticks exceeding max_event_age_ms={}",
+                    expired,
+                    max_age,
+                )
+            parsed_events = fresh_events
+
+        return parsed_events, ack_ids, last_id
+
     async def subscribe_market_events(
         self,
         start_id: str = "$",
     ) -> AsyncIterator[tuple[Quote, OrderBookSnapshot | None]]:
-        """Yield (Quote, OrderBookSnapshot?) tuples asynchronously from Redis XREAD."""
+        """Yield (Quote, OrderBookSnapshot?) tuples via XREADGROUP + XACK or standalone XREAD."""
+        group_name = self._consumer_group
+        group_ready = False
         last_id = start_id
         backoff_s = 0.5
+
         while True:
             try:
-                entries: Any = await self._client.xread(
-                    streams={self._stream: last_id},
-                    count=100,
-                    block=self._block_ms,
-                )
+                if group_name is not None:
+                    if not group_ready:
+                        await self._ensure_consumer_group(group_name, last_id)
+                        group_ready = True
+                    entries: Any = await self._client.xreadgroup(
+                        groupname=group_name,
+                        consumername=self._consumer_name,
+                        streams={self._stream: ">"},
+                        count=self._read_count,
+                        block=self._block_ms,
+                    )
+                else:
+                    entries = await self._client.xread(
+                        streams={self._stream: last_id},
+                        count=self._read_count,
+                        block=self._block_ms,
+                    )
                 backoff_s = 0.5
             except asyncio.CancelledError:
                 raise
+            except ResponseError as exc:
+                if group_name is not None and "NOGROUP" in str(exc).upper():
+                    logger.warning(
+                        "Redis group '{}' missing on '{}' (stream reset?); recreating group",
+                        group_name,
+                        self._stream,
+                    )
+                    group_ready = False
+                    last_id = "0"
+                    continue
+                jitter_delay = min(10.0, backoff_s * random.uniform(0.75, 1.25))
+                logger.warning(
+                    "Redis stream response error on '{}': {}. Retrying in {:.2f}s...",
+                    self._stream,
+                    exc,
+                    jitter_delay,
+                )
+                await asyncio.sleep(jitter_delay)
+                backoff_s = min(backoff_s * 2, 10.0)
+                continue
             except (RedisError, OSError, TimeoutError) as exc:
                 jitter_delay = min(10.0, backoff_s * random.uniform(0.75, 1.25))
                 logger.warning(
-                    "Redis XREAD error on stream '{}': {}. Retrying in {:.2f}s...",
+                    "Redis read error on stream '{}': {}. Retrying in {:.2f}s...",
                     self._stream,
                     exc,
                     jitter_delay,
@@ -450,28 +634,27 @@ class RedisBus(MessageBus):
             if not entries:
                 continue
 
-            for _stream_name, messages in entries:
-                for message_id, fields in messages:
-                    last_id = _decode_str(message_id)
-                    try:
-                        parsed = self._parse_stream_fields(fields)
-                    except _PARSE_ERRORS as exc:
-                        logger.warning(
-                            "Skipping malformed Redis stream entry {}: {}",
-                            last_id,
-                            exc,
-                        )
-                        continue
-                    if parsed is None:
-                        logger.warning(
-                            "Skipping Redis stream entry {} missing 'quote' field",
-                            last_id,
-                        )
-                        continue
-                    yield parsed
+            events, ack_ids, batch_last_id = self._extract_and_coalesce_batch(entries)
+            if batch_last_id is not None:
+                last_id = batch_last_id
+
+            if group_name is not None and ack_ids:
+                try:
+                    await self._client.xack(self._stream, group_name, *ack_ids)
+                except (RedisError, OSError, TimeoutError) as exc:
+                    logger.warning(
+                        "Redis XACK failed for {} entries on '{}' (group='{}'): {}",
+                        len(ack_ids),
+                        self._stream,
+                        group_name,
+                        exc,
+                    )
+
+            for event in events:
+                yield event
 
     async def subscribe_quotes(self, start_id: str = "$") -> AsyncIterator[Quote]:
-        """Yield Quote events asynchronously from the Redis stream using XREAD."""
+        """Yield Quote events asynchronously from the Redis stream."""
         async for quote, _ in self.subscribe_market_events(start_id=start_id):
             yield quote
 
@@ -492,7 +675,7 @@ class RedisBus(MessageBus):
             key_str = _decode_str(key_raw)
             val_str = _decode_str(val_raw)
             try:
-                payload = json.loads(val_str)
+                payload = loads_decimal(val_str)
                 if isinstance(payload, dict):
                     if inject_exchange_key:
                         payload.setdefault("exchange", key_str)

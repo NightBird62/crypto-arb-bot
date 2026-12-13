@@ -3,6 +3,7 @@
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 
+from arb_bot.core.exchange_rules import ExchangeRulesRegistry
 from arb_bot.core.market_state import MarketSnapshot, MarketState
 from arb_bot.core.models import OrderBookLevel, Quote, TradeSignal
 from arb_bot.core.portfolio import PortfolioBalancesSnapshot
@@ -13,6 +14,7 @@ from arb_bot.core.types import (
     ZERO,
     ExchangeId,
     Side,
+    parse_taker_fees_map,
     split_pair,
     to_strict_decimal,
 )
@@ -31,6 +33,7 @@ class ArbitrageStrategy:
             Mapping[ExchangeId, Decimal | str]
             | Mapping[ExchangeId, Decimal]
             | Mapping[str, Decimal | str]
+            | Mapping[str, Decimal]
             | None
         ) = None,
         exchanges: Sequence[ExchangeId | str] = (ExchangeId.BINANCE, ExchangeId.BYBIT),
@@ -39,6 +42,9 @@ class ArbitrageStrategy:
         inventory_skew_max_bps: Decimal | str = Decimal("0"),
         min_profit_threshold_usdt: Decimal | str = Decimal("0"),
         slippage_buffer_bps: Decimal | str = Decimal("0"),
+        *,
+        rules_registry: ExchangeRulesRegistry | None = None,
+        require_bbo_full_depth: bool = False,
     ) -> None:
         if len(exchanges) < 2:
             raise ValueError("ArbitrageStrategy requires at least two exchanges.")
@@ -54,41 +60,41 @@ class ArbitrageStrategy:
             min_depth_multiplier,
             "min_depth_multiplier",
         )
+        if self._min_depth_multiplier < ONE:
+            raise ValueError("min_depth_multiplier must be at least 1.")
+
         self._inventory_skew_max_bps = to_strict_decimal(
             inventory_skew_max_bps,
             "inventory_skew_max_bps",
         )
         if self._inventory_skew_max_bps < ZERO:
             raise ValueError("inventory_skew_max_bps must be non-negative.")
+
         self._min_profit_threshold_usdt = to_strict_decimal(
             min_profit_threshold_usdt,
             "min_profit_threshold_usdt",
         )
         if self._min_profit_threshold_usdt < ZERO:
             raise ValueError("min_profit_threshold_usdt must be non-negative.")
+
         self._slippage_buffer_bps = to_strict_decimal(
             slippage_buffer_bps,
             "slippage_buffer_bps",
         )
         if self._slippage_buffer_bps < ZERO:
             raise ValueError("slippage_buffer_bps must be non-negative.")
-        self._trade_size_usdt = to_strict_decimal(trade_size_usdt, "trade_size_usdt")
-        self._default_taker_fee = to_strict_decimal(default_taker_fee, "default_taker_fee")
 
+        self._trade_size_usdt = to_strict_decimal(trade_size_usdt, "trade_size_usdt")
         if self._trade_size_usdt <= ZERO:
             raise ValueError("trade_size_usdt must be positive.")
+
+        self._default_taker_fee = to_strict_decimal(default_taker_fee, "default_taker_fee")
         if self._default_taker_fee < ZERO:
             raise ValueError("default_taker_fee must be non-negative.")
-        if self._min_depth_multiplier < ONE:
-            raise ValueError("min_depth_multiplier must be at least 1.")
 
-        self._taker_fees: dict[ExchangeId, Decimal] = {}
-        if taker_fees is not None:
-            for ex, fee in taker_fees.items():
-                parsed_fee = to_strict_decimal(fee, f"taker_fees[{ex}]")
-                if parsed_fee < ZERO:
-                    raise ValueError(f"Taker fee for {ex} must be non-negative.")
-                self._taker_fees[ExchangeId.parse(ex)] = parsed_fee
+        self._taker_fees: dict[ExchangeId, Decimal] = parse_taker_fees_map(taker_fees)
+        self._rules_registry = rules_registry
+        self._require_bbo_full_depth = bool(require_bbo_full_depth)
 
         self._exchanges: tuple[ExchangeId, ...] = tuple(
             dict.fromkeys(ExchangeId.parse(ex) for ex in exchanges)
@@ -116,6 +122,7 @@ class ArbitrageStrategy:
             Mapping[ExchangeId, Decimal | str]
             | Mapping[ExchangeId, Decimal]
             | Mapping[str, Decimal | str]
+            | Mapping[str, Decimal]
             | None
         ) = None,
         max_quote_skew_ms: int | None = None,
@@ -123,6 +130,7 @@ class ArbitrageStrategy:
         inventory_skew_max_bps: Decimal | str | None = None,
         min_profit_threshold_usdt: Decimal | str | None = None,
         slippage_buffer_bps: Decimal | str | None = None,
+        rules_registry: ExchangeRulesRegistry | None = None,
     ) -> None:
         """Dynamically update strategy parameters during live configuration reload."""
         if max_quote_age_ms is not None:
@@ -172,13 +180,9 @@ class ArbitrageStrategy:
                 raise ValueError("default_taker_fee must be non-negative.")
             self._default_taker_fee = parsed_fee
         if taker_fees is not None:
-            updated_fees: dict[ExchangeId, Decimal] = {}
-            for ex, fee in taker_fees.items():
-                parsed_ex_fee = to_strict_decimal(fee, f"taker_fees[{ex}]")
-                if parsed_ex_fee < ZERO:
-                    raise ValueError(f"Taker fee for {ex} must be non-negative.")
-                updated_fees[ExchangeId.parse(ex)] = parsed_ex_fee
-            self._taker_fees = updated_fees
+            self._taker_fees = parse_taker_fees_map(taker_fees)
+        if rules_registry is not None:
+            self._rules_registry = rules_registry
 
     @staticmethod
     def _walk_l2_levels(
@@ -350,24 +354,39 @@ class ArbitrageStrategy:
         *,
         side: Side,
         top_price: Decimal,
+        top_volume: Decimal,
         target_vol: Decimal,
         required_depth_vol: Decimal,
         now_ms: int,
-    ) -> tuple[Decimal, Decimal] | None:
+    ) -> tuple[Decimal, Decimal, int | None] | None:
         book = market_state.get_orderbook(pair, exchange)
         if book is None:
-            return top_price, top_price
-        book_age_ms = now_ms - market_state.normalize_timestamp_ms(exchange, book.timestamp_ms)
-        if book_age_ms > self._max_quote_age_ms:
-            if self._min_depth_multiplier > ONE:
+            if self._require_bbo_full_depth and top_volume < required_depth_vol:
                 return None
-            return top_price, top_price
+            return top_price, top_price, None
+
+        norm_book_ts = market_state.normalize_timestamp_ms(exchange, book.timestamp_ms)
+        book_age_ms = now_ms - norm_book_ts
+        if book_age_ms > self._max_quote_age_ms:
+            if self._min_depth_multiplier > ONE or (
+                self._require_bbo_full_depth and top_volume < required_depth_vol
+            ):
+                return None
+            return top_price, top_price, None
 
         levels = book.asks if side is Side.BUY else book.bids
         walked = self._walk_l2_levels(levels, target_vol)
         if walked is None:
             return None
         eff_vwap, worst_px = walked
+
+        if side is Side.BUY and eff_vwap > top_price:
+            refined_vol = self._trade_size_usdt / eff_vwap
+            refined = self._walk_l2_levels(levels, refined_vol)
+            if refined is None:
+                return None
+            eff_vwap, worst_px = refined
+
         if self._min_depth_multiplier > ONE:
             cushion_vol = (
                 (self._trade_size_usdt / eff_vwap) * self._min_depth_multiplier
@@ -378,7 +397,7 @@ class ArbitrageStrategy:
             if cushion is None:
                 return None
             _, worst_px = cushion
-        return eff_vwap, worst_px
+        return eff_vwap, worst_px, norm_book_ts
 
     def _evaluate_route(
         self,
@@ -418,13 +437,14 @@ class ArbitrageStrategy:
             buy_exchange,
             side=Side.BUY,
             top_price=buy_quote.ask_price,
+            top_volume=buy_quote.ask_volume,
             target_vol=initial_vol,
             required_depth_vol=initial_vol * self._min_depth_multiplier,
             now_ms=now_ms,
         )
         if buy_resolved is None:
             return None
-        eff_ask_vwap, worst_ask_px = buy_resolved
+        eff_ask_vwap, worst_ask_px, buy_book_ts = buy_resolved
 
         target_vol = self._trade_size_usdt / eff_ask_vwap
         sell_resolved = self._resolve_leg_book_prices(
@@ -433,16 +453,38 @@ class ArbitrageStrategy:
             sell_exchange,
             side=Side.SELL,
             top_price=sell_quote.bid_price,
+            top_volume=sell_quote.bid_volume,
             target_vol=target_vol,
             required_depth_vol=target_vol * self._min_depth_multiplier,
             now_ms=now_ms,
         )
         if sell_resolved is None:
             return None
-        eff_bid_vwap, worst_bid_px = sell_resolved
+        eff_bid_vwap, worst_bid_px, sell_book_ts = sell_resolved
+
+        if (
+            self._max_quote_skew_ms is not None
+            and buy_book_ts is not None
+            and sell_book_ts is not None
+            and abs(buy_book_ts - sell_book_ts) > self._max_quote_skew_ms
+        ):
+            return None
 
         if eff_bid_vwap <= eff_ask_vwap or worst_bid_px <= worst_ask_px:
             return None
+
+        if self._rules_registry is not None:
+            sizing = self._rules_registry.round_arbitrage_sizing(
+                buy_exchange=buy_exchange,
+                sell_exchange=sell_exchange,
+                pair=pair,
+                raw_qty=target_vol,
+                buy_price=worst_ask_px,
+                sell_price=worst_bid_px,
+            )
+            if sizing.error is not None or sizing.buy_qty <= ZERO:
+                return None
+            target_vol = sizing.buy_qty
 
         fee_buy = self.get_taker_fee(buy_exchange)
         fee_sell = self.get_taker_fee(sell_exchange)
@@ -479,7 +521,11 @@ class ArbitrageStrategy:
                 )
                 * HUNDRED
             )
-            marginal_vol = self._trade_size_usdt / worst_ask_px
+            marginal_vol = (
+                target_vol
+                if self._rules_registry is not None
+                else (self._trade_size_usdt / worst_ask_px)
+            )
             _, _, marginal_expected_net_pnl = self.calculate_expected_net_pnl(
                 buy_price=worst_ask_px,
                 sell_price=worst_bid_px,

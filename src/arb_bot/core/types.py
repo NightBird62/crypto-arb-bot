@@ -1,6 +1,6 @@
 """Core domain constants, enums, and pure-Decimal conversion helpers."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Any, Self
@@ -224,3 +224,24 @@ def median_int(values: Sequence[int]) -> int:
     if n % 2 == 1:
         return ordered[mid]
     return (ordered[mid - 1] + ordered[mid]) // 2
+
+
+def parse_taker_fees_map(
+    taker_fees: (
+        Mapping[ExchangeId, Decimal | str]
+        | Mapping[ExchangeId, Decimal]
+        | Mapping[str, Decimal | str]
+        | Mapping[str, Decimal]
+        | None
+    ),
+) -> dict[ExchangeId, Decimal]:
+    """Validate and normalize an optional exchange -> taker fee mapping into strict Decimals."""
+    if taker_fees is None:
+        return {}
+    parsed: dict[ExchangeId, Decimal] = {}
+    for ex, fee in taker_fees.items():
+        parsed_fee = to_strict_decimal(fee, f"taker_fees[{ex}]")
+        if parsed_fee < ZERO:
+            raise ValueError(f"Taker fee for {ex} must be non-negative.")
+        parsed[ExchangeId.parse(ex)] = parsed_fee
+    return parsed

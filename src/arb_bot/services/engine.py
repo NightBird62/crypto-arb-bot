@@ -4,11 +4,10 @@ import asyncio
 import contextlib
 import os
 import signal
-from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from types import FrameType
 from typing import Any
 
 from loguru import logger
@@ -59,6 +58,7 @@ from arb_bot.services.wiring import (
     _build_rest_simulator,
     _build_rules_registry,
     _build_simulation_components,
+    register_shutdown_signals,
 )
 
 # Re-exported for backwards-compatible imports in existing test suites/CLIs
@@ -537,6 +537,7 @@ class EngineRuntime:
             inventory_skew_max_bps=config.risk.inventory_skew_max_bps,
             min_profit_threshold_usdt=config.risk.min_profit_threshold_usdt,
             slippage_buffer_bps=config.risk.slippage_buffer_bps,
+            rules_registry=rules_registry,
         )
         enforce_checks, eff_req_open, _ = config.resolve_transfer_flags()
         self._enforce_wallet_transfer_checks = enforce_checks
@@ -586,7 +587,7 @@ class EngineRuntime:
 
         self._cumulative_net_pnl_usdt = ZERO
         self._pending_config_reload = False
-        self._in_flight_trade: asyncio.Task[ExecutionResult | None] | None = None
+        self._in_flight_tasks: set[asyncio.Task[Any]] = set()
         self._stream_start_id = "$"
         self._quote_context = self._build_quote_context()
 
@@ -1042,6 +1043,13 @@ class EngineRuntime:
             )
         return finalized
 
+    def _track_shielded_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        """Create and track a background persistence task so shutdown drains it cleanly."""
+        task: asyncio.Task[Any] = asyncio.create_task(coro)
+        self._in_flight_tasks.add(task)
+        task.add_done_callback(self._in_flight_tasks.discard)
+        return task
+
     async def _run_in_flight_task(
         self,
         coro: Coroutine[Any, Any, ExecutionResult | None],
@@ -1049,8 +1057,7 @@ class EngineRuntime:
         error_context: str,
     ) -> ExecutionResult | None:
         """Run a persistence-bearing coroutine shielded from mid-write cancellation."""
-        task = asyncio.create_task(coro)
-        self._in_flight_trade = task
+        task: asyncio.Task[ExecutionResult | None] = self._track_shielded_task(coro)
         try:
             await asyncio.shield(task)
             if not task.cancelled():
@@ -1061,9 +1068,6 @@ class EngineRuntime:
         except _ENGINE_ERRORS as exc:
             logger.exception("Unhandled error {}: {}", error_context, exc)
             return None
-        finally:
-            if task.done():
-                self._in_flight_trade = None
 
     async def _settle_due_orders(self, now_ms: int, *, force_flush: bool = False) -> None:
         self._executor.process_pending_transfers(now_ms)
@@ -1305,7 +1309,8 @@ class EngineRuntime:
                 rebalance_fees_usdt=rebalance_fees,
                 unrealized_inventory_pnl_usdt=unrealized_pnl,
             )
-            await asyncio.shield(self._repo.save_portfolio_snapshot(snapshot))
+            mtm_write_task = self._track_shielded_task(self._repo.save_portfolio_snapshot(snapshot))
+            await asyncio.shield(mtm_write_task)
             logger.debug(
                 "Persisted MTM portfolio snapshot | equity={} | initial={} | realized={} | "
                 "reb_fees={} | unrealized={} | unpriced={}",
@@ -1349,23 +1354,7 @@ class EngineRuntime:
 
         if register_signals:
             loop = asyncio.get_running_loop()
-
-            def _make_sync_handler(
-                bound_sig: signal.Signals,
-            ) -> Callable[[int, FrameType | None], None]:
-                def _handler(_signum: int, _frame: FrameType | None) -> None:
-                    loop.call_soon_threadsafe(self.handle_shutdown, bound_sig)
-
-                return _handler
-
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                try:
-                    loop.add_signal_handler(sig, self.handle_shutdown, sig)
-                except NotImplementedError:
-                    try:
-                        signal.signal(sig, _make_sync_handler(sig))
-                    except (ValueError, OSError):
-                        logger.warning("Signal handler registration not supported for {}", sig.name)
+            register_shutdown_signals(loop, self.handle_shutdown)
             if hasattr(signal, "SIGUSR1"):
                 with contextlib.suppress(NotImplementedError, ValueError):
                     loop.add_signal_handler(signal.SIGUSR1, self.handle_profit_report)
@@ -1408,17 +1397,18 @@ class EngineRuntime:
         except* asyncio.CancelledError:
             logger.info("Engine quote stream cancelled during shutdown")
         finally:
-            if self._in_flight_trade is not None:
-                if not self._in_flight_trade.done():
-                    logger.info("Awaiting in-flight paper trade persistence before exit...")
-                try:
-                    await self._in_flight_trade
-                except asyncio.CancelledError:
-                    pass
-                except _ENGINE_ERRORS as exc:
-                    logger.exception("In-flight paper trade failed during shutdown: {}", exc)
-                finally:
-                    self._in_flight_trade = None
+            if self._in_flight_tasks:
+                pending_writes = [t for t in self._in_flight_tasks if not t.done()]
+                if pending_writes:
+                    logger.info(
+                        "Awaiting {} in-flight persistence task(s) before exit...",
+                        len(pending_writes),
+                    )
+                results = await asyncio.gather(*list(self._in_flight_tasks), return_exceptions=True)
+                for res in results:
+                    if isinstance(res, Exception) and not isinstance(res, asyncio.CancelledError):
+                        logger.exception("In-flight persistence task failed during shutdown: {}", res)
+                self._in_flight_tasks.clear()
             if self._owns_repo:
                 try:
                     await self._repo.close()
@@ -1450,7 +1440,12 @@ async def run_engine(
     bus: MessageBus = (
         redis_bus
         if redis_bus is not None
-        else RedisBus(redis_url=redis_url, stream=app_cfg.redis.stream)
+        else RedisBus(
+            redis_url=redis_url,
+            stream=app_cfg.redis.stream,
+            consumer_group=app_cfg.redis.consumer_group,
+            consumer_name=app_cfg.redis.consumer_name,
+        )
     )
     owns_repo = repository is None
     repo: TradeRepository = (

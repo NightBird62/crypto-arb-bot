@@ -124,6 +124,8 @@ class TelemetrySyncService:
             for ex_id, telem in telemetries.items():
                 if telem.clock_offset_ms is not None:
                     self._market_state.set_clock_offset(ex_id, telem.clock_offset_ms)
+                if not telem.healthy:
+                    self._market_state.invalidate_exchange(ex_id)
                 if self._latency_model is not None:
                     self._latency_model.record_telemetry(telem, now_ms=now_ms)
         except _SYNC_ERRORS as exc:

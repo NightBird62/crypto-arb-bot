@@ -1,4 +1,11 @@
-"""Dependency wiring builders for Engine simulation, latency, exchange rules, and REST simulator."""
+"""Dependency wiring builders and OS signal registration helpers for services."""
+
+import asyncio
+import signal
+from collections.abc import Callable, Sequence
+from types import FrameType
+
+from loguru import logger
 
 from arb_bot.adapters.execution.rest_simulator import (
     ExchangeRestLimitConfig,
@@ -72,12 +79,9 @@ def _build_simulation_components(
     return latency_model, fill_model, True
 
 
-def _build_rules_registry(config: AppConfig) -> ExchangeRulesRegistry | None:
-    """Build ExchangeRulesRegistry populated with configured wallet/fee overrides."""
+def build_populated_rules_registry(config: AppConfig) -> ExchangeRulesRegistry:
+    """Instantiate an ExchangeRulesRegistry populated with configured wallet and fee overrides."""
     sim = config.simulation
-    if not sim.enforce_exchange_rules:
-        return None
-
     _, _, effective_block_suspended = config.resolve_transfer_flags()
     registry = ExchangeRulesRegistry(
         assume_withdraw_matches_deposit_when_unknown=sim.assume_withdraw_matches_deposit_when_unknown,
@@ -87,6 +91,39 @@ def _build_rules_registry(config: AppConfig) -> ExchangeRulesRegistry | None:
     registry.replace_wallet_overrides(parse_wallet_overrides_mapping(sim.wallet_overrides_raw))
     registry.replace_withdrawal_fee_overrides(sim.withdrawal_fee_overrides)
     return registry
+
+
+def _build_rules_registry(config: AppConfig) -> ExchangeRulesRegistry | None:
+    """Build ExchangeRulesRegistry when `enforce_exchange_rules` is enabled."""
+    if not config.simulation.enforce_exchange_rules:
+        return None
+    return build_populated_rules_registry(config)
+
+
+def register_shutdown_signals(
+    loop: asyncio.AbstractEventLoop,
+    on_shutdown: Callable[[signal.Signals], None],
+    *,
+    signals: Sequence[signal.Signals] = (signal.SIGINT, signal.SIGTERM),
+) -> None:
+    """Register async event-loop signal handlers with cross-platform `signal.signal` fallback."""
+
+    def _make_sync_handler(
+        bound_sig: signal.Signals,
+    ) -> Callable[[int, FrameType | None], None]:
+        def _handler(_signum: int, _frame: FrameType | None) -> None:
+            loop.call_soon_threadsafe(on_shutdown, bound_sig)
+
+        return _handler
+
+    for sig in signals:
+        try:
+            loop.add_signal_handler(sig, on_shutdown, sig)
+        except NotImplementedError:
+            try:
+                signal.signal(sig, _make_sync_handler(sig))
+            except (ValueError, OSError):
+                logger.warning("Signal handler registration not supported for {}", sig.name)
 
 
 def _build_rest_simulator(

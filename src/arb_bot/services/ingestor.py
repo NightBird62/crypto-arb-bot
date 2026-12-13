@@ -5,7 +5,6 @@ import os
 import signal
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from types import FrameType
 from typing import Any
 
 from loguru import logger
@@ -31,6 +30,7 @@ from arb_bot.services.telemetry_sync import (
     merge_exchange_telemetry,
     publish_merged_telemetry,
 )
+from arb_bot.services.wiring import register_shutdown_signals
 
 load_config = load_raw_config
 
@@ -628,22 +628,7 @@ async def run_ingestor(
                 logger.info("Received signal {}; initiating graceful shutdown...", sig.name)
                 stop_event.set()
 
-        def _make_sync_handler(
-            bound_sig: signal.Signals,
-        ) -> Callable[[int, FrameType | None], None]:
-            def _handler(_signum: int, _frame: FrameType | None) -> None:
-                loop.call_soon_threadsafe(_handle_shutdown, bound_sig)
-
-            return _handler
-
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            try:
-                loop.add_signal_handler(sig, _handle_shutdown, sig)
-            except NotImplementedError:
-                try:
-                    signal.signal(sig, _make_sync_handler(sig))
-                except (ValueError, OSError):
-                    logger.warning("Signal handler registration not supported for {}", sig.name)
+        register_shutdown_signals(loop, _handle_shutdown)
 
     async def _shutdown_watcher(tasks: list[asyncio.Task[None]]) -> None:
         await stop_event.wait()

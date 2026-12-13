@@ -36,16 +36,29 @@ class RestRateLimiter:
             | None
         ) = None,
         default_limit: ExchangeRestLimitConfig | None = None,
+        *,
+        ip_ban_after_429_strikes: int = 0,
+        ip_ban_duration_ms: int = 60_000,
     ) -> None:
+        if ip_ban_after_429_strikes < 0:
+            raise ValueError("ip_ban_after_429_strikes must be non-negative.")
+        if ip_ban_duration_ms <= 0:
+            raise ValueError("ip_ban_duration_ms must be strictly positive.")
         self._limits: dict[ExchangeId, ExchangeRestLimitConfig] = {
             ExchangeId.parse(ex): cfg for ex, cfg in (limits or {}).items()
         }
         self._default_limit = default_limit or ExchangeRestLimitConfig()
+        self._ip_ban_after_429_strikes = ip_ban_after_429_strikes
+        self._ip_ban_duration_ms = ip_ban_duration_ms
         self._history: dict[ExchangeId, deque[int]] = {}
+        self._429_strikes: dict[ExchangeId, int] = {}
+        self._banned_until_ms: dict[ExchangeId, int] = {}
 
     def reset(self) -> None:
-        """Clear all recorded REST request timestamps."""
+        """Clear all recorded REST request timestamps and IP ban states."""
         self._history.clear()
+        self._429_strikes.clear()
+        self._banned_until_ms.clear()
 
     def _prune(self, ex_key: ExchangeId, now_ms: int, window_ms: int) -> deque[int]:
         bucket = self._history.setdefault(ex_key, deque())
@@ -54,21 +67,48 @@ class RestRateLimiter:
             bucket.popleft()
         return bucket
 
-    def try_acquire(self, exchange: ExchangeId | str, now_ms: int) -> tuple[bool, str | None]:
-        """Attempt to consume one REST order slot for `exchange` at `now_ms`."""
+    def try_acquire_status(
+        self,
+        exchange: ExchangeId | str,
+        now_ms: int,
+    ) -> tuple[bool, int, str | None]:
+        """Attempt to consume one REST order slot; return `(allowed, http_status, error)`."""
         ex_key = ExchangeId.parse(exchange)
-        cfg = self._limits.get(ex_key, self._default_limit)
-        if cfg.max_orders <= 0:
-            return False, f"REST order placement disabled on {ex_key} (max_orders=0)."
-        bucket = self._prune(ex_key, now_ms, cfg.window_ms)
-        if len(bucket) >= cfg.max_orders:
+        banned_until = self._banned_until_ms.get(ex_key, 0)
+        if banned_until > now_ms:
             return (
                 False,
+                418,
+                f"HTTP 418 IP auto-ban active on {ex_key} for {banned_until - now_ms}ms",
+            )
+        cfg = self._limits.get(ex_key, self._default_limit)
+        if cfg.max_orders <= 0:
+            return False, 429, f"REST order placement disabled on {ex_key} (max_orders=0)."
+        bucket = self._prune(ex_key, now_ms, cfg.window_ms)
+        if len(bucket) >= cfg.max_orders:
+            strikes = self._429_strikes.get(ex_key, 0) + 1
+            self._429_strikes[ex_key] = strikes
+            if self._ip_ban_after_429_strikes > 0 and strikes >= self._ip_ban_after_429_strikes:
+                self._banned_until_ms[ex_key] = now_ms + self._ip_ban_duration_ms
+                return (
+                    False,
+                    418,
+                    f"HTTP 418 IP auto-ban triggered on {ex_key} after {strikes} HTTP 429 violations",
+                )
+            return (
+                False,
+                429,
                 f"HTTP 429 REST rate limit exceeded on {ex_key} "
                 f"({len(bucket)}/{cfg.max_orders} orders in {cfg.window_ms}ms)",
             )
+        self._429_strikes[ex_key] = 0
         bucket.append(now_ms)
-        return True, None
+        return True, 200, None
+
+    def try_acquire(self, exchange: ExchangeId | str, now_ms: int) -> tuple[bool, str | None]:
+        """Attempt to consume one REST order slot for `exchange` at `now_ms`."""
+        allowed, _status, err = self.try_acquire_status(exchange, now_ms)
+        return allowed, err
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,10 +269,12 @@ class SimulatedRestOrderClient:
             client_order_id=client_id,
         )
 
-        allowed, rate_err = self._rate_limiter.try_acquire(ex_key, now_ms)
+        allowed, rate_status, rate_err = self._rate_limiter.try_acquire_status(ex_key, now_ms)
         if not allowed:
+            err_code = "IP_BANNED" if rate_status == 418 else "RATE_LIMIT"
             logger.warning(
-                "Shadow REST order rejected (429) | exchange={} | endpoint={} | err={}",
+                "Shadow REST order rejected ({}) | exchange={} | endpoint={} | err={}",
+                rate_status,
                 ex_key,
                 endpoint,
                 rate_err,
@@ -243,8 +285,8 @@ class SimulatedRestOrderClient:
                 endpoint=endpoint,
                 client_order_id=client_id,
                 payload=payload,
-                http_status=429,
-                error_code="RATE_LIMIT",
+                http_status=rate_status,
+                error_code=err_code,
                 error_message=rate_err,
             )
 

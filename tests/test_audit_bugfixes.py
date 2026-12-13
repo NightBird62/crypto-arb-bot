@@ -942,7 +942,6 @@ async def test_finalize_execution_result_consumes_liquidity_for_immediate_unwind
     # Case 1: ONE_LEG_UNWOUND consumes buy ask AND unwind sell bid on buy_exchange
     state_unwound = MarketState()
     state_unwound.update_quote(_quote("binance", "SOL/USDT", "99.80", "100.00", "2.0", now_ms))
-    state_unwound.update_book_res = None
     state_unwound.update_orderbook(
         _book("binance", "SOL/USDT", [("99.80", "2.0")], [("100.00", "2.0")], now_ms)
     )

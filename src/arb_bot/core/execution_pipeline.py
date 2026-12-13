@@ -11,7 +11,15 @@ from arb_bot.core.market_state import MarketState
 from arb_bot.core.models import OrderBookSnapshot, Quote, TradeSignal
 from arb_bot.core.portfolio import DeferredUnwindContext
 from arb_bot.core.strategy import ArbitrageStrategy
-from arb_bot.core.types import HUNDRED, ZERO, ExchangeId, LatencyLeg, Side
+from arb_bot.core.types import (
+    HUNDRED,
+    ZERO,
+    ExchangeId,
+    LatencyLeg,
+    Side,
+    parse_taker_fees_map,
+    to_strict_decimal,
+)
 
 
 @dataclass(slots=True)
@@ -113,17 +121,22 @@ class ExecutionScheduler:
     ) -> None:
         if max_pending_orders <= 0:
             raise ValueError("max_pending_orders must be strictly positive.")
-        if slippage_buffer_bps < ZERO:
+        parsed_default_fee = to_strict_decimal(default_taker_fee, "default_taker_fee")
+        if parsed_default_fee < ZERO:
+            raise ValueError("default_taker_fee must be non-negative.")
+        parsed_trade_size = to_strict_decimal(trade_size_usdt, "trade_size_usdt")
+        if parsed_trade_size <= ZERO:
+            raise ValueError("trade_size_usdt must be strictly positive.")
+        parsed_slippage = to_strict_decimal(slippage_buffer_bps, "slippage_buffer_bps")
+        if parsed_slippage < ZERO:
             raise ValueError("slippage_buffer_bps must be non-negative.")
         self._latency_model = latency_model
         self._max_pending_orders = max_pending_orders
-        self._default_taker_fee = default_taker_fee
-        self._taker_fees: dict[ExchangeId, Decimal] = {
-            ExchangeId.parse(ex): fee for ex, fee in (taker_fees or {}).items()
-        }
-        self._trade_size_usdt = trade_size_usdt
+        self._default_taker_fee = parsed_default_fee
+        self._taker_fees: dict[ExchangeId, Decimal] = parse_taker_fees_map(taker_fees)
+        self._trade_size_usdt = parsed_trade_size
         self._market_state = market_state
-        self._slippage_buffer_bps = slippage_buffer_bps
+        self._slippage_buffer_bps = parsed_slippage
         self._id_generator = id_generator
         self._order_seq = 0
         self._heap_seq = 0
@@ -148,21 +161,22 @@ class ExecutionScheduler:
     ) -> None:
         """Dynamically update scheduler fee and sizing parameters during config reload."""
         if trade_size_usdt is not None:
-            if trade_size_usdt <= ZERO:
+            parsed_size = to_strict_decimal(trade_size_usdt, "trade_size_usdt")
+            if parsed_size <= ZERO:
                 raise ValueError("trade_size_usdt must be strictly positive.")
-            self._trade_size_usdt = trade_size_usdt
+            self._trade_size_usdt = parsed_size
         if default_taker_fee is not None:
-            if default_taker_fee < ZERO:
+            parsed_fee = to_strict_decimal(default_taker_fee, "default_taker_fee")
+            if parsed_fee < ZERO:
                 raise ValueError("default_taker_fee must be non-negative.")
-            self._default_taker_fee = default_taker_fee
+            self._default_taker_fee = parsed_fee
         if taker_fees is not None:
-            self._taker_fees = {
-                ExchangeId.parse(ex): fee for ex, fee in taker_fees.items()
-            }
+            self._taker_fees = parse_taker_fees_map(taker_fees)
         if slippage_buffer_bps is not None:
-            if slippage_buffer_bps < ZERO:
+            parsed_slip = to_strict_decimal(slippage_buffer_bps, "slippage_buffer_bps")
+            if parsed_slip < ZERO:
                 raise ValueError("slippage_buffer_bps must be non-negative.")
-            self._slippage_buffer_bps = slippage_buffer_bps
+            self._slippage_buffer_bps = parsed_slip
 
     def _next_heap_seq(self) -> int:
         self._heap_seq += 1

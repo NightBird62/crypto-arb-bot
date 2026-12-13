@@ -1,20 +1,20 @@
-# Zasady projektu (Crypto Arb Bot)
+# Project Rules (Crypto Arb Bot)
 
-## Bezpieczeństwo i zakres (v0.1)
-- Wersja 1 działa WYŁĄCZNIE w trybie Shadow Mode (Paper Trading).
-- Zakaz dodawania prawdziwych kluczy API, podpisywania zleceń i wysyłania realnych transakcji.
+## Security & Scope (v0.1)
+- Version 0.1 runs EXCLUSIVELY in Shadow Mode (Paper Trading).
+- Adding real API keys, signing orders, or dispatching live transactions is strictly prohibited.
 
-## Standardy kodu
-- Python 3.11+, typowanie statyczne, pełne wsparcie dla asyncio.
-- Do cen, wolumenów, prowizji i P&L używaj WYŁĄCZNIE decimal.Decimal (zakaz float).
-- Zakaz blokującego I/O wewnątrz pętli asyncio (używaj aiosqlite, aiohttp, websockets).
-- Logowanie wyłącznie przez loguru.
+## Code Standards
+- Python 3.11+, strict static typing, full `asyncio` concurrency support.
+- Use `decimal.Decimal` EXCLUSIVELY for prices, volumes, fees, spreads, and P&L (`float` is strictly prohibited).
+- Blocking I/O inside the `asyncio` event loop is strictly prohibited (use `aiosqlite`, `aiohttp`, `websockets`, `redis.asyncio`).
+- Logging exclusively via `loguru`.
 
-## Narzędzia i uruchamianie
-- Zależności zarządzane wyłącznie przez uv (uv add, uv sync).
-- Testy uruchamiane przez uv run pytest.
-- Kontenery działają pod rootless Podmanem.
+## Tooling & Execution
+- Dependencies managed exclusively via `uv` (`uv add`, `uv sync`).
+- Tests executed via `uv run pytest`.
+- Containers run under rootless Podman.
 
-## Ochrona architektury
-- Zakaz modyfikowania src/arb_bot/core/models.py oraz src/arb_bot/core/interfaces.py bez wyraźnej zgody użytkownika.
-- Przeczytaj docs/ARCHITECTURE.md i docs/PLAN.md przed rozpoczęciem pracy.
+## Architecture Protection
+- Modifying `src/arb_bot/core/models.py` or `src/arb_bot/core/interfaces.py` without explicit user permission is strictly prohibited.
+- Read `docs/ARCHITECTURE.md` and `docs/PLAN.md` before starting work.

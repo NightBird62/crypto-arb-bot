@@ -76,6 +76,7 @@ async def test_whole_app_edge_cases_and_profitability_with_production_config(
     cfg["risk"]["failure_cooldown_ms"] = 10
     cfg["simulation"]["telemetry_sync_interval_ms"] = 10
     cfg["simulation"]["mtm_snapshot_interval_sec"] = 1
+    cfg["simulation"]["seed"] = 42
 
     class FullAppEdgeCaseBus(MessageBus):
         supports_live_telemetry = True

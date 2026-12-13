@@ -73,8 +73,8 @@ All runtime settings live in [`config/config.yaml`](config/config.yaml) (decimal
 
 - `mode`: Must remain `"shadow"` (enforced at startup).
 - `pairs`: 21 USDT spot pairs across majors, L1/L2, DeFi, and memecoins.
-- `risk`: `min_spread_pct` (`"0.35"`), `min_profit_threshold_usdt` (`"0.01"`), `slippage_buffer_bps` (`"5"`), `inventory_skew_max_bps` (`"15"`), `max_quote_age_ms` (`2000`), `max_quote_skew_ms` (`150`), `min_depth_multiplier` (`"3.0"`), `default_trade_size_usdt` (`"25.0"`), rate limits, and cooldowns.
-- `simulation`: L2 order book walking (`binance_realtime_bbo_overlay: true`), `limit_ioc` slippage (`"15"` bps), live latency mode (`latency_mode: "live"` with `RestLatencyProber`), feed health circuit breaker (`max_ws_rtt_ms: 1500`), exchange latency profiles, and wallet transfer checks.
+- `risk`: `min_spread_pct` (`"0.06"`), `min_profit_threshold_usdt` (`"0.005"`), `slippage_buffer_bps` (`"2"`), `inventory_skew_max_bps` (`"8"`), `max_quote_age_ms` (`2000`), `max_quote_skew_ms` (`600`), `min_depth_multiplier` (`"1.5"`), `default_trade_size_usdt` (`"25.0"`), rate limits, and cooldowns.
+- `simulation`: L2 order book walking (`binance_realtime_bbo_overlay: true`), `limit_ioc` slippage (`"8"` bps), live latency mode (`latency_mode: "live"` with `RestLatencyProber`), feed health circuit breaker (`max_ws_rtt_ms: 1500`), exchange latency profiles, and wallet transfer checks.
 
 ---
 
@@ -85,7 +85,7 @@ All runtime settings live in [`config/config.yaml`](config/config.yaml) (decimal
 │   └── config.yaml           # Strategy, risk, paper wallet, and simulation settings
 ├── docs/
 │   ├── ARCHITECTURE.md       # System architecture overview (EN)
-│   ├── MANUAL.md             # Full operations & troubleshooting manual (PL)
+│   ├── MANUAL.md             # Full operations & troubleshooting manual (EN)
 │   ├── MARKET.md             # Market realism simulation & projections (EN)
 │   └── PLAN.md               # Implementation roadmap (EN)
 ├── src/arb_bot/
@@ -103,7 +103,7 @@ All runtime settings live in [`config/config.yaml`](config/config.yaml) (decimal
 ## Documentation
 
 - [**Market Realism & Projections**](docs/MARKET.md) — Detailed breakdown of the latency, L2 fill, one-leg unwind, and fee/rebalance simulation model (English).
-- [**Operations Manual**](docs/MANUAL.md) — Container lifecycle, live monitoring, SQLite analytics queries, and troubleshooting (Polish).
+- [**Operations Manual**](docs/MANUAL.md) — Container lifecycle, live monitoring, SQLite analytics queries, and troubleshooting (English).
 - [**Architecture**](docs/ARCHITECTURE.md) & [**Implementation Plan**](docs/PLAN.md) — Core design notes and phase checklist (English).
 
 ---

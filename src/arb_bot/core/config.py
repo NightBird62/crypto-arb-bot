@@ -286,6 +286,8 @@ class RedisConfig(_StrictConfigModel):
 
     url: str = "redis://localhost:6379/0"
     stream: str = "market:quotes"
+    consumer_group: str | None = "arb-engine"
+    consumer_name: str = "engine-0"
 
 
 class AppConfig(_StrictConfigModel):

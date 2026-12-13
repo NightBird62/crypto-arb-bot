@@ -6,22 +6,28 @@ private order or account endpoints.
 """
 
 import asyncio
-import json
-import sys
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from types import MappingProxyType
-from typing import Any
 
 import aiohttp
 from loguru import logger
 
+from arb_bot.adapters.exchanges._http_common import (
+    ExchangeHttpBackoffGate,
+    ExchangeQuarantinedError,
+    close_owned_session,
+    compute_jittered_backoff_ms,
+    compute_ntp_clock_offset_ms,
+    parse_exchange_server_time_ms,
+    parse_json_object,
+)
 from arb_bot.clock import now_ms as clock_now_ms
 from arb_bot.core.models import ExchangeTelemetry
-from arb_bot.core.types import ONE, ExchangeId, median_int
+from arb_bot.core.types import ONE, TWO, ExchangeId, median_int
 
 BINANCE_PING_URL = "https://api.binance.com/api/v3/ping"
 BYBIT_TIME_URL = "https://api.bybit.com/v5/market/time"
@@ -34,8 +40,15 @@ DEFAULT_PROBE_ENDPOINTS: Mapping[ExchangeId, str] = MappingProxyType(
 )
 
 _NS_PER_MS = Decimal("1000000")
-_TWO = Decimal("2")
-_PROBE_ERRORS = (aiohttp.ClientError, OSError, TimeoutError, ValueError, KeyError, TypeError)
+_PROBE_ERRORS = (
+    aiohttp.ClientError,
+    ExchangeQuarantinedError,
+    OSError,
+    TimeoutError,
+    ValueError,
+    KeyError,
+    TypeError,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +88,7 @@ def _decimal_median(values: Sequence[Decimal]) -> Decimal:
     mid = n // 2
     if n % 2 == 1:
         return ordered[mid]
-    return (ordered[mid - 1] + ordered[mid]) / _TWO
+    return (ordered[mid - 1] + ordered[mid]) / TWO
 
 
 def _decimal_p95(values: Sequence[Decimal]) -> Decimal:
@@ -97,37 +110,10 @@ def _parse_bybit_server_time_ms(raw_body: bytes) -> int | None:
     """Extract Bybit server epoch milliseconds from `/v5/market/time` response body."""
     if not raw_body:
         return None
-    try:
-        payload: Any = json.loads(raw_body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+    payload = parse_json_object(raw_body)
+    if payload is None:
         return None
-    if not isinstance(payload, dict):
-        return None
-
-    result = payload.get("result")
-    if isinstance(result, dict):
-        time_nano = result.get("timeNano")
-        if time_nano is not None and not isinstance(time_nano, bool):
-            try:
-                return int(str(time_nano)) // 1_000_000
-            except (TypeError, ValueError):
-                pass
-
-    top_time = payload.get("time")
-    if top_time is not None and not isinstance(top_time, bool):
-        try:
-            return int(top_time)
-        except (TypeError, ValueError):
-            pass
-
-    if isinstance(result, dict):
-        time_sec = result.get("timeSecond")
-        if time_sec is not None and not isinstance(time_sec, bool):
-            try:
-                return int(str(time_sec)) * 1000
-            except (TypeError, ValueError):
-                pass
-    return None
+    return parse_exchange_server_time_ms(ExchangeId.BYBIT, payload)
 
 
 class RestLatencyProber:
@@ -147,6 +133,7 @@ class RestLatencyProber:
         connector_limit: int = 4,
         endpoints: Mapping[ExchangeId | str, str] | None = None,
         session: aiohttp.ClientSession | None = None,
+        backoff_gate: ExchangeHttpBackoffGate | None = None,
         perf_counter_ns_fn: Callable[[], int] = time.perf_counter_ns,
         now_ms_fn: Callable[[], int] = clock_now_ms,
     ) -> None:
@@ -170,7 +157,10 @@ class RestLatencyProber:
             if not interval_dec.is_finite() or interval_dec <= Decimal("0"):
                 raise ValueError("probe_interval_sec must be strictly positive.")
             resolved_interval_sec = float(interval_dec)
-            resolved_interval_ms = max(1, int((interval_dec * Decimal("1000")).quantize(ONE, rounding=ROUND_HALF_UP)))
+            resolved_interval_ms = max(
+                1,
+                int((interval_dec * Decimal("1000")).quantize(ONE, rounding=ROUND_HALF_UP)),
+            )
         else:
             if isinstance(probe_interval_ms, bool) or probe_interval_ms <= 0:
                 raise ValueError("probe_interval_ms must be a strictly positive integer.")
@@ -215,6 +205,7 @@ class RestLatencyProber:
         self._session: aiohttp.ClientSession | None = session
         self._perf_counter_ns = perf_counter_ns_fn
         self._now_ms_fn = now_ms_fn
+        self._backoff_gate = backoff_gate or ExchangeHttpBackoffGate(now_ms_fn=now_ms_fn)
 
         self._states: dict[ExchangeId, _ExchangeProbeState] = {
             ex_id: _ExchangeProbeState(
@@ -254,6 +245,11 @@ class RestLatencyProber:
         """Maximum age before retained probe samples are considered stale."""
         return self._stale_threshold_ms
 
+    @property
+    def backoff_gate(self) -> ExchangeHttpBackoffGate:
+        """Per-exchange HTTP 429/418 quarantine and 5xx backoff gate."""
+        return self._backoff_gate
+
     async def __aenter__(self) -> "RestLatencyProber":
         await self._get_session()
         return self
@@ -273,11 +269,8 @@ class RestLatencyProber:
 
     async def close(self) -> None:
         """Close the owned aiohttp ClientSession if any."""
-        if self._session is not None and self._session is not self._external_session:
-            if not self._session.closed:
-                await self._session.close()
-                if sys.platform == "win32":
-                    await asyncio.sleep(0.25)
+        await close_owned_session(self._session, self._external_session)
+        if self._session is not self._external_session:
             self._session = None
 
     def _is_state_stale(self, state: _ExchangeProbeState, now_ms: int) -> bool:
@@ -287,14 +280,23 @@ class RestLatencyProber:
         )
 
     async def _execute_http_probe(self, exchange: ExchangeId) -> tuple[Decimal, int, bytes]:
+        self._backoff_gate.assert_not_quarantined(exchange)
         session = await self._get_session()
         url = self._endpoints[exchange]
         local_send_ms = self._now_ms_fn()
         start_ns = self._perf_counter_ns()
-        async with session.get(url) as resp:
-            resp.raise_for_status()
-            body = await resp.read()
+        try:
+            async with session.get(url) as resp:
+                status = int(resp.status)
+                if status >= 400:
+                    resp.raise_for_status()
+                    raise ValueError(f"HTTP {status} probe error from {url}")
+                body = await resp.read()
+        except aiohttp.ClientResponseError as exc:
+            self._backoff_gate.record_http_error(exchange, exc.status, exc.headers)
+            raise
         end_ns = self._perf_counter_ns()
+        self._backoff_gate.record_success(exchange)
         rtt_ms = Decimal(max(0, end_ns - start_ns)) / _NS_PER_MS
         return rtt_ms, local_send_ms, body
 
@@ -373,7 +375,11 @@ class RestLatencyProber:
         if ex_key is ExchangeId.BYBIT:
             server_time_ms = _parse_bybit_server_time_ms(body)
             if server_time_ms is not None:
-                offset_ms = server_time_ms - (local_send_ms + (_quantize_rtt_ms(rtt_ms) // 2))
+                offset_ms = compute_ntp_clock_offset_ms(
+                    local_send_ms,
+                    _quantize_rtt_ms(rtt_ms),
+                    server_time_ms,
+                )
                 state.clock_offsets.append(offset_ms)
 
         return rtt_ms
@@ -484,6 +490,17 @@ class RestLatencyProber:
             rest_updated_at_ms=stats.last_probe_ts_ms,
         )
 
+    def _compute_cycle_sleep_sec(self) -> float:
+        min_errors = min((st.consecutive_errors for st in self._states.values()), default=0)
+        if min_errors <= 0:
+            return self._probe_interval_sec
+        backoff_ms = compute_jittered_backoff_ms(
+            self._probe_interval_ms,
+            min_errors - 1,
+            max_ms=max(self._probe_interval_ms, 30_000),
+        )
+        return backoff_ms / 1000.0
+
     async def run(
         self,
         stop_event: asyncio.Event,
@@ -505,7 +522,10 @@ class RestLatencyProber:
                 if on_cycle is not None:
                     await on_cycle(self.get_all_stats())
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=self._probe_interval_sec)
+                    await asyncio.wait_for(
+                        stop_event.wait(),
+                        timeout=self._compute_cycle_sleep_sec(),
+                    )
                 except TimeoutError:
                     continue
         except asyncio.CancelledError:
