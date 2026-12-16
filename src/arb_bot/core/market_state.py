@@ -52,50 +52,38 @@ class MarketSnapshot:
     clock_offsets_ms: Mapping[ExchangeId, int]
 
     def get_clock_offset(self, exchange: ExchangeId | str) -> int:
-        """Return calibrated clock offset (ms) for `exchange`, defaulting to 0."""
         return _lookup_clock_offset_ms(self.clock_offsets_ms, exchange)
 
     def normalize_timestamp_ms(self, exchange: ExchangeId | str, timestamp_ms: int) -> int:
-        """Normalize an exchange timestamp into local clock time using calibrated clock offset."""
         return _normalize_timestamp_ms(self.clock_offsets_ms, exchange, timestamp_ms)
 
     def normalize_quote_timestamp_ms(self, quote: Quote) -> int:
-        """Normalize a Quote's exchange timestamp into local clock time."""
         return _normalize_timestamp_ms(self.clock_offsets_ms, quote.exchange, quote.timestamp_ms)
 
     def quote_skew_ms(self, quote_a: Quote, quote_b: Quote) -> int:
-        """Compute cross-exchange quote timestamp skew (ms) after clock-offset normalization."""
         return _compute_quote_skew_ms(self.clock_offsets_ms, quote_a, quote_b)
 
     def get_quote(self, symbol: str, exchange: ExchangeId | str) -> Quote | None:
-        """Retrieve the latest quote for a specific trading pair and exchange."""
         return self.quotes.get(symbol, {}).get(ExchangeId.parse(exchange))
 
-    def get_orderbook(
-        self,
-        symbol: str,
-        exchange: ExchangeId | str,
-    ) -> OrderBookSnapshot | None:
-        """Retrieve the latest L2 OrderBookSnapshot for a specific trading pair and exchange."""
+    def get_orderbook(self, symbol: str, exchange: ExchangeId | str) -> OrderBookSnapshot | None:
         return self.orderbooks.get(symbol, {}).get(ExchangeId.parse(exchange))
 
     def get_pair_quotes(self, symbol: str) -> Mapping[ExchangeId, Quote]:
-        """Retrieve all exchange quotes stored for a trading pair."""
         return self.quotes.get(symbol, MappingProxyType({}))
 
     @staticmethod
     def is_quote_fresh_raw(quote: Quote, max_age_ms: int, *, now_ms: int) -> bool:
-        """Check `quote` freshness using its raw exchange timestamp without clock offsets."""
         return _is_timestamp_within_age(quote.timestamp_ms, max_age_ms, now_ms=now_ms)
 
     def is_quote_fresh(self, quote: Quote, max_age_ms: int, *, now_ms: int) -> bool:
-        """Return True if `quote` is fresh relative to `now_ms` after clock normalization."""
-        normalized_ts = self.normalize_quote_timestamp_ms(quote)
-        return _is_timestamp_within_age(normalized_ts, max_age_ms, now_ms=now_ms)
+        return _is_timestamp_within_age(
+            self.normalize_quote_timestamp_ms(quote), max_age_ms, now_ms=now_ms
+        )
 
 
 class MarketState:
-    """Maintains latest top-of-book quotes and L2 orderbooks indexed by symbol -> exchange."""
+    """Maintains latest quotes and L2 orderbooks indexed by symbol -> exchange."""
 
     def __init__(self, *, update_rate_window_ms: int = 5_000) -> None:
         if update_rate_window_ms <= 0:
@@ -108,49 +96,35 @@ class MarketState:
 
     @property
     def quotes(self) -> dict[str, dict[ExchangeId, Quote]]:
-        """Return a shallow snapshot of symbol -> exchange -> Quote mappings."""
-        return {
-            symbol: dict(exchange_map)
-            for symbol, exchange_map in self._quotes.items()
-        }
+        return {symbol: dict(ex_map) for symbol, ex_map in self._quotes.items()}
 
     def snapshot(self) -> MarketSnapshot:
-        """Capture an immutable MarketSnapshot of quotes, orderbooks, and clock offsets."""
-        frozen_quotes = MappingProxyType(
-            {symbol: MappingProxyType(dict(ex_map)) for symbol, ex_map in self._quotes.items()}
-        )
-        frozen_books = MappingProxyType(
-            {symbol: MappingProxyType(dict(ex_map)) for symbol, ex_map in self._orderbooks.items()}
-        )
-        frozen_offsets = MappingProxyType(dict(self._clock_offsets_ms))
         return MarketSnapshot(
-            quotes=frozen_quotes,
-            orderbooks=frozen_books,
-            clock_offsets_ms=frozen_offsets,
+            quotes=MappingProxyType(
+                {symbol: MappingProxyType(dict(ex_map)) for symbol, ex_map in self._quotes.items()}
+            ),
+            orderbooks=MappingProxyType(
+                {symbol: MappingProxyType(dict(ex_map)) for symbol, ex_map in self._orderbooks.items()}
+            ),
+            clock_offsets_ms=MappingProxyType(dict(self._clock_offsets_ms)),
         )
 
     def set_clock_offset(self, exchange: ExchangeId | str, offset_ms: int) -> None:
-        """Record calibrated exchange clock offset (server_time - local_time) in milliseconds."""
         self._clock_offsets_ms[ExchangeId.parse(exchange)] = to_strict_int(offset_ms, "offset_ms")
 
     def get_clock_offset(self, exchange: ExchangeId | str) -> int:
-        """Return calibrated clock offset (ms) for `exchange`, defaulting to 0."""
         return _lookup_clock_offset_ms(self._clock_offsets_ms, exchange)
 
     def normalize_timestamp_ms(self, exchange: ExchangeId | str, timestamp_ms: int) -> int:
-        """Normalize an exchange timestamp into local clock time using calibrated clock offset."""
         return _normalize_timestamp_ms(self._clock_offsets_ms, exchange, timestamp_ms)
 
     def normalize_quote_timestamp_ms(self, quote: Quote) -> int:
-        """Normalize a Quote's exchange timestamp into local clock time."""
         return _normalize_timestamp_ms(self._clock_offsets_ms, quote.exchange, quote.timestamp_ms)
 
     def quote_skew_ms(self, quote_a: Quote, quote_b: Quote) -> int:
-        """Compute cross-exchange quote timestamp skew (ms) after clock-offset normalization."""
         return _compute_quote_skew_ms(self._clock_offsets_ms, quote_a, quote_b)
 
     def update_quote(self, quote: Quote) -> None:
-        """Store or overwrite the latest quote for its symbol and exchange."""
         self._quotes.setdefault(quote.symbol, {})[quote.exchange] = quote
 
     def update_orderbook(
@@ -159,9 +133,12 @@ class MarketState:
         *,
         received_at_ms: int | None = None,
     ) -> None:
-        """Store or overwrite the latest L2 OrderBookSnapshot and record its update timestamp."""
         self._orderbooks.setdefault(orderbook.symbol, {})[orderbook.exchange] = orderbook
-        ts_ms = received_at_ms if received_at_ms is not None else orderbook.timestamp_ms
+        ts_ms = (
+            received_at_ms
+            if received_at_ms is not None
+            else self.normalize_timestamp_ms(orderbook.exchange, orderbook.timestamp_ms)
+        )
         window = self._l2_update_timestamps_ms.setdefault(
             orderbook.symbol,
             deque(maxlen=MAX_L2_UPDATE_WINDOW_SAMPLES),
@@ -171,13 +148,7 @@ class MarketState:
         while window and window[0] < cutoff:
             window.popleft()
 
-    def get_l2_update_rate(
-        self,
-        symbol: str,
-        *,
-        now_ms: int,
-    ) -> Decimal:
-        """Return rolling L2 update rate (updates/sec) for `symbol` as an exact Decimal."""
+    def get_l2_update_rate(self, symbol: str, *, now_ms: int) -> Decimal:
         window = self._l2_update_timestamps_ms.get(symbol)
         if not window:
             return ZERO
@@ -189,7 +160,6 @@ class MarketState:
         return (Decimal(len(window)) * THOUSAND) / Decimal(self._update_rate_window_ms)
 
     def invalidate_exchange(self, exchange: ExchangeId | str) -> None:
-        """Purge all cached quotes and orderbooks for `exchange` upon feed disconnection."""
         ex_id = ExchangeId.parse(exchange)
         for ex_map in self._quotes.values():
             ex_map.pop(ex_id, None)
@@ -197,7 +167,6 @@ class MarketState:
             book_map.pop(ex_id, None)
 
     def invalidate_symbol_exchange(self, symbol: str, exchange: ExchangeId | str) -> None:
-        """Purge cached quote and orderbook for a single `(symbol, exchange)` pair."""
         ex_id = ExchangeId.parse(exchange)
         if symbol in self._quotes:
             self._quotes[symbol].pop(ex_id, None)
@@ -205,26 +174,18 @@ class MarketState:
             self._orderbooks[symbol].pop(ex_id, None)
 
     def clear(self) -> None:
-        """Remove all stored quotes, orderbooks, clock offsets, and update-rate counters."""
         self._quotes.clear()
         self._orderbooks.clear()
         self._clock_offsets_ms.clear()
         self._l2_update_timestamps_ms.clear()
 
     def get_quote(self, symbol: str, exchange: ExchangeId | str) -> Quote | None:
-        """Retrieve the latest quote for a specific trading pair and exchange."""
         return self._quotes.get(symbol, {}).get(ExchangeId.parse(exchange))
 
-    def get_orderbook(
-        self,
-        symbol: str,
-        exchange: ExchangeId | str,
-    ) -> OrderBookSnapshot | None:
-        """Retrieve the latest L2 OrderBookSnapshot for a specific trading pair and exchange."""
+    def get_orderbook(self, symbol: str, exchange: ExchangeId | str) -> OrderBookSnapshot | None:
         return self._orderbooks.get(symbol, {}).get(ExchangeId.parse(exchange))
 
     def get_pair_quotes(self, symbol: str) -> dict[ExchangeId, Quote]:
-        """Retrieve all exchange quotes currently stored for a trading pair."""
         return dict(self._quotes.get(symbol, {}))
 
     def consume_liquidity(
@@ -251,12 +212,11 @@ class MarketState:
             for px, vol in raw_levels:
                 if remaining <= ZERO:
                     updated_levels.append((px, vol))
-                    continue
-                if vol <= remaining:
+                elif vol <= remaining:
                     remaining -= vol
-                    continue
-                updated_levels.append((px, vol - remaining))
-                remaining = ZERO
+                else:
+                    updated_levels.append((px, vol - remaining))
+                    remaining = ZERO
 
             levels_tuple = tuple(updated_levels)
             new_book = (
@@ -310,10 +270,9 @@ class MarketState:
 
     @staticmethod
     def is_quote_fresh_raw(quote: Quote, max_age_ms: int, *, now_ms: int) -> bool:
-        """Check `quote` freshness using its raw exchange timestamp without clock offsets."""
         return _is_timestamp_within_age(quote.timestamp_ms, max_age_ms, now_ms=now_ms)
 
     def is_quote_fresh(self, quote: Quote, max_age_ms: int, *, now_ms: int) -> bool:
-        """Return True if `quote` is fresh relative to `now_ms` after clock normalization."""
-        normalized_ts = self.normalize_quote_timestamp_ms(quote)
-        return _is_timestamp_within_age(normalized_ts, max_age_ms, now_ms=now_ms)
+        return _is_timestamp_within_age(
+            self.normalize_quote_timestamp_ms(quote), max_age_ms, now_ms=now_ms
+        )

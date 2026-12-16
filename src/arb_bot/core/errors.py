@@ -5,32 +5,30 @@ from enum import StrEnum
 
 
 class DomainError(ValueError):
-    """Base exception for domain invariant and validation violations."""
+    pass
 
 
 class ModelValidationError(DomainError):
-    """Raised when a core domain entity fails invariant validation."""
+    pass
 
 
 class ConfigValidationError(DomainError):
-    """Raised when application configuration violates schema or Decimal rules."""
+    pass
 
 
 class LatencyWarmupError(DomainError):
-    """Raised when live latency sampling is requested before warm-up completes."""
+    pass
 
 
 class BusError(DomainError):
-    """Raised when the message bus transport fails."""
+    pass
 
 
 class RepositoryError(DomainError):
-    """Raised when the trade persistence repository fails."""
+    pass
 
 
 class RiskRejectionCode(StrEnum):
-    """Typed rejection reasons emitted by RiskManager.check."""
-
     SPREAD_BELOW_THRESHOLD = "spread_below_threshold"
     NON_POSITIVE_PRICES = "non_positive_prices"
     ZERO_OR_NEGATIVE_SPREAD = "zero_or_negative_spread"
@@ -41,8 +39,6 @@ class RiskRejectionCode(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class RiskCheckResult:
-    """Pure outcome of evaluating a TradeSignal against RiskManager rules."""
-
     allowed: bool
     code: RiskRejectionCode | None = None
     reason: str | None = None
@@ -52,8 +48,6 @@ class RiskCheckResult:
 
 
 class ExecutionErrorCode(StrEnum):
-    """Typed failure and unwind outcome codes for arbitrage execution."""
-
     INVALID_PAIR = "invalid_pair"
     INVALID_PRICE = "invalid_price"
     ZERO_OR_NEGATIVE_SPREAD = "zero_or_negative_spread"
@@ -64,14 +58,11 @@ class ExecutionErrorCode(StrEnum):
     REBALANCE_IN_TRANSIT = "rebalance_in_transit"
     REST_ORDER_REJECTED = "rest_order_rejected"
     ZERO_BOOK_LIQUIDITY = "zero_book_liquidity"
-    SPREAD_EVAPORATED_ON_ARRIVAL = "spread_evaporated_on_arrival"
     ONE_LEG_MARKET_UNWIND = "one_leg_market_unwind"
     ONE_LEG_UNWIND_FAILED = "one_leg_unwind_failed"
 
 
 class TransferBlockCode(StrEnum):
-    """Typed reasons why a cross-exchange transfer or route is blocked."""
-
     WALLET_NOT_SYNCED = "wallet_not_synced"
     WITHDRAW_SUSPENDED = "withdraw_suspended"
     DEPOSIT_SUSPENDED = "deposit_suspended"
@@ -81,8 +72,6 @@ class TransferBlockCode(StrEnum):
 
 
 class ExchangeReadinessCode(StrEnum):
-    """Typed reasons why an exchange feed/telemetry fails readiness checks."""
-
     FEED_UNHEALTHY = "feed_unhealthy"
     WARMUP_INCOMPLETE = "warmup_incomplete"
     TELEMETRY_STALE = "telemetry_stale"
@@ -92,8 +81,6 @@ class ExchangeReadinessCode(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ExchangeReadinessResult:
-    """Outcome of checking exchange feed health and telemetry freshness."""
-
     ready: bool
     code: ExchangeReadinessCode | None = None
     reason: str | None = None

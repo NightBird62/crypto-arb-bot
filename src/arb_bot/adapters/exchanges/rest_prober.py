@@ -1,16 +1,11 @@
-"""Active asynchronous REST latency prober using persistent HTTP Keep-Alive pooling.
-
-SECURITY INVARIANT (v0.1 Shadow Mode): Strictly unauthenticated public market
-and ping/time GET endpoints. Zero API keys, zero HMAC/Ed25519 signing, zero
-private order or account endpoints.
-"""
+"""Active asynchronous REST RTT & NTP clock-offset prober over HTTP Keep-Alive."""
 
 import asyncio
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal
 from types import MappingProxyType
 
 import aiohttp
@@ -29,12 +24,12 @@ from arb_bot.clock import now_ms as clock_now_ms
 from arb_bot.core.models import ExchangeTelemetry
 from arb_bot.core.types import ONE, TWO, ExchangeId, median_int
 
-BINANCE_PING_URL = "https://api.binance.com/api/v3/ping"
+BINANCE_TIME_URL = "https://api.binance.com/api/v3/time"
 BYBIT_TIME_URL = "https://api.bybit.com/v5/market/time"
 
 DEFAULT_PROBE_ENDPOINTS: Mapping[ExchangeId, str] = MappingProxyType(
     {
-        ExchangeId.BINANCE: BINANCE_PING_URL,
+        ExchangeId.BINANCE: BINANCE_TIME_URL,
         ExchangeId.BYBIT: BYBIT_TIME_URL,
     }
 )
@@ -53,8 +48,6 @@ _PROBE_ERRORS = (
 
 @dataclass(frozen=True, slots=True)
 class RestProbeStats:
-    """Immutable rolling-window REST RTT and diagnostic stats for an exchange."""
-
     exchange: ExchangeId
     median_rtt_ms: Decimal | None
     p95_rtt_ms: Decimal | None
@@ -80,50 +73,29 @@ class _ExchangeProbeState:
 
 
 def _decimal_median(values: Sequence[Decimal]) -> Decimal:
-    """Compute exact Decimal median of a non-empty sequence."""
-    if not values:
-        raise ValueError("_decimal_median requires at least one value.")
     ordered = sorted(values)
     n = len(ordered)
     mid = n // 2
-    if n % 2 == 1:
-        return ordered[mid]
-    return (ordered[mid - 1] + ordered[mid]) / TWO
+    return ordered[mid] if n % 2 == 1 else (ordered[mid - 1] + ordered[mid]) / TWO
 
 
 def _decimal_p95(values: Sequence[Decimal]) -> Decimal:
-    """Compute nearest-rank 95th percentile of a non-empty Decimal sequence."""
-    if not values:
-        raise ValueError("_decimal_p95 requires at least one value.")
     ordered = sorted(values)
     n = len(ordered)
-    idx = min(n - 1, max(0, ((95 * n + 99) // 100) - 1))
-    return ordered[idx]
+    return ordered[min(n - 1, max(0, ((95 * n + 99) // 100) - 1))]
 
 
 def _quantize_rtt_ms(value: Decimal) -> int:
-    """Quantize Decimal RTT (ms) to a non-negative integer millisecond value."""
     return max(0, int(value.quantize(ONE, rounding=ROUND_HALF_UP)))
 
 
-def _parse_bybit_server_time_ms(raw_body: bytes) -> int | None:
-    """Extract Bybit server epoch milliseconds from `/v5/market/time` response body."""
-    if not raw_body:
-        return None
-    payload = parse_json_object(raw_body)
-    if payload is None:
-        return None
-    return parse_exchange_server_time_ms(ExchangeId.BYBIT, payload)
-
-
 class RestLatencyProber:
-    """Continuous async REST RTT prober over persistent Keep-Alive connections."""
+    """Continuous async REST RTT and NTP clock-offset prober over HTTP Keep-Alive."""
 
     def __init__(
         self,
         exchanges: Sequence[ExchangeId | str] = (ExchangeId.BINANCE, ExchangeId.BYBIT),
         *,
-        probe_interval_sec: float | Decimal | None = None,
         probe_interval_ms: int = 2000,
         window_size: int = 15,
         timeout_ms: int = 1500,
@@ -137,36 +109,11 @@ class RestLatencyProber:
         perf_counter_ns_fn: Callable[[], int] = time.perf_counter_ns,
         now_ms_fn: Callable[[], int] = clock_now_ms,
     ) -> None:
-        parsed_exchanges: list[ExchangeId] = []
-        seen: set[ExchangeId] = set()
-        for raw_ex in exchanges:
-            ex_id = ExchangeId.parse(raw_ex)
-            if ex_id not in seen:
-                seen.add(ex_id)
-                parsed_exchanges.append(ex_id)
+        parsed_exchanges = list(dict.fromkeys(ExchangeId.parse(ex) for ex in exchanges))
         if not parsed_exchanges:
             raise ValueError("RestLatencyProber requires at least one exchange.")
-
-        if probe_interval_sec is not None:
-            if isinstance(probe_interval_sec, bool):
-                raise ValueError("probe_interval_sec must be a positive number, not bool.")
-            try:
-                interval_dec = Decimal(str(probe_interval_sec))
-            except InvalidOperation as exc:
-                raise ValueError(f"Invalid probe_interval_sec: {probe_interval_sec!r}") from exc
-            if not interval_dec.is_finite() or interval_dec <= Decimal("0"):
-                raise ValueError("probe_interval_sec must be strictly positive.")
-            resolved_interval_sec = float(interval_dec)
-            resolved_interval_ms = max(
-                1,
-                int((interval_dec * Decimal("1000")).quantize(ONE, rounding=ROUND_HALF_UP)),
-            )
-        else:
-            if isinstance(probe_interval_ms, bool) or probe_interval_ms <= 0:
-                raise ValueError("probe_interval_ms must be a strictly positive integer.")
-            resolved_interval_ms = int(probe_interval_ms)
-            resolved_interval_sec = resolved_interval_ms / 1000.0
-
+        if isinstance(probe_interval_ms, bool) or probe_interval_ms <= 0:
+            raise ValueError("probe_interval_ms must be a strictly positive integer.")
         if window_size < 1:
             raise ValueError("window_size must be at least 1.")
         if timeout_ms <= 0:
@@ -184,16 +131,15 @@ class RestLatencyProber:
         if endpoints:
             for ex_key_raw, url in endpoints.items():
                 resolved_endpoints[ExchangeId.parse(ex_key_raw)] = str(url)
-
         for ex_id in parsed_exchanges:
             url = resolved_endpoints.get(ex_id, "")
             if not isinstance(url, str) or not url.strip():
                 raise ValueError(f"No REST probe endpoint configured for exchange '{ex_id}'.")
 
         self._exchanges: tuple[ExchangeId, ...] = tuple(parsed_exchanges)
-        self._endpoints: dict[ExchangeId, str] = resolved_endpoints
-        self._probe_interval_sec = resolved_interval_sec
-        self._probe_interval_ms = resolved_interval_ms
+        self._endpoints = resolved_endpoints
+        self._probe_interval_ms = int(probe_interval_ms)
+        self._probe_interval_sec = self._probe_interval_ms / 1000.0
         self._window_size = window_size
         self._timeout_ms = timeout_ms
         self._stale_threshold_ms = stale_threshold_ms
@@ -206,7 +152,7 @@ class RestLatencyProber:
         self._perf_counter_ns = perf_counter_ns_fn
         self._now_ms_fn = now_ms_fn
         self._backoff_gate = backoff_gate or ExchangeHttpBackoffGate(now_ms_fn=now_ms_fn)
-
+        self._next_probe_after_ms: dict[ExchangeId, tuple[int, int]] = {}
         self._states: dict[ExchangeId, _ExchangeProbeState] = {
             ex_id: _ExchangeProbeState(
                 samples=deque(maxlen=window_size),
@@ -217,37 +163,10 @@ class RestLatencyProber:
 
     @property
     def exchanges(self) -> tuple[ExchangeId, ...]:
-        """Configured exchanges probed by this instance."""
         return self._exchanges
 
     @property
-    def probe_interval_sec(self) -> float:
-        """Probe interval in seconds."""
-        return self._probe_interval_sec
-
-    @property
-    def probe_interval_ms(self) -> int:
-        """Probe interval in milliseconds."""
-        return self._probe_interval_ms
-
-    @property
-    def window_size(self) -> int:
-        """Rolling window capacity per exchange."""
-        return self._window_size
-
-    @property
-    def timeout_ms(self) -> int:
-        """HTTP request timeout per probe in milliseconds."""
-        return self._timeout_ms
-
-    @property
-    def stale_threshold_ms(self) -> int:
-        """Maximum age before retained probe samples are considered stale."""
-        return self._stale_threshold_ms
-
-    @property
     def backoff_gate(self) -> ExchangeHttpBackoffGate:
-        """Per-exchange HTTP 429/418 quarantine and 5xx backoff gate."""
         return self._backoff_gate
 
     async def __aenter__(self) -> "RestLatencyProber":
@@ -268,7 +187,6 @@ class RestLatencyProber:
         return self._session
 
     async def close(self) -> None:
-        """Close the owned aiohttp ClientSession if any."""
         await close_owned_session(self._session, self._external_session)
         if self._session is not self._external_session:
             self._session = None
@@ -281,9 +199,13 @@ class RestLatencyProber:
 
     async def _execute_http_probe(self, exchange: ExchangeId) -> tuple[Decimal, int, bytes]:
         self._backoff_gate.assert_not_quarantined(exchange)
+        now_ms = self._now_ms_fn()
+        next_allowed = self._next_probe_after_ms.get(exchange)
+        if next_allowed is not None and now_ms < next_allowed[0]:
+            raise ExchangeQuarantinedError(exchange, next_allowed[1], next_allowed[0] - now_ms)
         session = await self._get_session()
         url = self._endpoints[exchange]
-        local_send_ms = self._now_ms_fn()
+        local_send_ms = now_ms
         start_ns = self._perf_counter_ns()
         try:
             async with session.get(url) as resp:
@@ -293,12 +215,14 @@ class RestLatencyProber:
                     raise ValueError(f"HTTP {status} probe error from {url}")
                 body = await resp.read()
         except aiohttp.ClientResponseError as exc:
-            self._backoff_gate.record_http_error(exchange, exc.status, exc.headers)
+            delay_ms = self._backoff_gate.record_http_error(exchange, exc.status, exc.headers)
+            if delay_ms > 0 and 500 <= exc.status < 600:
+                self._next_probe_after_ms[exchange] = (self._now_ms_fn() + delay_ms, exc.status)
             raise
         end_ns = self._perf_counter_ns()
         self._backoff_gate.record_success(exchange)
-        rtt_ms = Decimal(max(0, end_ns - start_ns)) / _NS_PER_MS
-        return rtt_ms, local_send_ms, body
+        self._next_probe_after_ms.pop(exchange, None)
+        return Decimal(max(0, end_ns - start_ns)) / _NS_PER_MS, local_send_ms, body
 
     async def warmup_exchange(self, exchange: ExchangeId | str) -> bool:
         """Perform 1 initial warmup request (discarded from RTT metrics) to open TLS/TCP pool."""
@@ -324,20 +248,14 @@ class RestLatencyProber:
 
         state.warmed_up = True
         state.consecutive_errors = 0
-        logger.debug(
-            "REST probe TLS warmup completed for {} (discarded_rtt_ms={:.3f})",
-            ex_key.value,
-            rtt_ms,
-        )
+        logger.debug("REST probe TLS warmup completed for {} (discarded_rtt_ms={:.3f})", ex_key.value, rtt_ms)
         return True
 
     async def warmup(self) -> dict[ExchangeId, bool]:
-        """Warm up persistent HTTP/TLS connections for all configured exchanges."""
         results = await asyncio.gather(*(self.warmup_exchange(ex_id) for ex_id in self._exchanges))
         return dict(zip(self._exchanges, results, strict=True))
 
     async def probe_exchange(self, exchange: ExchangeId | str) -> Decimal | None:
-        """Execute a single REST RTT probe for `exchange`, running warmup first if needed."""
         ex_key = ExchangeId.parse(exchange)
         state = self._states.get(ex_key)
         if state is None:
@@ -372,25 +290,23 @@ class RestLatencyProber:
         state.last_probe_ts_ms = now_ms
         state.consecutive_errors = 0
 
-        if ex_key is ExchangeId.BYBIT:
-            server_time_ms = _parse_bybit_server_time_ms(body)
-            if server_time_ms is not None:
-                offset_ms = compute_ntp_clock_offset_ms(
-                    local_send_ms,
-                    _quantize_rtt_ms(rtt_ms),
-                    server_time_ms,
-                )
-                state.clock_offsets.append(offset_ms)
-
+        if body:
+            payload = parse_json_object(body)
+            if payload is not None:
+                server_time_ms = parse_exchange_server_time_ms(ex_key, payload)
+                if server_time_ms is not None:
+                    state.clock_offsets.append(
+                        compute_ntp_clock_offset_ms(
+                            local_send_ms, _quantize_rtt_ms(rtt_ms), server_time_ms
+                        )
+                    )
         return rtt_ms
 
     async def probe_once(self) -> dict[ExchangeId, Decimal | None]:
-        """Probe all configured exchanges concurrently and return measured RTTs (ms)."""
         results = await asyncio.gather(*(self.probe_exchange(ex_id) for ex_id in self._exchanges))
         return dict(zip(self._exchanges, results, strict=True))
 
     def get_stats(self, exchange: ExchangeId | str, *, now_ms: int | None = None) -> RestProbeStats:
-        """Return rolling median/p95 RTT, timestamp, staleness, and error counters."""
         ex_key = ExchangeId.parse(exchange)
         state = self._states.get(ex_key)
         if state is None:
@@ -444,33 +360,8 @@ class RestLatencyProber:
         )
 
     def get_all_stats(self, *, now_ms: int | None = None) -> dict[ExchangeId, RestProbeStats]:
-        """Return `RestProbeStats` for every configured exchange."""
         current_ms = now_ms if now_ms is not None else self._now_ms_fn()
         return {ex_id: self.get_stats(ex_id, now_ms=current_ms) for ex_id in self._exchanges}
-
-    def median_rtt_ms(self, exchange: ExchangeId | str, *, now_ms: int | None = None) -> Decimal | None:
-        """Return rolling median REST RTT (ms) for `exchange`, or None if unavailable/stale."""
-        return self.get_stats(exchange, now_ms=now_ms).median_rtt_ms
-
-    def p95_rtt_ms(self, exchange: ExchangeId | str, *, now_ms: int | None = None) -> Decimal | None:
-        """Return rolling p95 REST RTT (ms) for `exchange`, or None if unavailable/stale."""
-        return self.get_stats(exchange, now_ms=now_ms).p95_rtt_ms
-
-    def last_probe_timestamp_ms(self, exchange: ExchangeId | str) -> int | None:
-        """Return epoch milliseconds of the last successful probe for `exchange`."""
-        ex_key = ExchangeId.parse(exchange)
-        state = self._states.get(ex_key)
-        return state.last_probe_ts_ms if state is not None else None
-
-    def error_count(self, exchange: ExchangeId | str) -> int:
-        """Return cumulative probe error count for `exchange`."""
-        ex_key = ExchangeId.parse(exchange)
-        state = self._states.get(ex_key)
-        return state.error_count if state is not None else 0
-
-    def clock_offset_ms(self, exchange: ExchangeId | str, *, now_ms: int | None = None) -> int | None:
-        """Return rolling median server clock offset (ms) if tracked for `exchange`."""
-        return self.get_stats(exchange, now_ms=now_ms).clock_offset_ms
 
     def get_telemetry(
         self,
@@ -478,7 +369,6 @@ class RestLatencyProber:
         *,
         now_ms: int | None = None,
     ) -> ExchangeTelemetry | None:
-        """Convert fresh rolling REST probe stats into an `ExchangeTelemetry` frame."""
         stats = self.get_stats(exchange, now_ms=now_ms)
         if stats.is_stale or stats.median_rtt_ms is None or stats.last_probe_ts_ms is None:
             return None
@@ -494,12 +384,14 @@ class RestLatencyProber:
         min_errors = min((st.consecutive_errors for st in self._states.values()), default=0)
         if min_errors <= 0:
             return self._probe_interval_sec
-        backoff_ms = compute_jittered_backoff_ms(
-            self._probe_interval_ms,
-            min_errors - 1,
-            max_ms=max(self._probe_interval_ms, 30_000),
+        return (
+            compute_jittered_backoff_ms(
+                self._probe_interval_ms,
+                min_errors - 1,
+                max_ms=max(self._probe_interval_ms, 30_000),
+            )
+            / 1000.0
         )
-        return backoff_ms / 1000.0
 
     async def run(
         self,
@@ -507,7 +399,6 @@ class RestLatencyProber:
         *,
         on_cycle: Callable[[dict[ExchangeId, RestProbeStats]], Awaitable[None]] | None = None,
     ) -> None:
-        """Continuously probe configured exchanges until `stop_event` is set."""
         logger.info(
             "Starting RestLatencyProber | exchanges={} | interval_ms={} | window_size={} | timeout_ms={}",
             [ex.value for ex in self._exchanges],

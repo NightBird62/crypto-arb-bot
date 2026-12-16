@@ -1,4 +1,4 @@
-"""Arbitrage Engine service entry point and modular EngineRuntime."""
+"""Arbitrage Engine service entry point and EngineRuntime."""
 
 import asyncio
 import contextlib
@@ -13,21 +13,16 @@ from typing import Any, Protocol, runtime_checkable
 from loguru import logger
 
 from arb_bot.adapters.bus.redis_bus import RedisBus
-from arb_bot.adapters.config_loader import load_app_config, load_raw_config
+from arb_bot.adapters.config_loader import load_app_config
 from arb_bot.adapters.execution.paper_executor import PaperExecutor
-from arb_bot.adapters.execution.rest_simulator import (
-    RestRateLimiter,
-    SimulatedRestOrderClient,
-)
+from arb_bot.adapters.execution.rest_simulator import RestRateLimiter, SimulatedRestOrderClient
 from arb_bot.adapters.storage.sqlite_repo import SqliteRepository
+from arb_bot.clock import monotonic_ms
 from arb_bot.clock import now_ms as clock_now_ms
 from arb_bot.core.config import AppConfig, SimulationConfig
 from arb_bot.core.cooldown import TradeCooldownTracker
-from arb_bot.core.errors import DomainError, ExecutionErrorCode, TransferBlockCode
-from arb_bot.core.exchange_rules import (
-    ExchangeRulesRegistry,
-    parse_wallet_overrides_mapping,
-)
+from arb_bot.core.errors import DomainError, TransferBlockCode
+from arb_bot.core.exchange_rules import ExchangeRulesRegistry, parse_wallet_overrides_mapping
 from arb_bot.core.execution_pipeline import (
     ExecutionScheduler,
     SettledArbitrageOrder,
@@ -55,23 +50,18 @@ from arb_bot.core.types import HUNDRED, ZERO, ExchangeId, ExecutionStatus, Side
 from arb_bot.services.telemetry_sync import TelemetrySyncService
 from arb_bot.services.wiring import (
     _build_latency_profiles,
+    _build_rest_limits,
     _build_rest_simulator,
     _build_rules_registry,
     _build_simulation_components,
     register_shutdown_signals,
+    touch_healthcheck_file,
 )
 
-# Re-exported for backwards-compatible imports in existing test suites/CLIs
-load_config = load_raw_config
 __all__ = [
     "EngineRuntime",
     "QuoteProcessingContext",
     "TradeCooldownTracker",
-    "_build_latency_profiles",
-    "_build_rest_simulator",
-    "_build_rules_registry",
-    "_build_simulation_components",
-    "load_config",
     "main",
     "process_quote",
     "run_engine",
@@ -90,7 +80,6 @@ def _format_spread_summary(
     enforce_transfers: bool = False,
     require_known_wallets: bool = False,
 ) -> str:
-    """Build a concise per-pair best net spread summary using exact Decimal math."""
     if len(exchanges) < 2:
         return "no-exchanges"
     parts: list[str] = []
@@ -126,8 +115,7 @@ def _format_spread_summary(
                 if best_net_pct is None or net_pct > best_net_pct:
                     best_net_pct = net_pct
                     best_route = f"{buy_ex}->{sell_ex}"
-                    best_buy_ex = buy_ex
-                    best_sell_ex = sell_ex
+                    best_buy_ex, best_sell_ex = buy_ex, sell_ex
         if best_net_pct is not None:
             blocked_tag = ""
             if (
@@ -135,15 +123,14 @@ def _format_spread_summary(
                 and rules_registry is not None
                 and best_buy_ex is not None
                 and best_sell_ex is not None
-            ):
-                xfer_res = rules_registry.is_pair_transferable(
+                and not rules_registry.is_pair_transferable(
                     pair=pair,
                     buy_exchange=best_buy_ex,
                     sell_exchange=best_sell_ex,
                     require_known_wallets=require_known_wallets,
-                )
-                if not xfer_res.allowed:
-                    blocked_tag = "[BLOCKED]"
+                ).allowed
+            ):
+                blocked_tag = "[BLOCKED]"
             parts.append(f"{pair}:{best_route}={best_net_pct:.4f}%{blocked_tag}")
     return " | ".join(parts) if parts else "empty"
 
@@ -185,8 +172,6 @@ class _SupportsQuoteSeeding(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class QuoteProcessingContext:
-    """Bundled domain ports, state, and policies required to evaluate an incoming quote."""
-
     market_state: MarketState
     strategy: ArbitrageStrategy
     risk_manager: RiskManager
@@ -213,17 +198,13 @@ def _consume_execution_liquidity(
     pair: str,
     result: ExecutionResult,
 ) -> None:
-    """Subtract executed primary and immediate-unwind volume from local MarketState."""
     if result.volume <= ZERO:
         return
     if result.status is ExecutionStatus.FULL_ARBITRAGE:
         market_state.consume_liquidity(result.buy_exchange, pair, Side.BUY, result.volume)
         market_state.consume_liquidity(result.sell_exchange, pair, Side.SELL, result.volume)
         return
-    if result.status not in (
-        ExecutionStatus.ONE_LEG_UNWOUND,
-        ExecutionStatus.ONE_LEG_FAILED,
-    ):
+    if result.status not in (ExecutionStatus.ONE_LEG_UNWOUND, ExecutionStatus.ONE_LEG_FAILED):
         return
 
     msg = result.error_message or ""
@@ -253,7 +234,6 @@ async def _finalize_execution_result(
     buy_latency_ms: int | None = None,
     sell_latency_ms: int | None = None,
 ) -> ExecutionResult:
-    """Persist ExecutionResult and update RiskManager/cooldown/book state."""
     await repository.save_trade(result)
 
     match result.status:
@@ -303,60 +283,12 @@ async def _finalize_execution_result(
 
 async def process_quote(
     quote: Quote,
-    market_state: MarketState | None = None,
-    strategy: ArbitrageStrategy | None = None,
-    risk_manager: RiskManager | None = None,
-    executor: ExecutionEngine | None = None,
-    repository: TradeRepository | None = None,
-    cooldown_tracker: TradeCooldownTracker | None = None,
-    scheduler: ExecutionScheduler | None = None,
-    orderbook: OrderBookSnapshot | None = None,
-    rules_registry: ExchangeRulesRegistry | None = None,
-    require_open_transfers: bool = False,
-    require_known_wallets: bool = False,
-    latency_model: LatencyModel | None = None,
-    require_live_feed_health: bool = False,
-    max_ws_rtt_ms: int | None = None,
+    ctx: QuoteProcessingContext,
     *,
-    context: QuoteProcessingContext | None = None,
+    orderbook: OrderBookSnapshot | None = None,
     now_ms: int | None = None,
 ) -> ExecutionResult | None:
-    """Execute or schedule the processing pipeline for a single incoming market quote."""
-    if context is None:
-        if (
-            market_state is None
-            or strategy is None
-            or risk_manager is None
-            or executor is None
-            or repository is None
-        ):
-            raise TypeError(
-                "process_quote requires either `context` or "
-                "(market_state, strategy, risk_manager, executor, repository)."
-            )
-        sim_cfg = (
-            SimulationConfig(max_ws_rtt_ms=max_ws_rtt_ms)
-            if max_ws_rtt_ms is not None
-            else SimulationConfig()
-        )
-        ctx = QuoteProcessingContext(
-            market_state=market_state,
-            strategy=strategy,
-            risk_manager=risk_manager,
-            executor=executor,
-            repository=repository,
-            cooldown_tracker=cooldown_tracker,
-            scheduler=scheduler,
-            rules_registry=rules_registry,
-            latency_model=latency_model,
-            simulation_config=sim_cfg,
-            require_open_transfers=require_open_transfers,
-            require_known_wallets=require_known_wallets,
-            require_live_feed_health=require_live_feed_health,
-        )
-    else:
-        ctx = context
-
+    """Process one incoming quote/orderbook through strategy, gates, and scheduler/executor."""
     ts_ms = now_ms if now_ms is not None else clock_now_ms()
     ctx.market_state.update_quote(quote)
     if isinstance(ctx.executor, _SupportsQuoteSeeding):
@@ -368,7 +300,7 @@ async def process_quote(
         _record_engine_rejection(ctx, "scheduler_pending")
         return None
 
-    # Hot-path allocation guard: skip wallet snapshot copy unless a positive spread exists
+    # Hot-path guard: avoid copying wallet snapshots unless a positive top-of-book spread exists
     if not ctx.strategy.has_potential_spread(ctx.market_state, quote.symbol, now_ms=ts_ms):
         return None
 
@@ -410,10 +342,11 @@ async def process_quote(
         )
         return None
 
-    enforce_transfers = (
-        ctx.require_open_transfers and ctx.risk_manager.enforce_wallet_transfer_checks
-    )
-    if enforce_transfers and ctx.rules_registry is not None:
+    if (
+        ctx.require_open_transfers
+        and ctx.risk_manager.enforce_wallet_transfer_checks
+        and ctx.rules_registry is not None
+    ):
         xfer_check = ctx.rules_registry.is_pair_transferable(
             pair=trade_signal.pair,
             buy_exchange=trade_signal.buy_exchange,
@@ -440,8 +373,7 @@ async def process_quote(
             return None
 
     logger.info(
-        "TradeSignal detected | pair={} | route={}->{} | buy={} | sell={} | "
-        "spread_net_pct={}% | est_profit_usdt={}",
+        "TradeSignal detected | pair={} | route={}->{} | buy={} | sell={} | spread_net_pct={}% | est_profit_usdt={}",
         trade_signal.pair,
         trade_signal.buy_exchange,
         trade_signal.sell_exchange,
@@ -452,15 +384,10 @@ async def process_quote(
     )
 
     eff_min_spread = ctx.strategy.get_effective_min_spread_pct(
-        trade_signal.pair,
-        trade_signal.buy_exchange,
-        trade_signal.sell_exchange,
-        balances_snapshot,
+        trade_signal.pair, trade_signal.buy_exchange, trade_signal.sell_exchange, balances_snapshot
     )
     risk_check = ctx.risk_manager.check(
-        trade_signal,
-        now_ms=ts_ms,
-        effective_min_spread_pct=eff_min_spread,
+        trade_signal, now_ms=ts_ms, effective_min_spread_pct=eff_min_spread
     )
     if not risk_check.allowed:
         code_val = risk_check.code.value if risk_check.code is not None else "unknown"
@@ -473,7 +400,7 @@ async def process_quote(
         if pending is None:
             _record_engine_rejection(ctx, "scheduler_queue_full")
             logger.warning(
-                "TradeSignal skipped (execution scheduler queue full) | pair={} | route={}->{} | pending={}",
+                "TradeSignal skipped (scheduler queue full) | pair={} | route={}->{} | pending={}",
                 trade_signal.pair,
                 trade_signal.buy_exchange,
                 trade_signal.sell_exchange,
@@ -481,8 +408,7 @@ async def process_quote(
             )
             return None
         logger.info(
-            "Trade order in-flight | id={} | pair={} | route={}->{} | "
-            "buy_lat_ms={} | sell_lat_ms={}",
+            "Trade order in-flight | id={} | pair={} | route={}->{} | buy_lat_ms={} | sell_lat_ms={}",
             pending.order_id,
             trade_signal.pair,
             trade_signal.buy_exchange,
@@ -492,16 +418,12 @@ async def process_quote(
         )
         return None
 
-    buy_quote = ctx.market_state.get_quote(trade_signal.pair, trade_signal.buy_exchange)
-    sell_quote = ctx.market_state.get_quote(trade_signal.pair, trade_signal.sell_exchange)
-    buy_book = ctx.market_state.get_orderbook(trade_signal.pair, trade_signal.buy_exchange)
-    sell_book = ctx.market_state.get_orderbook(trade_signal.pair, trade_signal.sell_exchange)
     result = await ctx.executor.execute_arbitrage(
         trade_signal,
-        buy_quote=buy_quote,
-        sell_quote=sell_quote,
-        buy_book=buy_book,
-        sell_book=sell_book,
+        buy_quote=ctx.market_state.get_quote(trade_signal.pair, trade_signal.buy_exchange),
+        sell_quote=ctx.market_state.get_quote(trade_signal.pair, trade_signal.sell_exchange),
+        buy_book=ctx.market_state.get_orderbook(trade_signal.pair, trade_signal.buy_exchange),
+        sell_book=ctx.market_state.get_orderbook(trade_signal.pair, trade_signal.sell_exchange),
         now_ms=ts_ms,
     )
     return await _finalize_execution_result(
@@ -554,14 +476,10 @@ class EngineRuntime:
         self._enforce_wallet_transfer_checks = enforce_checks
         self._effective_require_open_transfers = eff_req_open
         self._expect_live_wallet_metadata = (
-            simulation_enabled
-            and config.simulation.rest_metadata_sync
-            and bus.supports_live_wallet_metadata
+            simulation_enabled and config.simulation.rest_metadata_sync and bus.supports_live_wallet_metadata
         )
         self._expect_live_feed_health = (
-            simulation_enabled
-            and config.simulation.require_healthy_feeds
-            and bus.supports_live_telemetry
+            simulation_enabled and config.simulation.require_healthy_feeds and bus.supports_live_telemetry
         )
 
         self._market_state = MarketState()
@@ -581,7 +499,6 @@ class EngineRuntime:
             require_open_transfers=eff_req_open,
             require_known_wallets=self._expect_live_wallet_metadata,
         )
-
         self._risk_manager = RiskManager(
             min_spread_pct=config.risk.min_spread_pct,
             max_trades_per_min=config.risk.max_trades_per_min,
@@ -615,7 +532,10 @@ class EngineRuntime:
         )
 
         self._cumulative_net_pnl_usdt = ZERO
+        self._pending_reset = False
+        self._reset_epoch = 0
         self._pending_config_reload = False
+        self._healthcheck_file = os.environ.get("HEALTHCHECK_FILE")
         self._in_flight_tasks: set[asyncio.Task[Any]] = set()
         self._stream_start_id = "$"
         self._rejection_counts: dict[str, int] = {}
@@ -640,25 +560,19 @@ class EngineRuntime:
         )
 
     def apply_config(self, reloaded: AppConfig) -> None:
-        """Apply reloaded AppConfig across all domain and simulation components."""
         self._config = reloaded
-        sim = reloaded.simulation
-        risk = reloaded.risk
-
+        sim, risk = reloaded.simulation, reloaded.risk
+        self._simulation_enabled = sim.enabled
         (
             self._enforce_wallet_transfer_checks,
             self._effective_require_open_transfers,
             new_block_suspended,
         ) = reloaded.resolve_transfer_flags()
         self._expect_live_wallet_metadata = (
-            self._simulation_enabled
-            and sim.rest_metadata_sync
-            and self._bus.supports_live_wallet_metadata
+            self._simulation_enabled and sim.rest_metadata_sync and self._bus.supports_live_wallet_metadata
         )
         self._expect_live_feed_health = (
-            self._simulation_enabled
-            and sim.require_healthy_feeds
-            and self._bus.supports_live_telemetry
+            self._simulation_enabled and sim.require_healthy_feeds and self._bus.supports_live_telemetry
         )
 
         self._fill_model.update_parameters(
@@ -666,6 +580,8 @@ class EngineRuntime:
             min_top_of_book_liquidity_ratio=sim.min_top_of_book_liquidity_ratio,
             queue_haircut_rate_scale=sim.queue_haircut_rate_scale,
         )
+        if self._rest_rate_limiter is not None:
+            self._rest_rate_limiter.update_limits(_build_rest_limits(reloaded))
         if self._rest_client is not None:
             self._rest_client.update_parameters(
                 order_type=sim.order_type,
@@ -703,6 +619,7 @@ class EngineRuntime:
             slippage_buffer_bps=risk.slippage_buffer_bps,
             require_open_transfers=self._effective_require_open_transfers,
             require_known_wallets=self._expect_live_wallet_metadata,
+            exchanges=reloaded.exchanges,
         )
         if self._scheduler is not None:
             self._scheduler.update_parameters(
@@ -718,6 +635,10 @@ class EngineRuntime:
         )
         if self._rules_registry is not None:
             self._rules_registry.set_block_on_suspended_transfers(new_block_suspended)
+            self._rules_registry.set_transfer_policy(
+                assume_withdraw_matches_deposit_when_unknown=sim.assume_withdraw_matches_deposit_when_unknown,
+                default_exchange_withdraw_processing_ms=sim.withdraw_processing_ms,
+            )
             self._rules_registry.replace_wallet_overrides(
                 parse_wallet_overrides_mapping(sim.wallet_overrides_raw)
             )
@@ -750,12 +671,42 @@ class EngineRuntime:
             self._shutdown_event.set()
 
     def handle_profit_report(self) -> None:
-        logger.info(
-            "On-demand profit counter | cumulative_net_pnl_usdt={}",
-            self._cumulative_net_pnl_usdt,
-        )
+        logger.info("On-demand profit counter | cumulative_net_pnl_usdt={}", self._cumulative_net_pnl_usdt)
 
     def handle_in_memory_reset(self) -> None:
+        self._pending_reset = True
+        if self._config_path is not None:
+            self._pending_config_reload = True
+
+    async def _drain_in_flight_tasks(self, *, timeout_s: float = 10.0) -> None:
+        if not self._in_flight_tasks:
+            return
+        pending = [t for t in self._in_flight_tasks if not t.done()]
+        if pending:
+            logger.info("Awaiting {} in-flight persistence task(s) (timeout={}s)...", len(pending), timeout_s)
+        tasks_snapshot = list(self._in_flight_tasks)
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(*tasks_snapshot, return_exceptions=True), timeout=timeout_s
+            )
+            for res in results:
+                if isinstance(res, Exception) and not isinstance(res, asyncio.CancelledError):
+                    logger.exception("In-flight persistence task failed during drain: {}", res)
+        except TimeoutError:
+            logger.error(
+                "Timed out after {}s waiting for {} in-flight persistence task(s)",
+                timeout_s,
+                sum(1 for t in tasks_snapshot if not t.done()),
+            )
+        finally:
+            self._in_flight_tasks.difference_update(t for t in tasks_snapshot if t.done())
+
+    async def _process_pending_reset(self) -> None:
+        if not self._pending_reset:
+            return
+        self._pending_reset = False
+        self._reset_epoch += 1
+        await self._drain_in_flight_tasks(timeout_s=5.0)
         self._market_state.clear()
         self._risk_manager.reset()
         self._cooldown_tracker.reset()
@@ -768,11 +719,7 @@ class EngineRuntime:
             self._rest_rate_limiter.reset()
         self._executor.reset_balances()
         self._cumulative_net_pnl_usdt = ZERO
-        if self._config_path is not None:
-            self._pending_config_reload = True
-        logger.info(
-            "Engine in-memory state and profit counter reset via SIGHUP (cumulative_net_pnl_usdt=0)"
-        )
+        logger.info("Engine in-memory state and profit counter reset via SIGHUP (cumulative_net_pnl_usdt=0)")
 
     async def _flush_settled_rebalance_fees(self) -> None:
         for fee in self._executor.pop_settled_rebalance_fees():
@@ -787,6 +734,12 @@ class EngineRuntime:
                 self._cumulative_net_pnl_usdt,
             )
 
+    async def _account_finalized_trade(self, result: ExecutionResult) -> None:
+        await self._flush_settled_rebalance_fees()
+        if result.is_executed:
+            self._cumulative_net_pnl_usdt += result.net_pnl_usdt
+            logger.info("Cumulative net profit | total_net_pnl_usdt={}", self._cumulative_net_pnl_usdt)
+
     def _validate_arrival_readiness(self, settled: SettledArbitrageOrder) -> bool:
         eff_signal = settled.effective_signal
         feeds_ok, feed_reason = _check_route_feeds_ready(
@@ -799,8 +752,7 @@ class EngineRuntime:
         if not feeds_ok:
             self._cooldown_tracker.record_failure(settled.original_signal, settled.settled_at_ms)
             logger.warning(
-                "In-flight TradeSignal aborted (exchange feed unhealthy) | "
-                "id={} | pair={} | route={}->{} | reason={}",
+                "In-flight TradeSignal aborted (exchange feed unhealthy) | id={} | pair={} | route={}->{} | reason={}",
                 settled.order_id,
                 eff_signal.pair,
                 eff_signal.buy_exchange,
@@ -821,8 +773,7 @@ class EngineRuntime:
                 )
                 self._cooldown_tracker.record_failure(settled.original_signal, settled.settled_at_ms)
                 logger.warning(
-                    "In-flight TradeSignal aborted (stale {} quote on arrival: {} > {}ms) | "
-                    "id={} | pair={}",
+                    "In-flight TradeSignal aborted (stale {} quote on arrival: {} > {}ms) | id={} | pair={}",
                     leg_label,
                     age_info,
                     max_age_ms,
@@ -852,66 +803,6 @@ class EngineRuntime:
                 return False
         return True
 
-    def _build_evaporation_rejection(
-        self,
-        settled: SettledArbitrageOrder,
-    ) -> ExecutionResult | None:
-        eff_signal = settled.effective_signal
-        sim = self._config.simulation
-        risk_cfg = self._config.risk
-        if not sim.abort_if_unprofitable_on_arrival or eff_signal.buy_price <= ZERO:
-            return None
-
-        buy_fee_rate = self._strategy.get_taker_fee(eff_signal.buy_exchange)
-        sell_fee_rate = self._strategy.get_taker_fee(eff_signal.sell_exchange)
-        arrival_net_pct = (
-            self._strategy.calculate_net_spread(
-                ask_a=eff_signal.buy_price,
-                bid_b=eff_signal.sell_price,
-                taker_fee_a=buy_fee_rate,
-                taker_fee_b=sell_fee_rate,
-            )
-            * HUNDRED
-        )
-        arrival_volume = risk_cfg.default_trade_size_usdt / eff_signal.buy_price
-        if eff_signal.sell_price > ZERO:
-            _, _, arrival_net_pnl = self._strategy.calculate_expected_net_pnl(
-                buy_price=eff_signal.buy_price,
-                sell_price=eff_signal.sell_price,
-                volume=arrival_volume,
-                buy_fee_rate=buy_fee_rate,
-                sell_fee_rate=sell_fee_rate,
-                slippage_buffer_bps=risk_cfg.slippage_buffer_bps,
-            )
-        else:
-            arrival_net_pnl = ZERO
-
-        if (
-            eff_signal.sell_price > eff_signal.buy_price
-            and arrival_net_pct >= risk_cfg.min_spread_pct
-            and arrival_net_pnl > risk_cfg.min_profit_threshold_usdt
-        ):
-            return None
-
-        return ExecutionResult(
-            signal_id=settled.order_id,
-            pair=eff_signal.pair,
-            buy_exchange=eff_signal.buy_exchange,
-            sell_exchange=eff_signal.sell_exchange,
-            executed_buy_price=eff_signal.buy_price,
-            executed_sell_price=eff_signal.sell_price,
-            volume=ZERO,
-            net_pnl_usdt=ZERO,
-            fees_total_usdt=ZERO,
-            status=ExecutionStatus.REJECTED_PRE_TRADE,
-            error_code=ExecutionErrorCode.SPREAD_EVAPORATED_ON_ARRIVAL,
-            error_message=(
-                f"Spread evaporated on arrival ({arrival_net_pct:.4f}% < {risk_cfg.min_spread_pct}%, "
-                f"net_pnl={arrival_net_pnl:.6f} <= {risk_cfg.min_profit_threshold_usdt})"
-            ),
-            timestamp_ms=settled.settled_at_ms,
-        )
-
     def _schedule_deferred_unwind(
         self,
         settled: SettledArbitrageOrder,
@@ -920,17 +811,11 @@ class EngineRuntime:
         eff_signal = settled.effective_signal
         if deferred_ctx.buy_vol > ZERO:
             self._market_state.consume_liquidity(
-                eff_signal.buy_exchange,
-                eff_signal.pair,
-                Side.BUY,
-                deferred_ctx.buy_vol,
+                eff_signal.buy_exchange, eff_signal.pair, Side.BUY, deferred_ctx.buy_vol
             )
         if deferred_ctx.sell_vol > ZERO:
             self._market_state.consume_liquidity(
-                eff_signal.sell_exchange,
-                eff_signal.pair,
-                Side.SELL,
-                deferred_ctx.sell_vol,
+                eff_signal.sell_exchange, eff_signal.pair, Side.SELL, deferred_ctx.sell_vol
             )
         if self._scheduler is None:
             return
@@ -942,8 +827,7 @@ class EngineRuntime:
             volume=deferred_ctx.unwind_target_vol,
             original_signal=settled.original_signal,
             buy_arrival_ms=settled.buy_arrival_ms or (settled.submitted_at_ms + settled.buy_latency_ms),
-            sell_arrival_ms=settled.sell_arrival_ms
-            or (settled.submitted_at_ms + settled.sell_latency_ms),
+            sell_arrival_ms=settled.sell_arrival_ms or (settled.submitted_at_ms + settled.sell_latency_ms),
             buy_latency_ms=settled.buy_latency_ms,
             sell_latency_ms=settled.sell_latency_ms,
             context=deferred_ctx,
@@ -967,22 +851,9 @@ class EngineRuntime:
         if not self._validate_arrival_readiness(settled):
             return None
 
-        evaporated_res = self._build_evaporation_rejection(settled)
-        if evaporated_res is not None:
-            return await _finalize_execution_result(
-                evaporated_res,
-                original_signal=settled.original_signal,
-                risk_manager=self._risk_manager,
-                repository=self._repo,
-                cooldown_tracker=self._cooldown_tracker,
-                buy_latency_ms=settled.buy_latency_ms,
-                sell_latency_ms=settled.sell_latency_ms,
-            )
-
         eff_signal = settled.effective_signal
         update_rate = self._market_state.get_l2_update_rate(
-            eff_signal.pair,
-            now_ms=settled.settled_at_ms,
+            eff_signal.pair, now_ms=settled.settled_at_ms
         )
         use_deferred = (
             self._config.simulation.delayed_one_leg_unwind
@@ -1029,19 +900,12 @@ class EngineRuntime:
             buy_latency_ms=settled.buy_latency_ms,
             sell_latency_ms=settled.sell_latency_ms,
         )
-        await self._flush_settled_rebalance_fees()
-        if finalized.is_executed:
-            self._cumulative_net_pnl_usdt += finalized.net_pnl_usdt
-            logger.info(
-                "Cumulative net profit | total_net_pnl_usdt={}",
-                self._cumulative_net_pnl_usdt,
-            )
+        await self._account_finalized_trade(finalized)
         return finalized
 
     async def _settle_single_unwind(self, settled_unwind: SettledUnwindOrder) -> ExecutionResult | None:
         unwind_rate = self._market_state.get_l2_update_rate(
-            settled_unwind.pair,
-            now_ms=settled_unwind.settled_at_ms,
+            settled_unwind.pair, now_ms=settled_unwind.settled_at_ms
         )
         result, unwind_vol = self._executor.complete_deferred_unwind(
             settled_unwind.context,
@@ -1052,10 +916,7 @@ class EngineRuntime:
         )
         if unwind_vol > ZERO:
             self._market_state.consume_liquidity(
-                settled_unwind.exchange,
-                settled_unwind.pair,
-                settled_unwind.side,
-                unwind_vol,
+                settled_unwind.exchange, settled_unwind.pair, settled_unwind.side, unwind_vol
             )
         finalized = await _finalize_execution_result(
             result,
@@ -1067,17 +928,10 @@ class EngineRuntime:
             buy_latency_ms=settled_unwind.buy_latency_ms,
             sell_latency_ms=settled_unwind.sell_latency_ms,
         )
-        await self._flush_settled_rebalance_fees()
-        if finalized.is_executed:
-            self._cumulative_net_pnl_usdt += finalized.net_pnl_usdt
-            logger.info(
-                "Cumulative net profit | total_net_pnl_usdt={}",
-                self._cumulative_net_pnl_usdt,
-            )
+        await self._account_finalized_trade(finalized)
         return finalized
 
     def _track_shielded_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
-        """Create and track a background persistence task so shutdown drains it cleanly."""
         task: asyncio.Task[Any] = asyncio.create_task(coro)
         self._in_flight_tasks.add(task)
         task.add_done_callback(self._in_flight_tasks.discard)
@@ -1089,13 +943,10 @@ class EngineRuntime:
         *,
         error_context: str,
     ) -> ExecutionResult | None:
-        """Run a persistence-bearing coroutine shielded from mid-write cancellation."""
         task: asyncio.Task[ExecutionResult | None] = self._track_shielded_task(coro)
         try:
             await asyncio.shield(task)
-            if not task.cancelled():
-                return task.result()
-            return None
+            return task.result() if not task.cancelled() else None
         except asyncio.CancelledError:
             raise
         except _ENGINE_ERRORS as exc:
@@ -1111,34 +962,31 @@ class EngineRuntime:
         if self._scheduler is None:
             return
         for settled in self._scheduler.capture_and_pop_due(
-            now_ms,
-            self._market_state,
-            force_flush=force_flush,
+            now_ms, self._market_state, force_flush=force_flush
         ):
             await self._run_in_flight_task(
                 self._settle_single_order(settled),
                 error_context=f"settling scheduled order {settled.order_id} ({settled.effective_signal.pair})",
             )
         for settled_unwind in self._scheduler.capture_and_pop_due_unwinds(
-            now_ms,
-            self._market_state,
-            force_flush=force_flush,
+            now_ms, self._market_state, force_flush=force_flush
         ):
             await self._run_in_flight_task(
                 self._settle_single_unwind(settled_unwind),
                 error_context=f"settling deferred unwind {settled_unwind.order_id} ({settled_unwind.pair})",
             )
 
+    def _expected_assets(self) -> set[str]:
+        return {"USDT"} | {
+            p.split("/", 1)[0].strip().upper() for p in self._config.pairs if "/" in p
+        }
+
     def _all_wallets_and_rules_synced(self) -> bool:
         if self._rules_registry is None:
             return True
         if not self._rules_registry.list_symbol_rules():
             return False
-        expected_assets = {"USDT"} | {
-            p.split("/", 1)[0].strip().upper()
-            for p in self._config.pairs
-            if "/" in p
-        }
+        expected_assets = self._expected_assets()
         return all(
             self._rules_registry.get_wallet_rules(ex, asset) is not None
             for ex in self._config.exchanges
@@ -1152,11 +1000,9 @@ class EngineRuntime:
         if self._config_path is None:
             return
         try:
-            exists = await asyncio.to_thread(self._config_path.exists)
-            if not exists:
+            if not await asyncio.to_thread(self._config_path.exists):
                 return
-            reloaded = await asyncio.to_thread(load_app_config, self._config_path)
-            self.apply_config(reloaded)
+            self.apply_config(await asyncio.to_thread(load_app_config, self._config_path))
         except (OSError, ValueError, DomainError) as exc:
             logger.error("Failed to reload configuration from {}: {}", self._config_path, exc)
 
@@ -1167,9 +1013,7 @@ class EngineRuntime:
             loaded_count = 0
             for cached_quote, cached_book in bootstrap_events:
                 if self._market_state.is_quote_fresh(
-                    cached_quote,
-                    self._config.risk.max_quote_age_ms,
-                    now_ms=now_ms,
+                    cached_quote, self._config.risk.max_quote_age_ms, now_ms=now_ms
                 ):
                     self._market_state.update_quote(cached_quote)
                     if cached_book is not None:
@@ -1187,10 +1031,7 @@ class EngineRuntime:
             logger.warning("Redis MarketState bootstrap failed; starting empty: {}", exc)
 
     async def _wait_for_initial_wallet_sync(self) -> None:
-        if (
-            self._rules_registry is None
-            or not self._bus.supports_live_wallet_metadata
-        ):
+        if self._rules_registry is None or not self._bus.supports_live_wallet_metadata:
             return
         if not self._all_wallets_and_rules_synced():
             for _ in range(20):
@@ -1207,15 +1048,10 @@ class EngineRuntime:
                 len(self._rules_registry.list_wallet_rules()),
             )
             return
-        expected_assets = {"USDT"} | {
-            p.split("/", 1)[0].strip().upper()
-            for p in self._config.pairs
-            if "/" in p
-        }
         missing = [
             f"{ex.value}:{asset}"
             for ex in self._config.exchanges
-            for asset in sorted(expected_assets)
+            for asset in sorted(self._expected_assets())
             if self._rules_registry.get_wallet_rules(ex, asset) is None
         ]
         logger.warning(
@@ -1233,31 +1069,22 @@ class EngineRuntime:
     ) -> None:
         await self._process_pending_config_reload()
         trade_result = await self._run_in_flight_task(
-            process_quote(
-                quote=quote,
-                orderbook=orderbook,
-                context=self._quote_context,
-                now_ms=clock_now_ms(),
-            ),
+            process_quote(quote, self._quote_context, orderbook=orderbook, now_ms=clock_now_ms()),
             error_context=f"processing quote for {quote.symbol} ({quote.exchange})",
         )
         try:
-            await self._flush_settled_rebalance_fees()
+            if trade_result is not None:
+                await self._account_finalized_trade(trade_result)
+            else:
+                await self._flush_settled_rebalance_fees()
         except _ENGINE_ERRORS as exc:
             logger.exception("Failed to flush settled rebalance fees: {}", exc)
-        if trade_result is not None and trade_result.is_executed:
-            self._cumulative_net_pnl_usdt += trade_result.net_pnl_usdt
-            logger.info(
-                "Cumulative net profit | total_net_pnl_usdt={}",
-                self._cumulative_net_pnl_usdt,
-            )
 
     async def _await_next_event(
         self,
         next_event_task: asyncio.Task[tuple[Quote, OrderBookSnapshot | None]],
         deadline_ms: int | None,
     ) -> tuple[bool, tuple[Quote, OrderBookSnapshot | None] | None]:
-        """Await next market event up to `deadline_ms`, returning `(timed_out, event_or_none)`."""
         try:
             if deadline_ms is not None:
                 timeout_s = max(0.0, (deadline_ms - clock_now_ms()) / 1000.0)
@@ -1271,8 +1098,8 @@ class EngineRuntime:
             return False, None
 
     async def quote_loop(self) -> None:
-        """Main async market-event loop driving strategy, scheduling, and settlement."""
-        last_spread_summary_ms = 0
+        last_spread_summary_mono_ms: int | None = None
+        last_heartbeat_mono_ms: int | None = None
         await self._telemetry_sync.sync(clock_now_ms(), force=True)
         await self._wait_for_initial_wallet_sync()
 
@@ -1280,12 +1107,20 @@ class EngineRuntime:
         next_event_task: asyncio.Task[tuple[Quote, OrderBookSnapshot | None]] | None = None
         try:
             while not self._shutdown_event.is_set():
+                await self._process_pending_reset()
                 await self._process_pending_config_reload()
                 now_ms = clock_now_ms()
+                now_mono_ms = monotonic_ms()
+                if (
+                    self._healthcheck_file
+                    and (last_heartbeat_mono_ms is None or (now_mono_ms - last_heartbeat_mono_ms) >= 5_000)
+                ):
+                    last_heartbeat_mono_ms = now_mono_ms
+                    await touch_healthcheck_file(self._healthcheck_file, now_ms)
                 await self._settle_due_orders(now_ms)
                 await self._telemetry_sync.sync(now_ms)
-                if now_ms - last_spread_summary_ms >= 15_000:
-                    last_spread_summary_ms = now_ms
+                if last_spread_summary_mono_ms is None or (now_mono_ms - last_spread_summary_mono_ms) >= 15_000:
+                    last_spread_summary_mono_ms = now_mono_ms
                     logger.info(
                         "Spread evaluation | min_net={}% | {}",
                         self._config.risk.min_spread_pct,
@@ -1324,6 +1159,8 @@ class EngineRuntime:
                 if event is None:
                     break
 
+                await self._process_pending_reset()
+                await self._process_pending_config_reload()
                 quote, orderbook = event
                 await self._dispatch_quote_event(quote, orderbook)
                 if self._shutdown_event.is_set():
@@ -1333,32 +1170,43 @@ class EngineRuntime:
                 next_event_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
                     await next_event_task
-            if (
-                self._scheduler is not None
-                and self._scheduler.pending_count > 0
-                and not self._shutdown_event.is_set()
-            ):
-                await self._settle_due_orders(clock_now_ms(), force_flush=True)
+            if self._scheduler is not None and self._scheduler.pending_count > 0:
+                if not self._shutdown_event.is_set():
+                    await self._settle_due_orders(clock_now_ms(), force_flush=True)
+                else:
+                    for settled_unwind in self._scheduler.capture_and_pop_due_unwinds(
+                        clock_now_ms(), self._market_state, force_flush=True
+                    ):
+                        await self._run_in_flight_task(
+                            self._settle_single_unwind(settled_unwind),
+                            error_context=(
+                                f"flushing deferred unwind {settled_unwind.order_id} "
+                                f"({settled_unwind.pair}) on shutdown"
+                            ),
+                        )
             if isinstance(event_iter, AsyncGenerator):
                 await event_iter.aclose()
 
     async def persist_mtm_snapshot(self, now_ms: int) -> None:
-        """Compute and persist Mark-to-Market snapshot from immutable MarketSnapshot."""
         try:
-            market_snap = self._market_state.snapshot()
+            if self._pending_reset:
+                return
+            epoch = self._reset_epoch
             valuation = self._executor.compute_portfolio_valuation(
-                market_snap,
+                self._market_state.snapshot(),
                 max_quote_age_ms=self._config.risk.max_quote_age_ms,
                 now_ms=now_ms,
             )
             if valuation is None:
                 return
             summary = await self._repo.get_profit_summary()
+            if self._pending_reset or epoch != self._reset_epoch:
+                return
             realized_arb_pnl = summary.realized_arb_pnl_usdt
             rebalance_fees = summary.rebalance_fees_usdt
-            unrealized_pnl = (
-                valuation.total_equity_usdt - valuation.initial_equity_usdt
-            ) - (realized_arb_pnl - rebalance_fees)
+            unrealized_pnl = (valuation.total_equity_usdt - valuation.initial_equity_usdt) - (
+                realized_arb_pnl - rebalance_fees
+            )
             snapshot = PortfolioSnapshot(
                 timestamp_ms=valuation.timestamp_ms,
                 total_equity_usdt=valuation.total_equity_usdt,
@@ -1395,18 +1243,15 @@ class EngineRuntime:
             logger.debug("MTM portfolio snapshot skipped: {}", exc)
 
     async def mtm_snapshot_loop(self) -> None:
-        try:
-            while not self._shutdown_event.is_set():
-                try:
-                    await asyncio.wait_for(
-                        self._shutdown_event.wait(),
-                        timeout=float(self._config.simulation.mtm_snapshot_interval_sec),
-                    )
-                    break
-                except TimeoutError:
-                    await self.persist_mtm_snapshot(clock_now_ms())
-        except asyncio.CancelledError:
-            raise
+        while not self._shutdown_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    self._shutdown_event.wait(),
+                    timeout=float(self._config.simulation.mtm_snapshot_interval_sec),
+                )
+                break
+            except TimeoutError:
+                await self.persist_mtm_snapshot(clock_now_ms())
 
     async def _shutdown_watcher(self, target_tasks: list[asyncio.Task[None]]) -> None:
         await self._shutdown_event.wait()
@@ -1415,7 +1260,6 @@ class EngineRuntime:
                 target_task.cancel()
 
     async def run(self, *, register_signals: bool) -> None:
-        """Initialize repository, bootstrap market state, run loops, and shut down cleanly."""
         await self._repo.initialize()
         startup_summary = await self._repo.get_profit_summary()
         self._cumulative_net_pnl_usdt = startup_summary.total_net_pnl_usdt
@@ -1465,18 +1309,7 @@ class EngineRuntime:
         except* asyncio.CancelledError:
             logger.info("Engine quote stream cancelled during shutdown")
         finally:
-            if self._in_flight_tasks:
-                pending_writes = [t for t in self._in_flight_tasks if not t.done()]
-                if pending_writes:
-                    logger.info(
-                        "Awaiting {} in-flight persistence task(s) before exit...",
-                        len(pending_writes),
-                    )
-                results = await asyncio.gather(*list(self._in_flight_tasks), return_exceptions=True)
-                for res in results:
-                    if isinstance(res, Exception) and not isinstance(res, asyncio.CancelledError):
-                        logger.exception("In-flight persistence task failed during shutdown: {}", res)
-                self._in_flight_tasks.clear()
+            await self._drain_in_flight_tasks(timeout_s=10.0)
             if self._owns_repo:
                 try:
                     await self._repo.close()
@@ -1499,7 +1332,6 @@ async def run_engine(
     repository: TradeRepository | None = None,
     stop_event: asyncio.Event | None = None,
 ) -> None:
-    """Subscribe to `market:quotes` and run the arbitrage engine until shutdown."""
     app_cfg = config if isinstance(config, AppConfig) else AppConfig.from_mapping(config)
     db_path = os.environ.get("DB_PATH") or app_cfg.storage.db_path
     redis_url = os.environ.get("REDIS_URL") or app_cfg.redis.url
@@ -1516,9 +1348,7 @@ async def run_engine(
         )
     )
     owns_repo = repository is None
-    repo: TradeRepository = (
-        repository if repository is not None else SqliteRepository(db_path=db_path)
-    )
+    repo: TradeRepository = repository if repository is not None else SqliteRepository(db_path=db_path)
 
     latency_model, fill_model, simulation_enabled = _build_simulation_components(app_cfg)
     rules_registry = _build_rules_registry(app_cfg)
@@ -1526,9 +1356,7 @@ async def run_engine(
 
     _, effective_require_open_transfers, _ = app_cfg.resolve_transfer_flags()
     expect_live_wallet_metadata = (
-        simulation_enabled
-        and app_cfg.simulation.rest_metadata_sync
-        and bus.supports_live_wallet_metadata
+        simulation_enabled and app_cfg.simulation.rest_metadata_sync and bus.supports_live_wallet_metadata
     )
 
     exec_engine: ExecutionEngine = (
@@ -1547,11 +1375,7 @@ async def run_engine(
     resolved_config_path: Path | None = (
         Path(config_path)
         if config_path is not None
-        else (
-            Path(os.environ.get("CONFIG_PATH", "config/config.yaml"))
-            if stop_event is None
-            else None
-        )
+        else (Path(os.environ.get("CONFIG_PATH", "config/config.yaml")) if stop_event is None else None)
     )
 
     runtime = EngineRuntime(
@@ -1574,7 +1398,6 @@ async def run_engine(
 
 
 def main() -> None:
-    """CLI entry point for the Arbitrage Engine service."""
     config_path = os.environ.get("CONFIG_PATH", "config/config.yaml")
     app_config = load_app_config(config_path)
     try:

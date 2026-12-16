@@ -1,4 +1,4 @@
-"""Pure cross-exchange CEX-CEX spread detection and arbitrage strategy (no I/O, no logging)."""
+"""Pure cross-exchange CEX-CEX spread detection and arbitrage strategy."""
 
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
@@ -18,6 +18,12 @@ from arb_bot.core.types import (
     parse_taker_fees_map,
     split_pair,
     to_strict_decimal,
+)
+
+BalancesMap = (
+    PortfolioBalancesSnapshot
+    | Mapping[ExchangeId, Mapping[str, Decimal]]
+    | Mapping[str, Mapping[str, Decimal]]
 )
 
 
@@ -45,74 +51,43 @@ class ArbitrageStrategy:
         slippage_buffer_bps: Decimal | str = Decimal("0"),
         *,
         rules_registry: ExchangeRulesRegistry | None = None,
-        require_bbo_full_depth: bool = False,
         require_open_transfers: bool = False,
         require_known_wallets: bool = False,
     ) -> None:
-        if len(exchanges) < 2:
-            raise ValueError("ArbitrageStrategy requires at least two exchanges.")
-        if max_quote_age_ms < 0:
-            raise ValueError("max_quote_age_ms must be non-negative.")
-        if max_quote_skew_ms is not None and max_quote_skew_ms < 0:
-            raise ValueError("max_quote_skew_ms must be non-negative.")
-
-        self._min_spread_pct = to_strict_decimal(min_spread_pct, "min_spread_pct")
-        self._max_quote_age_ms = max_quote_age_ms
-        self._max_quote_skew_ms = max_quote_skew_ms
-        self._min_depth_multiplier = to_strict_decimal(
-            min_depth_multiplier,
-            "min_depth_multiplier",
-        )
-        if self._min_depth_multiplier < ONE:
-            raise ValueError("min_depth_multiplier must be at least 1.")
-
-        self._inventory_skew_max_bps = to_strict_decimal(
-            inventory_skew_max_bps,
-            "inventory_skew_max_bps",
-        )
-        if self._inventory_skew_max_bps < ZERO:
-            raise ValueError("inventory_skew_max_bps must be non-negative.")
-
-        self._min_profit_threshold_usdt = to_strict_decimal(
-            min_profit_threshold_usdt,
-            "min_profit_threshold_usdt",
-        )
-        if self._min_profit_threshold_usdt < ZERO:
-            raise ValueError("min_profit_threshold_usdt must be non-negative.")
-
-        self._slippage_buffer_bps = to_strict_decimal(
-            slippage_buffer_bps,
-            "slippage_buffer_bps",
-        )
-        if self._slippage_buffer_bps < ZERO:
-            raise ValueError("slippage_buffer_bps must be non-negative.")
-
-        self._trade_size_usdt = to_strict_decimal(trade_size_usdt, "trade_size_usdt")
-        if self._trade_size_usdt <= ZERO:
-            raise ValueError("trade_size_usdt must be positive.")
-
-        self._default_taker_fee = to_strict_decimal(default_taker_fee, "default_taker_fee")
-        if self._default_taker_fee < ZERO:
-            raise ValueError("default_taker_fee must be non-negative.")
-
-        self._taker_fees: dict[ExchangeId, Decimal] = parse_taker_fees_map(taker_fees)
+        self._min_spread_pct = ZERO
+        self._max_quote_age_ms = 2000
+        self._max_quote_skew_ms: int | None = None
+        self._min_depth_multiplier = ONE
+        self._inventory_skew_max_bps = ZERO
+        self._min_profit_threshold_usdt = ZERO
+        self._slippage_buffer_bps = ZERO
+        self._trade_size_usdt = Decimal("50.0")
+        self._default_taker_fee = Decimal("0.001")
+        self._taker_fees: dict[ExchangeId, Decimal] = {}
+        self._exchanges: tuple[ExchangeId, ...] = ()
         self._rules_registry = rules_registry
-        self._require_bbo_full_depth = bool(require_bbo_full_depth)
         self._require_open_transfers = bool(require_open_transfers)
         self._require_known_wallets = bool(require_known_wallets)
-
-        self._exchanges: tuple[ExchangeId, ...] = tuple(
-            dict.fromkeys(ExchangeId.parse(ex) for ex in exchanges)
-        )
-        if len(self._exchanges) < 2:
-            raise ValueError("ArbitrageStrategy requires at least two distinct exchanges.")
         self._rejection_counts: dict[str, int] = {}
+
+        self.update_parameters(
+            min_spread_pct=min_spread_pct,
+            max_quote_age_ms=max_quote_age_ms,
+            trade_size_usdt=trade_size_usdt,
+            default_taker_fee=default_taker_fee,
+            taker_fees=taker_fees if taker_fees is not None else {},
+            max_quote_skew_ms=max_quote_skew_ms,
+            min_depth_multiplier=min_depth_multiplier,
+            inventory_skew_max_bps=inventory_skew_max_bps,
+            min_profit_threshold_usdt=min_profit_threshold_usdt,
+            slippage_buffer_bps=slippage_buffer_bps,
+            exchanges=exchanges,
+        )
 
     def _record_rejection(self, reason: str) -> None:
         self._rejection_counts[reason] = self._rejection_counts.get(reason, 0) + 1
 
     def get_rejection_counts(self, *, reset: bool = False) -> dict[str, int]:
-        """Return accumulated pre-trade rejection counts, optionally clearing them."""
         counts = dict(self._rejection_counts)
         if reset:
             self._rejection_counts.clear()
@@ -120,11 +95,9 @@ class ArbitrageStrategy:
 
     @property
     def inventory_skew_max_bps(self) -> Decimal:
-        """Configured inventory skew adjustment ceiling in basis points."""
         return self._inventory_skew_max_bps
 
     def get_taker_fee(self, exchange: ExchangeId | str) -> Decimal:
-        """Return configured taker fee fraction (e.g. 0.001 for 0.1%) for an exchange."""
         return self._taker_fees.get(ExchangeId.parse(exchange), self._default_taker_fee)
 
     def update_parameters(
@@ -149,8 +122,8 @@ class ArbitrageStrategy:
         rules_registry: ExchangeRulesRegistry | None = None,
         require_open_transfers: bool | None = None,
         require_known_wallets: bool | None = None,
+        exchanges: Sequence[ExchangeId | str] | None = None,
     ) -> None:
-        """Dynamically update strategy parameters during live configuration reload."""
         if max_quote_age_ms is not None:
             if max_quote_age_ms < 0:
                 raise ValueError("max_quote_age_ms must be non-negative.")
@@ -164,27 +137,17 @@ class ArbitrageStrategy:
             if parsed_mult < ONE:
                 raise ValueError("min_depth_multiplier must be at least 1.")
             self._min_depth_multiplier = parsed_mult
-        if inventory_skew_max_bps is not None:
-            parsed_skew = to_strict_decimal(inventory_skew_max_bps, "inventory_skew_max_bps")
-            if parsed_skew < ZERO:
-                raise ValueError("inventory_skew_max_bps must be non-negative.")
-            self._inventory_skew_max_bps = parsed_skew
-        if min_profit_threshold_usdt is not None:
-            parsed_profit = to_strict_decimal(
-                min_profit_threshold_usdt,
-                "min_profit_threshold_usdt",
-            )
-            if parsed_profit < ZERO:
-                raise ValueError("min_profit_threshold_usdt must be non-negative.")
-            self._min_profit_threshold_usdt = parsed_profit
-        if slippage_buffer_bps is not None:
-            parsed_slippage = to_strict_decimal(
-                slippage_buffer_bps,
-                "slippage_buffer_bps",
-            )
-            if parsed_slippage < ZERO:
-                raise ValueError("slippage_buffer_bps must be non-negative.")
-            self._slippage_buffer_bps = parsed_slippage
+        for attr, raw_val, name in (
+            ("_inventory_skew_max_bps", inventory_skew_max_bps, "inventory_skew_max_bps"),
+            ("_min_profit_threshold_usdt", min_profit_threshold_usdt, "min_profit_threshold_usdt"),
+            ("_slippage_buffer_bps", slippage_buffer_bps, "slippage_buffer_bps"),
+            ("_default_taker_fee", default_taker_fee, "default_taker_fee"),
+        ):
+            if raw_val is not None:
+                parsed = to_strict_decimal(raw_val, name)
+                if parsed < ZERO:
+                    raise ValueError(f"{name} must be non-negative.")
+                setattr(self, attr, parsed)
         if min_spread_pct is not None:
             self._min_spread_pct = to_strict_decimal(min_spread_pct, "min_spread_pct")
         if trade_size_usdt is not None:
@@ -192,11 +155,6 @@ class ArbitrageStrategy:
             if parsed_size <= ZERO:
                 raise ValueError("trade_size_usdt must be positive.")
             self._trade_size_usdt = parsed_size
-        if default_taker_fee is not None:
-            parsed_fee = to_strict_decimal(default_taker_fee, "default_taker_fee")
-            if parsed_fee < ZERO:
-                raise ValueError("default_taker_fee must be non-negative.")
-            self._default_taker_fee = parsed_fee
         if taker_fees is not None:
             self._taker_fees = parse_taker_fees_map(taker_fees)
         if rules_registry is not None:
@@ -205,13 +163,17 @@ class ArbitrageStrategy:
             self._require_open_transfers = bool(require_open_transfers)
         if require_known_wallets is not None:
             self._require_known_wallets = bool(require_known_wallets)
+        if exchanges is not None:
+            parsed_exchanges = tuple(dict.fromkeys(ExchangeId.parse(ex) for ex in exchanges))
+            if len(parsed_exchanges) < 2:
+                raise ValueError("ArbitrageStrategy requires at least two distinct exchanges.")
+            self._exchanges = parsed_exchanges
 
     @staticmethod
     def _walk_l2_levels(
         levels: Sequence[OrderBookLevel],
         target_volume: Decimal,
     ) -> tuple[Decimal, Decimal] | None:
-        """Walk pre-sorted L2 `(price, volume)` levels up to `target_volume`; return `(vwap, worst_price)`."""
         if target_volume <= ZERO:
             return None
         remaining = target_volume
@@ -234,7 +196,6 @@ class ArbitrageStrategy:
 
     @staticmethod
     def calculate_gross_spread(ask_a: Decimal, bid_b: Decimal) -> Decimal:
-        """Compute gross spread fraction: (bid_B - ask_A) / ask_A."""
         if ask_a <= ZERO:
             raise ValueError("ask_a must be strictly positive.")
         return (bid_b - ask_a) / ask_a
@@ -247,9 +208,7 @@ class ArbitrageStrategy:
         taker_fee_a: Decimal,
         taker_fee_b: Decimal,
     ) -> Decimal:
-        """Compute net spread fraction: gross_spread - (taker_fee_A + taker_fee_B)."""
-        gross_spread = cls.calculate_gross_spread(ask_a=ask_a, bid_b=bid_b)
-        return gross_spread - (taker_fee_a + taker_fee_b)
+        return cls.calculate_gross_spread(ask_a=ask_a, bid_b=bid_b) - (taker_fee_a + taker_fee_b)
 
     @staticmethod
     def calculate_expected_net_pnl(
@@ -261,7 +220,6 @@ class ArbitrageStrategy:
         sell_fee_rate: Decimal,
         slippage_buffer_bps: Decimal = ZERO,
     ) -> tuple[Decimal, Decimal, Decimal]:
-        """Compute exact `(gross_pnl_usdt, total_fees_usdt, expected_net_pnl_usdt)`."""
         if buy_price <= ZERO or sell_price <= ZERO:
             raise ValueError("buy_price and sell_price must be strictly positive.")
         if volume <= ZERO:
@@ -273,67 +231,52 @@ class ArbitrageStrategy:
 
         gross_pnl = (sell_price - buy_price) * volume
         buy_notional = buy_price * volume
-        sell_notional = sell_price * volume
-        total_fees = (buy_notional * buy_fee_rate) + (sell_notional * sell_fee_rate)
+        total_fees = (buy_notional * buy_fee_rate) + ((sell_price * volume) * sell_fee_rate)
         slippage_cost = (
             buy_notional * (slippage_buffer_bps / TEN_THOUSAND)
             if slippage_buffer_bps > ZERO
             else ZERO
         )
-        expected_net_pnl = gross_pnl - total_fees - slippage_cost
-        return gross_pnl, total_fees, expected_net_pnl
+        return gross_pnl, total_fees, gross_pnl - total_fees - slippage_cost
 
     @staticmethod
     def _lookup_asset_balance(
-        exchange_balances: (
-            PortfolioBalancesSnapshot
-            | Mapping[ExchangeId, Mapping[str, Decimal]]
-            | Mapping[str, Mapping[str, Decimal]]
-        ),
+        exchange_balances: BalancesMap,
         exchange: ExchangeId,
         asset: str,
     ) -> Decimal:
         if isinstance(exchange_balances, PortfolioBalancesSnapshot):
             return exchange_balances.get_balance(exchange, asset)
         ex_map = exchange_balances.get(exchange)
-        if ex_map is None:
-            return ZERO
-        return ex_map.get(asset, ZERO)
+        return ex_map.get(asset, ZERO) if ex_map is not None else ZERO
 
     def get_effective_min_spread_pct(
         self,
         pair: str,
         buy_exchange: ExchangeId | str,
         sell_exchange: ExchangeId | str,
-        exchange_balances: (
-            PortfolioBalancesSnapshot
-            | Mapping[ExchangeId, Mapping[str, Decimal]]
-            | Mapping[str, Mapping[str, Decimal]]
-            | None
-        ) = None,
+        exchange_balances: BalancesMap | None = None,
     ) -> Decimal:
         """Compute inventory-skewed minimum net spread (%) for `buy_exchange -> sell_exchange`."""
-        if (
-            self._inventory_skew_max_bps <= ZERO
-            or exchange_balances is None
-            or "/" not in pair
-        ):
+        if self._inventory_skew_max_bps <= ZERO or exchange_balances is None or "/" not in pair:
             return self._min_spread_pct
         base_asset, _ = split_pair(pair)
-        buy_ex = ExchangeId.parse(buy_exchange)
-        sell_ex = ExchangeId.parse(sell_exchange)
-        buy_bal = self._lookup_asset_balance(exchange_balances, buy_ex, base_asset)
-        sell_bal = self._lookup_asset_balance(exchange_balances, sell_ex, base_asset)
+        buy_bal = self._lookup_asset_balance(
+            exchange_balances, ExchangeId.parse(buy_exchange), base_asset
+        )
+        sell_bal = self._lookup_asset_balance(
+            exchange_balances, ExchangeId.parse(sell_exchange), base_asset
+        )
         total = buy_bal + sell_bal
         if total <= ZERO:
             return self._min_spread_pct
         imbalance = (buy_bal - sell_bal) / total
-        skew_pct = imbalance * (self._inventory_skew_max_bps / HUNDRED)
-        adjusted = self._min_spread_pct + skew_pct
+        adjusted = self._min_spread_pct + (imbalance * (self._inventory_skew_max_bps / HUNDRED))
+        # Preserve 0.05% floor for standard configs while allowing sub-0.05% configs down to 0%
         floor_pct = Decimal("0.05")
         if self._min_spread_pct >= floor_pct:
             return max(floor_pct, adjusted)
-        return adjusted
+        return max(ZERO, adjusted) if self._min_spread_pct > ZERO else adjusted
 
     def has_potential_spread(
         self,
@@ -368,10 +311,7 @@ class ArbitrageStrategy:
                 saw_fresh_pair = True
                 if sell_q.bid_price > buy_q.ask_price:
                     return True
-        if saw_stale and not saw_fresh_pair:
-            self._record_rejection("stale_quote")
-        else:
-            self._record_rejection("no_positive_spread")
+        self._record_rejection("stale_quote" if (saw_stale and not saw_fresh_pair) else "no_positive_spread")
         return False
 
     def _resolve_leg_book_prices(
@@ -382,25 +322,17 @@ class ArbitrageStrategy:
         *,
         side: Side,
         top_price: Decimal,
-        top_volume: Decimal,
         target_vol: Decimal,
         required_depth_vol: Decimal,
         now_ms: int,
     ) -> tuple[Decimal, Decimal, int | None] | None:
         book = market_state.get_orderbook(pair, exchange)
         if book is None:
-            if self._require_bbo_full_depth and top_volume < required_depth_vol:
-                return None
             return top_price, top_price, None
 
         norm_book_ts = market_state.normalize_timestamp_ms(exchange, book.timestamp_ms)
-        book_age_ms = now_ms - norm_book_ts
-        if book_age_ms > self._max_quote_age_ms:
-            if self._min_depth_multiplier > ONE or (
-                self._require_bbo_full_depth and top_volume < required_depth_vol
-            ):
-                return None
-            return top_price, top_price, None
+        if (now_ms - norm_book_ts) > self._max_quote_age_ms:
+            return None if self._min_depth_multiplier > ONE else (top_price, top_price, None)
 
         levels = book.asks if side is Side.BUY else book.bids
         walked = self._walk_l2_levels(levels, target_vol)
@@ -409,8 +341,7 @@ class ArbitrageStrategy:
         eff_vwap, worst_px = walked
 
         if side is Side.BUY and eff_vwap > top_price:
-            refined_vol = self._trade_size_usdt / eff_vwap
-            refined = self._walk_l2_levels(levels, refined_vol)
+            refined = self._walk_l2_levels(levels, self._trade_size_usdt / eff_vwap)
             if refined is None:
                 return None
             eff_vwap, worst_px = refined
@@ -427,6 +358,40 @@ class ArbitrageStrategy:
             _, worst_px = cushion
         return eff_vwap, worst_px, norm_book_ts
 
+    def _passes_spread_and_profit_gate(
+        self,
+        *,
+        buy_price: Decimal,
+        sell_price: Decimal,
+        volume: Decimal,
+        fee_buy: Decimal,
+        fee_sell: Decimal,
+        route_min_spread_pct: Decimal,
+    ) -> tuple[bool, Decimal, Decimal]:
+        spread_net_pct = (
+            self.calculate_net_spread(
+                ask_a=buy_price,
+                bid_b=sell_price,
+                taker_fee_a=fee_buy,
+                taker_fee_b=fee_sell,
+            )
+            * HUNDRED
+        )
+        _, _, expected_net_pnl = self.calculate_expected_net_pnl(
+            buy_price=buy_price,
+            sell_price=sell_price,
+            volume=volume,
+            buy_fee_rate=fee_buy,
+            sell_fee_rate=fee_sell,
+            slippage_buffer_bps=self._slippage_buffer_bps,
+        )
+        passed = (
+            spread_net_pct >= route_min_spread_pct
+            and not (self._min_spread_pct > ZERO and spread_net_pct <= ZERO)
+            and expected_net_pnl > self._min_profit_threshold_usdt
+        )
+        return passed, spread_net_pct, expected_net_pnl
+
     def _evaluate_route(
         self,
         market_state: MarketState | MarketSnapshot,
@@ -437,12 +402,7 @@ class ArbitrageStrategy:
         sell_exchange: ExchangeId,
         sell_quote: Quote,
         now_ms: int,
-        exchange_balances: (
-            PortfolioBalancesSnapshot
-            | Mapping[ExchangeId, Mapping[str, Decimal]]
-            | Mapping[str, Mapping[str, Decimal]]
-            | None
-        ),
+        exchange_balances: BalancesMap | None,
     ) -> TradeSignal | None:
         if (
             sell_quote.bid_price <= ZERO
@@ -467,7 +427,6 @@ class ArbitrageStrategy:
             buy_exchange,
             side=Side.BUY,
             top_price=buy_quote.ask_price,
-            top_volume=buy_quote.ask_volume,
             target_vol=initial_vol,
             required_depth_vol=initial_vol * self._min_depth_multiplier,
             now_ms=now_ms,
@@ -484,7 +443,6 @@ class ArbitrageStrategy:
             sell_exchange,
             side=Side.SELL,
             top_price=sell_quote.bid_price,
-            top_volume=sell_quote.bid_volume,
             target_vol=target_vol,
             required_depth_vol=target_vol * self._min_depth_multiplier,
             now_ms=now_ms,
@@ -515,10 +473,11 @@ class ArbitrageStrategy:
                 require_known_wallets=self._require_known_wallets,
             )
             if not xfer_check.allowed:
-                if xfer_check.block_code is TransferBlockCode.WALLET_NOT_SYNCED:
-                    self._record_rejection("WALLET_NOT_SYNCED")
-                else:
-                    self._record_rejection("WALLET_SUSPENDED")
+                self._record_rejection(
+                    "WALLET_NOT_SYNCED"
+                    if xfer_check.block_code is TransferBlockCode.WALLET_NOT_SYNCED
+                    else "WALLET_SUSPENDED"
+                )
                 return None
 
         if self._rules_registry is not None:
@@ -537,57 +496,32 @@ class ArbitrageStrategy:
 
         fee_buy = self.get_taker_fee(buy_exchange)
         fee_sell = self.get_taker_fee(sell_exchange)
-        spread_net_pct = (
-            self.calculate_net_spread(
-                ask_a=eff_ask_vwap,
-                bid_b=eff_bid_vwap,
-                taker_fee_a=fee_buy,
-                taker_fee_b=fee_sell,
-            )
-            * HUNDRED
-        )
         route_min_spread_pct = self.get_effective_min_spread_pct(
             pair, buy_exchange, sell_exchange, exchange_balances
         )
-        _, _, expected_net_pnl = self.calculate_expected_net_pnl(
+        vwap_ok, spread_net_pct, expected_net_pnl = self._passes_spread_and_profit_gate(
             buy_price=eff_ask_vwap,
             sell_price=eff_bid_vwap,
             volume=target_vol,
-            buy_fee_rate=fee_buy,
-            sell_fee_rate=fee_sell,
-            slippage_buffer_bps=self._slippage_buffer_bps,
+            fee_buy=fee_buy,
+            fee_sell=fee_sell,
+            route_min_spread_pct=route_min_spread_pct,
         )
-        if spread_net_pct < route_min_spread_pct or expected_net_pnl <= self._min_profit_threshold_usdt:
+        if not vwap_ok:
             self._record_rejection("spread_below_hurdle")
             return None
 
         if worst_ask_px != eff_ask_vwap or worst_bid_px != eff_bid_vwap:
-            marginal_net_pct = (
-                self.calculate_net_spread(
-                    ask_a=worst_ask_px,
-                    bid_b=worst_bid_px,
-                    taker_fee_a=fee_buy,
-                    taker_fee_b=fee_sell,
-                )
-                * HUNDRED
-            )
-            marginal_vol = (
-                target_vol
-                if self._rules_registry is not None
-                else (self._trade_size_usdt / worst_ask_px)
-            )
-            _, _, marginal_expected_net_pnl = self.calculate_expected_net_pnl(
+            marginal_vol = target_vol if self._rules_registry is not None else (self._trade_size_usdt / worst_ask_px)
+            marginal_ok, _, _ = self._passes_spread_and_profit_gate(
                 buy_price=worst_ask_px,
                 sell_price=worst_bid_px,
                 volume=marginal_vol,
-                buy_fee_rate=fee_buy,
-                sell_fee_rate=fee_sell,
-                slippage_buffer_bps=self._slippage_buffer_bps,
+                fee_buy=fee_buy,
+                fee_sell=fee_sell,
+                route_min_spread_pct=route_min_spread_pct,
             )
-            if (
-                marginal_net_pct < route_min_spread_pct
-                or marginal_expected_net_pnl <= self._min_profit_threshold_usdt
-            ):
+            if not marginal_ok:
                 self._record_rejection("spread_below_hurdle")
                 return None
 
@@ -608,14 +542,8 @@ class ArbitrageStrategy:
         pair: str,
         *,
         now_ms: int,
-        exchange_balances: (
-            PortfolioBalancesSnapshot
-            | Mapping[ExchangeId, Mapping[str, Decimal]]
-            | Mapping[str, Mapping[str, Decimal]]
-            | None
-        ) = None,
+        exchange_balances: BalancesMap | None = None,
     ) -> TradeSignal | None:
-        """Pure evaluation of all directional exchange pairs for `pair`; returns best TradeSignal."""
         pair_quotes = market_state.get_pair_quotes(pair)
         if len(pair_quotes) < 2:
             return None

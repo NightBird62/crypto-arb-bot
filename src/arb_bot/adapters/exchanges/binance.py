@@ -1,9 +1,8 @@
-"""Binance Spot WebSocket adapter for the ExchangeFeed port."""
+"""Binance Spot WebSocket adapter for @depth20 L2 + optional @bookTicker BBO overlay."""
 
 import asyncio
-import json
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any
 
 from loguru import logger
 from websockets.asyncio.client import ClientConnection
@@ -13,11 +12,9 @@ from arb_bot.core.errors import ModelValidationError
 from arb_bot.core.models import OrderBookSnapshot, Quote
 from arb_bot.core.types import ZERO, ExchangeId
 
-SUPPORTED_STREAM_TYPES = frozenset({"bookTicker", "depth20"})
-
 
 class BinanceFeed(BaseWebSocketFeed):
-    """Async WebSocket feed for Binance Spot bookTicker or depth20 L2 streams."""
+    """Async WebSocket feed for Binance Spot depth20 L2 streams with optional bookTicker overlay."""
 
     BASE_WS_URL = "wss://stream.binance.com:9443/ws"
 
@@ -27,58 +24,41 @@ class BinanceFeed(BaseWebSocketFeed):
         ws_base_url: str = BASE_WS_URL,
         initial_backoff_s: int = 1,
         max_backoff_s: int = 60,
-        stream_type: Literal["bookTicker", "depth20"] = "bookTicker",
         depth_update_ms: int = 100,
         enable_realtime_bbo: bool = False,
-        quote_refresh_interval_ms: int = 0,
         max_ws_rtt_ms: int = 1500,
         rtt_probe_interval_s: int = 5,
         rtt_probe_timeout_s: int = 5,
         liveness_timeout_ms: int = 5000,
         clock_offset_provider: Callable[[ExchangeId], int | None] | None = None,
     ) -> None:
-        if stream_type not in SUPPORTED_STREAM_TYPES:
-            raise ValueError(
-                f"Unsupported Binance stream_type '{stream_type}'; "
-                f"expected one of {sorted(SUPPORTED_STREAM_TYPES)}."
-            )
         super().__init__(
             exchange=ExchangeId.BINANCE,
             pairs=pairs,
             initial_backoff_s=initial_backoff_s,
             max_backoff_s=max_backoff_s,
-            quote_refresh_interval_ms=quote_refresh_interval_ms,
             max_ws_rtt_ms=max_ws_rtt_ms,
             liveness_timeout_ms=liveness_timeout_ms,
             clock_offset_provider=clock_offset_provider,
         )
         self._ws_base_url = ws_base_url.rstrip("/")
-        self._stream_type = stream_type
         self._depth_update_ms = depth_update_ms
-        self._enable_realtime_bbo = bool(enable_realtime_bbo) and stream_type == "depth20"
+        self._enable_realtime_bbo = bool(enable_realtime_bbo)
         self._rtt_probe_interval_s = rtt_probe_interval_s
         self._rtt_probe_timeout_s = rtt_probe_timeout_s
         self._last_depth_update_id: dict[str, int] = {}
         self._last_bbo_update_id: dict[str, int] = {}
 
-        if stream_type == "depth20":
-            suffix = f"@depth20@{depth_update_ms}ms" if depth_update_ms > 0 else "@depth20"
-            self._streams = [f"{pair.replace('/', '').lower()}{suffix}" for pair in pairs]
-            if self._enable_realtime_bbo:
-                self._streams.extend(
-                    f"{pair.replace('/', '').lower()}@bookTicker" for pair in pairs
-                )
-        else:
-            self._streams = [f"{pair.replace('/', '').lower()}@bookTicker" for pair in pairs]
+        suffix = f"@depth20@{depth_update_ms}ms" if depth_update_ms > 0 else "@depth20"
+        self._streams = [f"{pair.replace('/', '').lower()}{suffix}" for pair in pairs]
+        if self._enable_realtime_bbo:
+            self._streams.extend(f"{pair.replace('/', '').lower()}@bookTicker" for pair in pairs)
 
     def _reset_exchange_state(self) -> None:
         self._last_depth_update_id.clear()
         self._last_bbo_update_id.clear()
 
     def build_ws_url(self) -> str:
-        """Build WebSocket URL for bookTicker or combined L2 depth20 streams."""
-        if self._stream_type != "depth20":
-            return f"{self._ws_base_url}/{self._streams[0]}"
         base = self._ws_base_url
         if base.endswith("/ws"):
             base = base[:-3]
@@ -88,12 +68,6 @@ class BinanceFeed(BaseWebSocketFeed):
 
     def _build_connect_url(self) -> str:
         return self.build_ws_url()
-
-    async def _on_connected(self, ws: ClientConnection) -> None:
-        if self._stream_type != "depth20" and len(self._streams) > 1:
-            subscribe_msg = {"method": "SUBSCRIBE", "params": self._streams[1:], "id": 1}
-            await ws.send(json.dumps(subscribe_msg))
-            logger.info("Subscribed to additional Binance streams: {}", self._streams[1:])
 
     def _create_keepalive_task(self, ws: ClientConnection) -> asyncio.Task[None] | None:
         if not hasattr(ws, "ping") or not callable(ws.ping):
@@ -107,60 +81,61 @@ class BinanceFeed(BaseWebSocketFeed):
             name="binance-ws-rtt-probe",
         )
 
-    def _accept_depth_update_id(self, symbol: str, payload: dict[str, Any]) -> tuple[bool, int | None]:
-        raw_seq = payload.get("lastUpdateId")
-        if raw_seq is None:
-            raw_seq = payload.get("u")
+    def _accept_seq_id(
+        self,
+        store: dict[str, int],
+        symbol: str,
+        raw_seq: object,
+        *,
+        label: str,
+    ) -> tuple[bool, int | None]:
         seq_id, is_malformed = self._parse_sequence_id(raw_seq)
         if is_malformed:
-            logger.warning(
-                "Malformed Binance depth update ID rejected | symbol={} | raw_id={}",
-                symbol,
-                raw_seq,
-            )
+            logger.warning("Malformed Binance {} update ID rejected | symbol={} | raw={}", label, symbol, raw_seq)
             return False, None
         if seq_id is None:
             return True, None
-        prev_id = self._last_depth_update_id.get(symbol)
+        prev_id = store.get(symbol)
         if prev_id is not None and seq_id <= prev_id:
             logger.debug(
-                "Ignoring stale/out-of-order Binance depth20 frame | symbol={} | id={} <= prev={}",
+                "Ignoring stale Binance {} frame | symbol={} | id={} <= prev={}",
+                label,
                 symbol,
                 seq_id,
                 prev_id,
             )
             return False, seq_id
-        self._last_depth_update_id[symbol] = seq_id
+        store[symbol] = seq_id
         return True, seq_id
 
-    def _accept_bbo_update_id(self, symbol: str, payload: dict[str, Any]) -> tuple[bool, int | None]:
-        seq_id, is_malformed = self._parse_sequence_id(payload.get("u"))
-        if is_malformed:
-            logger.warning(
-                "Malformed Binance bookTicker update ID rejected | symbol={} | raw_u={}",
-                symbol,
-                payload.get("u"),
-            )
-            return False, None
-        if seq_id is None:
-            return True, None
-        prev_id = self._last_bbo_update_id.get(symbol)
-        if prev_id is not None and seq_id <= prev_id:
-            logger.debug(
-                "Ignoring stale/out-of-order Binance bookTicker frame | symbol={} | u={} <= prev={}",
-                symbol,
-                seq_id,
-                prev_id,
-            )
-            return False, seq_id
-        self._last_bbo_update_id[symbol] = seq_id
-        return True, seq_id
-
-    def _parse_depth20(
+    def _overlay_bbo_on_book(
         self,
-        payload: dict[str, Any],
-        stream_name: str,
-    ) -> ParsedWsMessage:
+        symbol: str,
+        bids: tuple[tuple[Any, Any], ...],
+        asks: tuple[tuple[Any, Any], ...],
+        quote: Quote,
+        timestamp_ms: int,
+    ) -> OrderBookSnapshot | None:
+        overlaid_bids = (
+            (quote.bid_price, quote.bid_volume),
+            *(lvl for lvl in bids if lvl[0] < quote.bid_price),
+        )
+        overlaid_asks = (
+            (quote.ask_price, quote.ask_volume),
+            *(lvl for lvl in asks if lvl[0] > quote.ask_price),
+        )
+        try:
+            return OrderBookSnapshot(
+                exchange=ExchangeId.BINANCE,
+                symbol=symbol,
+                bids=overlaid_bids,
+                asks=overlaid_asks,
+                timestamp_ms=timestamp_ms,
+            )
+        except ModelValidationError:
+            return None
+
+    def _parse_depth20(self, payload: dict[str, Any], stream_name: str) -> ParsedWsMessage:
         raw_sym = payload.get("s") or (stream_name.split("@", 1)[0] if stream_name else None)
         if raw_sym:
             symbol = self.map_symbol(str(raw_sym))
@@ -169,7 +144,12 @@ class BinanceFeed(BaseWebSocketFeed):
         else:
             return ParsedWsMessage()
 
-        accepted, depth_seq_id = self._accept_depth_update_id(symbol, payload)
+        raw_seq = payload.get("lastUpdateId")
+        if raw_seq is None:
+            raw_seq = payload.get("u")
+        accepted, depth_seq_id = self._accept_seq_id(
+            self._last_depth_update_id, symbol, raw_seq, label="depth20"
+        )
         if not accepted:
             return ParsedWsMessage()
 
@@ -188,25 +168,12 @@ class BinanceFeed(BaseWebSocketFeed):
                 and bbo_quote.bid_volume > ZERO
                 and bbo_quote.ask_volume > ZERO
             ):
-                overlaid_bids = (
-                    (bbo_quote.bid_price, bbo_quote.bid_volume),
-                    *(lvl for lvl in bids if lvl[0] < bbo_quote.bid_price),
+                overlaid = self._overlay_bbo_on_book(
+                    symbol, bids, asks, bbo_quote, max(timestamp_ms, bbo_quote.timestamp_ms)
                 )
-                overlaid_asks = (
-                    (bbo_quote.ask_price, bbo_quote.ask_volume),
-                    *(lvl for lvl in asks if lvl[0] > bbo_quote.ask_price),
-                )
-                try:
-                    self._last_orderbooks[symbol] = OrderBookSnapshot(
-                        exchange=ExchangeId.BINANCE,
-                        symbol=symbol,
-                        bids=overlaid_bids,
-                        asks=overlaid_asks,
-                        timestamp_ms=max(timestamp_ms, bbo_quote.timestamp_ms),
-                    )
+                if overlaid is not None:
+                    self._last_orderbooks[symbol] = overlaid
                     return ParsedWsMessage(quote=bbo_quote, has_server_ts=has_server_ts)
-                except ModelValidationError:
-                    pass
             logger.debug(
                 "Ignoring delayed Binance depth20 frame older than BBO | symbol={} | depth_id={} < bbo_id={}",
                 symbol,
@@ -233,11 +200,7 @@ class BinanceFeed(BaseWebSocketFeed):
                 timestamp_ms=timestamp_ms,
             )
         except ModelValidationError as exc:
-            logger.warning(
-                "Crossed/locked Binance L2 orderbook rejected | symbol={} | err={}",
-                symbol,
-                exc,
-            )
+            logger.warning("Crossed/locked Binance L2 orderbook rejected | symbol={} | err={}", symbol, exc)
             self._last_orderbooks.pop(symbol, None)
             self._last_quotes.pop(symbol, None)
             return ParsedWsMessage()
@@ -250,7 +213,9 @@ class BinanceFeed(BaseWebSocketFeed):
             return ParsedWsMessage()
 
         symbol = self.map_symbol(str(payload["s"]))
-        accepted, bbo_seq_id = self._accept_bbo_update_id(symbol, payload)
+        accepted, bbo_seq_id = self._accept_seq_id(
+            self._last_bbo_update_id, symbol, payload.get("u"), label="bookTicker"
+        )
         if not accepted:
             return ParsedWsMessage()
 
@@ -273,41 +238,23 @@ class BinanceFeed(BaseWebSocketFeed):
                 timestamp_ms=timestamp_ms,
             )
         except ModelValidationError as exc:
-            logger.warning(
-                "Invalid/crossed Binance BBO rejected | symbol={} | err={}",
-                symbol,
-                exc,
-            )
+            logger.warning("Invalid/crossed Binance BBO rejected | symbol={} | err={}", symbol, exc)
             self._last_quotes.pop(symbol, None)
             return ParsedWsMessage()
 
         prev_depth_id = self._last_depth_update_id.get(symbol)
-        can_overlay_l2 = (
+        if (
             self._enable_realtime_bbo
             and symbol in self._last_orderbooks
             and quote.bid_volume > ZERO
             and quote.ask_volume > ZERO
             and (bbo_seq_id is None or prev_depth_id is None or bbo_seq_id >= prev_depth_id)
-        )
-        if can_overlay_l2:
-            cached_book = self._last_orderbooks[symbol]
-            overlaid_bids = (
-                (quote.bid_price, quote.bid_volume),
-                *(lvl for lvl in cached_book.bids if lvl[0] < quote.bid_price),
-            )
-            overlaid_asks = (
-                (quote.ask_price, quote.ask_volume),
-                *(lvl for lvl in cached_book.asks if lvl[0] > quote.ask_price),
-            )
-            try:
-                self._last_orderbooks[symbol] = OrderBookSnapshot(
-                    exchange=ExchangeId.BINANCE,
-                    symbol=symbol,
-                    bids=overlaid_bids,
-                    asks=overlaid_asks,
-                    timestamp_ms=timestamp_ms,
-                )
-            except ModelValidationError:
+        ):
+            cached = self._last_orderbooks[symbol]
+            overlaid = self._overlay_bbo_on_book(symbol, cached.bids, cached.asks, quote, timestamp_ms)
+            if overlaid is not None:
+                self._last_orderbooks[symbol] = overlaid
+            else:
                 self._last_orderbooks.pop(symbol, None)
 
         return ParsedWsMessage(quote=quote, has_server_ts=has_server_ts)

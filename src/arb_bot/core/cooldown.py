@@ -17,8 +17,6 @@ class _LastTradeRecord:
 
 
 class TradeCooldownTracker:
-    """Prevents duplicate-quote trade storms and failing-route DB/log flooding."""
-
     def __init__(
         self,
         *,
@@ -26,19 +24,22 @@ class TradeCooldownTracker:
         same_quote_cooldown_ms: int = 0,
         failure_cooldown_ms: int = 0,
     ) -> None:
-        if pair_cooldown_ms < 0 or same_quote_cooldown_ms < 0 or failure_cooldown_ms < 0:
-            raise ValueError("Cooldown intervals must be non-negative.")
-        self._pair_cooldown_ms = pair_cooldown_ms
-        self._same_quote_cooldown_ms = same_quote_cooldown_ms
-        self._failure_cooldown_ms = failure_cooldown_ms
+        self._pair_cooldown_ms = 0
+        self._same_quote_cooldown_ms = 0
+        self._failure_cooldown_ms = 0
+        self.update_intervals(
+            pair_cooldown_ms=pair_cooldown_ms,
+            same_quote_cooldown_ms=same_quote_cooldown_ms,
+            failure_cooldown_ms=failure_cooldown_ms,
+        )
         self._last_success_by_pair: dict[str, _LastTradeRecord] = {}
         self._last_failure_by_route: dict[tuple[str, ExchangeId, ExchangeId], int] = {}
 
     def is_in_cooldown(self, signal: TradeSignal, now_ms: int) -> bool:
-        """Return True if `signal` should be suppressed due to per-pair/quote/failure cooldown."""
         if self._failure_cooldown_ms > 0:
-            route_key = (signal.pair, signal.buy_exchange, signal.sell_exchange)
-            last_fail_ms = self._last_failure_by_route.get(route_key)
+            last_fail_ms = self._last_failure_by_route.get(
+                (signal.pair, signal.buy_exchange, signal.sell_exchange)
+            )
             if last_fail_ms is not None and (now_ms - last_fail_ms) < self._failure_cooldown_ms:
                 return True
 
@@ -53,10 +54,7 @@ class TradeCooldownTracker:
         same_route_and_standing_leg = (
             last_ok.buy_exchange == signal.buy_exchange
             and last_ok.sell_exchange == signal.sell_exchange
-            and (
-                last_ok.buy_price == signal.buy_price
-                or last_ok.sell_price == signal.sell_price
-            )
+            and (last_ok.buy_price == signal.buy_price or last_ok.sell_price == signal.sell_price)
         )
         return bool(
             self._same_quote_cooldown_ms > 0
@@ -65,7 +63,6 @@ class TradeCooldownTracker:
         )
 
     def record_success(self, signal: TradeSignal, timestamp_ms: int) -> None:
-        """Record a successful trade for pair/same-quote cooldown tracking."""
         self._last_success_by_pair[signal.pair] = _LastTradeRecord(
             buy_exchange=signal.buy_exchange,
             sell_exchange=signal.sell_exchange,
@@ -79,13 +76,11 @@ class TradeCooldownTracker:
         )
 
     def record_failure(self, signal: TradeSignal, timestamp_ms: int) -> None:
-        """Record a failed execution attempt for route failure cooldown tracking."""
         self._last_failure_by_route[(signal.pair, signal.buy_exchange, signal.sell_exchange)] = (
             timestamp_ms
         )
 
     def reset(self) -> None:
-        """Clear all recorded cooldown state."""
         self._last_success_by_pair.clear()
         self._last_failure_by_route.clear()
 
@@ -96,16 +91,16 @@ class TradeCooldownTracker:
         same_quote_cooldown_ms: int | None = None,
         failure_cooldown_ms: int | None = None,
     ) -> None:
-        """Dynamically update cooldown intervals during live configuration reload."""
+        for name, val in (
+            ("pair_cooldown_ms", pair_cooldown_ms),
+            ("same_quote_cooldown_ms", same_quote_cooldown_ms),
+            ("failure_cooldown_ms", failure_cooldown_ms),
+        ):
+            if val is not None and val < 0:
+                raise ValueError(f"{name} must be non-negative.")
         if pair_cooldown_ms is not None:
-            if pair_cooldown_ms < 0:
-                raise ValueError("pair_cooldown_ms must be non-negative.")
             self._pair_cooldown_ms = pair_cooldown_ms
         if same_quote_cooldown_ms is not None:
-            if same_quote_cooldown_ms < 0:
-                raise ValueError("same_quote_cooldown_ms must be non-negative.")
             self._same_quote_cooldown_ms = same_quote_cooldown_ms
         if failure_cooldown_ms is not None:
-            if failure_cooldown_ms < 0:
-                raise ValueError("failure_cooldown_ms must be non-negative.")
             self._failure_cooldown_ms = failure_cooldown_ms

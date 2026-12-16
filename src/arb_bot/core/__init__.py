@@ -43,7 +43,6 @@ from arb_bot.core.portfolio import (
     PortfolioLedger,
     PortfolioValuation,
     SettledRebalanceFee,
-    VirtualPortfolio,
 )
 from arb_bot.core.risk import RiskManager
 from arb_bot.core.strategy import ArbitrageStrategy
@@ -51,7 +50,6 @@ from arb_bot.core.types import (
     ExchangeId,
     ExecutionStatus,
     FeeMode,
-    LatencyLeg,
     LatencyMode,
     OrderType,
     RebalanceEventKind,
@@ -77,7 +75,6 @@ __all__ = [
     "ExecutionStatus",
     "FeeMode",
     "FillSimulation",
-    "LatencyLeg",
     "LatencyMode",
     "LatencyWarmupError",
     "MarketSnapshot",
@@ -106,5 +103,4 @@ __all__ = [
     "TradeRepository",
     "TradeSignal",
     "TransferBlockCode",
-    "VirtualPortfolio",
 ]

@@ -3,6 +3,7 @@
 import asyncio
 import signal
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from types import FrameType
 
 from loguru import logger
@@ -13,26 +14,14 @@ from arb_bot.adapters.execution.rest_simulator import (
     SimulatedRestOrderClient,
 )
 from arb_bot.core.config import AppConfig
-from arb_bot.core.exchange_rules import (
-    ExchangeRulesRegistry,
-    parse_wallet_overrides_mapping,
-)
+from arb_bot.core.exchange_rules import ExchangeRulesRegistry, parse_wallet_overrides_mapping
 from arb_bot.core.interfaces import OrderBookFillModel
-from arb_bot.core.latency import (
-    ExchangeLatencyProfile,
-    HybridLatencyModel,
-    LatencyModel,
-)
-from arb_bot.core.market_impact import (
-    DepthAwareSlippageFillModel,
-    InstantTopOfBookFillModel,
-    RealOrderBookFillModel,
-)
+from arb_bot.core.latency import ExchangeLatencyProfile, HybridLatencyModel, LatencyModel
+from arb_bot.core.market_impact import InstantTopOfBookFillModel, RealOrderBookFillModel
 from arb_bot.core.types import ExchangeId
 
 
 def _build_latency_profiles(config: AppConfig) -> dict[ExchangeId, ExchangeLatencyProfile]:
-    """Build per-exchange synthetic latency profiles from configuration."""
     return {
         ex_id: ExchangeLatencyProfile(
             base_network_rtt_ms=prof.base_network_rtt_ms,
@@ -48,14 +37,12 @@ def _build_latency_profiles(config: AppConfig) -> dict[ExchangeId, ExchangeLaten
 def _build_simulation_components(
     config: AppConfig,
 ) -> tuple[LatencyModel | None, OrderBookFillModel, bool]:
-    """Construct latency and order-book fill models for simulation or idealized mode."""
     sim = config.simulation
     if not sim.enabled:
         return None, InstantTopOfBookFillModel(), False
 
-    profiles = _build_latency_profiles(config)
     latency_model = HybridLatencyModel(
-        profiles=profiles,
+        profiles=_build_latency_profiles(config),
         telemetry_ttl_ms=sim.telemetry_ttl_ms,
         seed=sim.seed,
         latency_mode=sim.latency_mode,
@@ -63,24 +50,15 @@ def _build_simulation_components(
         rtt_window_size=sim.rtt_window_size,
         load_processing_scale_ms=sim.load_processing_scale_ms,
     )
-    fill_model: OrderBookFillModel = (
-        RealOrderBookFillModel(
-            top_of_book_liquidity_ratio=sim.top_of_book_liquidity_ratio,
-            min_top_of_book_liquidity_ratio=sim.min_top_of_book_liquidity_ratio,
-            queue_haircut_rate_scale=sim.queue_haircut_rate_scale,
-        )
-        if sim.use_l2_orderbook
-        else DepthAwareSlippageFillModel(
-            level_step_bps=sim.book_level_step_bps,
-            partial_fill_only=sim.partial_fill_only,
-            max_depth_multiplier=sim.max_depth_multiplier,
-        )
+    fill_model: OrderBookFillModel = RealOrderBookFillModel(
+        top_of_book_liquidity_ratio=sim.top_of_book_liquidity_ratio,
+        min_top_of_book_liquidity_ratio=sim.min_top_of_book_liquidity_ratio,
+        queue_haircut_rate_scale=sim.queue_haircut_rate_scale,
     )
     return latency_model, fill_model, True
 
 
 def build_populated_rules_registry(config: AppConfig) -> ExchangeRulesRegistry:
-    """Instantiate an ExchangeRulesRegistry populated with configured wallet and fee overrides."""
     sim = config.simulation
     _, _, effective_block_suspended = config.resolve_transfer_flags()
     registry = ExchangeRulesRegistry(
@@ -94,7 +72,6 @@ def build_populated_rules_registry(config: AppConfig) -> ExchangeRulesRegistry:
 
 
 def _build_rules_registry(config: AppConfig) -> ExchangeRulesRegistry | None:
-    """Build ExchangeRulesRegistry when `enforce_exchange_rules` is enabled."""
     if not config.simulation.enforce_exchange_rules:
         return None
     return build_populated_rules_registry(config)
@@ -106,11 +83,7 @@ def register_shutdown_signals(
     *,
     signals: Sequence[signal.Signals] = (signal.SIGINT, signal.SIGTERM),
 ) -> None:
-    """Register async event-loop signal handlers with cross-platform `signal.signal` fallback."""
-
-    def _make_sync_handler(
-        bound_sig: signal.Signals,
-    ) -> Callable[[int, FrameType | None], None]:
+    def _make_sync_handler(bound_sig: signal.Signals) -> Callable[[int, FrameType | None], None]:
         def _handler(_signum: int, _frame: FrameType | None) -> None:
             loop.call_soon_threadsafe(on_shutdown, bound_sig)
 
@@ -126,25 +99,28 @@ def register_shutdown_signals(
                 logger.warning("Signal handler registration not supported for {}", sig.name)
 
 
-def _build_rest_simulator(
-    config: AppConfig,
-    rules_registry: ExchangeRulesRegistry | None,
-) -> tuple[SimulatedRestOrderClient | None, RestRateLimiter | None]:
-    """Build simulated REST rate limiter and order acknowledgement client."""
-    sim = config.simulation
-    if not sim.enabled or not sim.rest_simulation_enabled:
-        return None, None
-
+def _build_rest_limits(config: AppConfig) -> dict[ExchangeId, ExchangeRestLimitConfig]:
     limits: dict[ExchangeId, ExchangeRestLimitConfig] = {
         ExchangeId.BINANCE: ExchangeRestLimitConfig(max_orders=50, window_ms=10_000),
         ExchangeId.BYBIT: ExchangeRestLimitConfig(max_orders=100, window_ms=5_000),
     }
-    for ex_id, prof in sim.exchanges.items():
+    for ex_id, prof in config.simulation.exchanges.items():
         limits[ex_id] = ExchangeRestLimitConfig(
             max_orders=prof.rest_max_orders,
             window_ms=prof.rest_window_ms,
         )
-    rate_limiter = RestRateLimiter(limits=limits)
+    return limits
+
+
+def _build_rest_simulator(
+    config: AppConfig,
+    rules_registry: ExchangeRulesRegistry | None,
+) -> tuple[SimulatedRestOrderClient | None, RestRateLimiter | None]:
+    sim = config.simulation
+    if not sim.enabled or not sim.rest_simulation_enabled:
+        return None, None
+
+    rate_limiter = RestRateLimiter(limits=_build_rest_limits(config))
     rest_client = SimulatedRestOrderClient(
         rules_registry=rules_registry,
         rate_limiter=rate_limiter,
@@ -155,3 +131,18 @@ def _build_rest_simulator(
         seed=sim.seed,
     )
     return rest_client, rate_limiter
+
+
+def _write_heartbeat_sync(path_str: str, ts_ms: int) -> None:
+    target = Path(path_str)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(f"{ts_ms}\n", encoding="utf-8")
+
+
+async def touch_healthcheck_file(path_str: str | None, ts_ms: int) -> None:
+    if not path_str:
+        return
+    try:
+        await asyncio.to_thread(_write_heartbeat_sync, path_str, ts_ms)
+    except OSError as exc:
+        logger.debug("Healthcheck heartbeat write skipped for {}: {}", path_str, exc)

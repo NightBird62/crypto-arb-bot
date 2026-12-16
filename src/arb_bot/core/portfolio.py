@@ -1,7 +1,4 @@
-"""Pure domain portfolio ledger, virtual wallets, rebalancing, and Mark-to-Market valuation.
-
-Pure stdlib + Decimal: zero I/O, zero logging, zero wall-clock time calls.
-"""
+"""Pure domain portfolio ledger, virtual wallets, rebalancing, and Mark-to-Market valuation."""
 
 import heapq
 from collections.abc import Mapping, Sequence
@@ -29,8 +26,6 @@ from arb_bot.core.types import (
 
 @dataclass(frozen=True, slots=True)
 class PendingTransfer:
-    """Simulated in-transit inter-exchange rebalance transfer (no sleep)."""
-
     asset: str
     from_exchange: ExchangeId
     to_exchange: ExchangeId
@@ -44,8 +39,6 @@ class PendingTransfer:
 
 @dataclass(frozen=True, slots=True)
 class SettledRebalanceFee:
-    """Realized rebalance transfer fee converted to USDT for profit accounting."""
-
     asset: str
     from_exchange: ExchangeId
     to_exchange: ExchangeId
@@ -56,8 +49,6 @@ class SettledRebalanceFee:
 
 @dataclass(frozen=True, slots=True)
 class PortfolioValuation:
-    """Exact Decimal Mark-to-Market valuation across all exchange wallets."""
-
     timestamp_ms: int
     total_equity_usdt: Decimal
     initial_equity_usdt: Decimal
@@ -67,22 +58,17 @@ class PortfolioValuation:
 
 @dataclass(frozen=True, slots=True)
 class PortfolioBalancesSnapshot:
-    """Immutable snapshot of virtual exchange wallets and baseline inventory for safe reads."""
-
     balances: Mapping[ExchangeId, Mapping[str, Decimal]]
     pending_transfers: tuple[PendingTransfer, ...]
     initial_asset_quantities: Mapping[str, Decimal]
     initial_asset_entry_prices: Mapping[str, Decimal]
 
     def get_balance(self, exchange: ExchangeId | str, asset: str) -> Decimal:
-        """Return balance for `(exchange, asset)` in this snapshot."""
         return self.balances.get(ExchangeId.parse(exchange), {}).get(asset.upper(), ZERO)
 
 
 @dataclass(frozen=True, slots=True)
 class DeferredUnwindContext:
-    """State of an executed asymmetric primary fill awaiting a delayed one-leg market unwind."""
-
     signal_id: str
     signal: TradeSignal
     base_asset: str
@@ -102,8 +88,6 @@ class DeferredUnwindContext:
 
 @dataclass(frozen=True, slots=True)
 class RebalanceEvent:
-    """Informational rebalance lifecycle record returned by PortfolioLedger."""
-
     kind: RebalanceEventKind
     asset: str
     from_exchange: ExchangeId
@@ -117,8 +101,6 @@ class RebalanceEvent:
 
 @dataclass(frozen=True, slots=True)
 class BalanceReservationResult:
-    """Outcome of checking balance sufficiency and optional auto-rebalancing."""
-
     ok: bool
     error_code: ExecutionErrorCode | None = None
     reason: str | None = None
@@ -146,14 +128,18 @@ class PortfolioLedger:
         rules_registry: ExchangeRulesRegistry | None = None,
         require_known_wallets: bool = False,
     ) -> None:
-        if rebalance_delay_ms < 0:
-            raise ValueError("rebalance_delay_ms must be non-negative.")
-
-        self._auto_rebalance = bool(auto_rebalance)
-        self._rebalance_delay_ms = rebalance_delay_ms
-        self._rebalance_fee_pct = to_strict_decimal(rebalance_fee_pct, "rebalance_fee_pct")
-        if self._rebalance_fee_pct < ZERO or self._rebalance_fee_pct >= ONE:
-            raise ValueError("rebalance_fee_pct must be in [0, 1).")
+        self._auto_rebalance = False
+        self._rebalance_delay_ms = 0
+        self._rebalance_fee_pct = ZERO
+        self._rules_registry: ExchangeRulesRegistry | None = None
+        self._require_known_wallets = False
+        self.update_parameters(
+            auto_rebalance=auto_rebalance,
+            rebalance_delay_ms=rebalance_delay_ms,
+            rebalance_fee_pct=rebalance_fee_pct,
+            require_known_wallets=require_known_wallets,
+            rules_registry=rules_registry,
+        )
 
         self._initial_crypto_value_usdt = (
             to_strict_decimal(initial_crypto_value_usdt, "initial_crypto_value_usdt")
@@ -163,19 +149,13 @@ class PortfolioLedger:
         if self._initial_crypto_value_usdt is not None and self._initial_crypto_value_usdt < ZERO:
             raise ValueError("initial_crypto_value_usdt must be non-negative.")
 
-        self._initial_usdt_balance = to_strict_decimal(
-            initial_usdt_balance,
-            "initial_usdt_balance",
-        )
+        self._initial_usdt_balance = to_strict_decimal(initial_usdt_balance, "initial_usdt_balance")
         self._initial_crypto_balance = to_strict_decimal(
-            initial_crypto_balance,
-            "initial_crypto_balance",
+            initial_crypto_balance, "initial_crypto_balance"
         )
         if self._initial_usdt_balance < ZERO or self._initial_crypto_balance < ZERO:
             raise ValueError("Initial virtual balances must be non-negative.")
 
-        self._rules_registry = rules_registry
-        self._require_known_wallets = bool(require_known_wallets)
         self._transfer_seq = 0
         self._pending_transfers: list[tuple[int, int, PendingTransfer]] = []
         self._settled_rebalance_fees: list[SettledRebalanceFee] = []
@@ -196,14 +176,9 @@ class PortfolioLedger:
             for ex, assets in initial_balances.items():
                 ex_wallet = self._balances.setdefault(ExchangeId.parse(ex), {})
                 for asset, amount in assets.items():
-                    parsed_amount = to_strict_decimal(
-                        amount,
-                        f"initial_balances[{ex}][{asset}]",
-                    )
+                    parsed_amount = to_strict_decimal(amount, f"initial_balances[{ex}][{asset}]")
                     if parsed_amount < ZERO:
-                        raise ValueError(
-                            f"Initial balance for {ex}:{asset} must be non-negative."
-                        )
+                        raise ValueError(f"Initial balance for {ex}:{asset} must be non-negative.")
                     ex_wallet[asset.upper()] = parsed_amount
 
         self._initial_balances_snapshot: dict[ExchangeId, dict[str, Decimal]] = {
@@ -221,10 +196,7 @@ class PortfolioLedger:
         self._initial_asset_quantities = totals
 
     def reset(self) -> None:
-        """Restore virtual exchange wallets to their initial configured balances."""
-        self._balances = {
-            ex: dict(wallet) for ex, wallet in self._initial_balances_snapshot.items()
-        }
+        self._balances = {ex: dict(wallet) for ex, wallet in self._initial_balances_snapshot.items()}
         self._pending_transfers.clear()
         self._transfer_seq = 0
         self._settled_rebalance_fees.clear()
@@ -241,7 +213,6 @@ class PortfolioLedger:
         require_known_wallets: bool | None = None,
         rules_registry: ExchangeRulesRegistry | None = None,
     ) -> None:
-        """Dynamically update rebalancing parameters during configuration reload."""
         if auto_rebalance is not None:
             self._auto_rebalance = bool(auto_rebalance)
         if rebalance_delay_ms is not None:
@@ -260,28 +231,22 @@ class PortfolioLedger:
 
     @property
     def initial_crypto_value_usdt(self) -> Decimal | None:
-        """Configured USDT-equivalent target per pair for lazy base-asset seeding."""
         return self._initial_crypto_value_usdt
 
     @property
     def pending_transfers_count(self) -> int:
-        """Number of simulated inter-exchange transfers currently in transit."""
         return len(self._pending_transfers)
 
     def has_asset(self, exchange: ExchangeId | str, asset: str) -> bool:
-        """Return True if `asset` has been initialized in `exchange`'s wallet."""
         return asset.upper() in self._balances.get(ExchangeId.parse(exchange), {})
 
     def get_balance(self, exchange: ExchangeId | str, asset: str) -> Decimal:
-        """Return current virtual balance for `(exchange, asset)`."""
         return self._balances.get(ExchangeId.parse(exchange), {}).get(asset.upper(), ZERO)
 
     def get_balances(self) -> dict[ExchangeId, dict[str, Decimal]]:
-        """Return a deep copy of all virtual exchange wallets."""
         return {ex: dict(wallet) for ex, wallet in self._balances.items()}
 
     def snapshot(self) -> PortfolioBalancesSnapshot:
-        """Capture an immutable PortfolioBalancesSnapshot for concurrent-safe valuation/reading."""
         return PortfolioBalancesSnapshot(
             balances=MappingProxyType(
                 {ex: MappingProxyType(dict(wallet)) for ex, wallet in self._balances.items()}
@@ -292,7 +257,6 @@ class PortfolioLedger:
         )
 
     def total_asset_balance(self, asset: str) -> Decimal:
-        """Return aggregate virtual balance of `asset` across all exchange wallets."""
         asset_key = asset.upper()
         return sum((wallet.get(asset_key, ZERO) for wallet in self._balances.values()), ZERO)
 
@@ -302,7 +266,6 @@ class PortfolioLedger:
         *,
         to_exchange: ExchangeId | None = None,
     ) -> Decimal:
-        """Return aggregate net receive_amount of `asset` currently in transit."""
         asset_key = asset.upper()
         return sum(
             (
@@ -315,12 +278,10 @@ class PortfolioLedger:
         )
 
     def set_reference_price(self, base_asset: str, price_usdt: Decimal) -> None:
-        """Record latest reference price in USDT for `base_asset`."""
         if price_usdt > ZERO:
             self._asset_reference_prices[base_asset.upper()] = price_usdt
 
     def pop_settled_rebalance_fees(self) -> list[SettledRebalanceFee]:
-        """Drain and return newly settled rebalance fees in USDT for accounting."""
         if not self._settled_rebalance_fees:
             return []
         drained = list(self._settled_rebalance_fees)
@@ -342,10 +303,7 @@ class PortfolioLedger:
         fee_usdt = (
             fee_amount
             if asset == "USDT"
-            else (fee_amount * reference_price_usdt).quantize(
-                VOLUME_QUANTIZE,
-                rounding=ROUND_DOWN,
-            )
+            else (fee_amount * reference_price_usdt).quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN)
         )
         self._settled_rebalance_fees.append(
             SettledRebalanceFee(
@@ -359,7 +317,6 @@ class PortfolioLedger:
         )
 
     def process_pending_transfers(self, now_ms: int) -> list[PendingTransfer]:
-        """Credit any simulated inter-exchange transfers whose arrival time has elapsed."""
         settled: list[PendingTransfer] = []
         while self._pending_transfers and self._pending_transfers[0][0] <= now_ms:
             _, _, xfer = heapq.heappop(self._pending_transfers)
@@ -384,7 +341,6 @@ class PortfolioLedger:
         *,
         reference_price: Decimal | None = None,
     ) -> dict[str, Decimal]:
-        """Ensure wallet and previously unseen assets are initialized with defaults."""
         ex_id = ExchangeId.parse(exchange)
         base_key = base_asset.upper()
         quote_key = quote_asset.upper()
@@ -395,17 +351,21 @@ class PortfolioLedger:
             and reference_price > ZERO
         ):
             default_base = (self._initial_crypto_value_usdt / reference_price).quantize(
-                VOLUME_QUANTIZE,
-                rounding=ROUND_DOWN,
+                VOLUME_QUANTIZE, rounding=ROUND_DOWN
+            )
+            can_backfill_zero = (
+                base_key not in self._initial_asset_entry_prices
+                and self._initial_asset_quantities.get(base_key, ZERO) == ZERO
             )
             for ex_wallet in self._balances.values():
                 if quote_key not in ex_wallet:
                     ex_wallet[quote_key] = self._initial_usdt_balance
                     self._initial_asset_quantities[quote_key] = (
-                        self._initial_asset_quantities.get(quote_key, ZERO)
-                        + self._initial_usdt_balance
+                        self._initial_asset_quantities.get(quote_key, ZERO) + self._initial_usdt_balance
                     )
-                if base_key not in ex_wallet:
+                if base_key not in ex_wallet or (
+                    can_backfill_zero and ex_wallet.get(base_key, ZERO) == ZERO
+                ):
                     ex_wallet[base_key] = default_base
                     self._initial_asset_quantities[base_key] = (
                         self._initial_asset_quantities.get(base_key, ZERO) + default_base
@@ -416,8 +376,7 @@ class PortfolioLedger:
         if quote_key not in wallet:
             wallet[quote_key] = self._initial_usdt_balance
             self._initial_asset_quantities[quote_key] = (
-                self._initial_asset_quantities.get(quote_key, ZERO)
-                + self._initial_usdt_balance
+                self._initial_asset_quantities.get(quote_key, ZERO) + self._initial_usdt_balance
             )
         if base_key not in wallet:
             wallet[base_key] = default_base
@@ -442,7 +401,6 @@ class PortfolioLedger:
         asset_key: str,
         requested_amount: Decimal,
     ) -> tuple[list[ExchangeId], dict[ExchangeId, TransferCheckResult], str | None]:
-        """Return candidate donor exchanges sorted by balance and optional per-donor transfer checks."""
         donors = sorted(
             (ex for ex in self._balances if ex != target_exchange),
             key=lambda ex: self._balances[ex].get(asset_key, ZERO),
@@ -482,12 +440,10 @@ class PortfolioLedger:
         send_amount: Decimal,
         check: TransferCheckResult | None,
     ) -> tuple[Decimal, int, str | None]:
-        """Return `(fee_amount, delay_ms, network)` for a single donor transfer."""
-        flat_fee: Decimal | None
         if check is not None and check.network is not None:
             delay_ms = check.estimated_delay_ms
-            network = check.network
-            flat_fee = check.withdraw_fee_asset
+            network: str | None = check.network
+            flat_fee: Decimal | None = check.withdraw_fee_asset if check.is_flat_fee else None
         else:
             delay_ms = self._rebalance_delay_ms
             network = None
@@ -498,16 +454,18 @@ class PortfolioLedger:
             )
 
         if flat_fee is not None and flat_fee > ZERO:
-            fee_amount = min(
-                send_amount,
-                flat_fee.quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN),
-            )
-        elif flat_fee is not None and flat_fee == ZERO and check is not None and check.network is not None:
+            fee_amount = min(send_amount, flat_fee.quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN))
+        elif (
+            flat_fee is not None
+            and flat_fee == ZERO
+            and check is not None
+            and check.network is not None
+            and check.is_flat_fee
+        ):
             fee_amount = ZERO
         elif self._rebalance_fee_pct > ZERO:
             fee_amount = (send_amount * self._rebalance_fee_pct).quantize(
-                VOLUME_QUANTIZE,
-                rounding=ROUND_DOWN,
+                VOLUME_QUANTIZE, rounding=ROUND_DOWN
             )
         else:
             fee_amount = ZERO
@@ -527,7 +485,6 @@ class PortfolioLedger:
         list[tuple[ExchangeId, Decimal, Decimal, Decimal, int, str | None]],
         Decimal,
     ]:
-        """Allocate sends across donors, compute per-donor fees, and top up multi-donor flat fees."""
         net_factor = ONE - self._rebalance_fee_pct
         min_send = (
             (deficit / net_factor).quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN) + VOLUME_QUANTIZE
@@ -544,35 +501,47 @@ class PortfolioLedger:
         allocated_by_donor: dict[ExchangeId, Decimal] = {}
         remaining_desired = max(min_send, target_level - current)
 
-        # Pass 1: draw surplus above equal-balance target_level
+        # Pass 1: draw surplus above target_level; Pass 2: draw remaining needed amount
         for donor in donors:
             if remaining_desired <= ZERO:
                 break
             surplus = donor_virtual[donor] - target_level
-            if surplus <= ZERO:
-                continue
-            transfer = min(surplus, remaining_desired)
-            donor_virtual[donor] -= transfer
-            allocated_by_donor[donor] = allocated_by_donor.get(donor, ZERO) + transfer
-            remaining_desired -= transfer
+            if surplus > ZERO:
+                transfer = min(surplus, remaining_desired)
+                donor_virtual[donor] -= transfer
+                allocated_by_donor[donor] = allocated_by_donor.get(donor, ZERO) + transfer
+                remaining_desired -= transfer
 
-        # Pass 2: draw remaining needed amount from any donor balance if surplus fell short
-        moved_so_far = sum(allocated_by_donor.values(), ZERO)
-        still_needed = min_send - moved_so_far
+        still_needed = min_send - sum(allocated_by_donor.values(), ZERO)
         for donor in donors:
             if still_needed <= ZERO:
                 break
             avail = donor_virtual[donor]
-            if avail <= ZERO:
-                continue
-            transfer = min(avail, still_needed)
-            donor_virtual[donor] -= transfer
-            allocated_by_donor[donor] = allocated_by_donor.get(donor, ZERO) + transfer
-            still_needed -= transfer
+            if avail > ZERO:
+                transfer = min(avail, still_needed)
+                donor_virtual[donor] -= transfer
+                allocated_by_donor[donor] = allocated_by_donor.get(donor, ZERO) + transfer
+                still_needed -= transfer
+
+        def _enforce_min_withdraw() -> None:
+            for donor in donors:
+                send_amount = allocated_by_donor.get(donor, ZERO)
+                if send_amount <= ZERO:
+                    continue
+                check = donor_checks.get(donor)
+                min_w = check.min_withdraw if check is not None else ZERO
+                if min_w <= ZERO or send_amount >= min_w:
+                    continue
+                needed_extra = min_w - send_amount
+                if donor_virtual[donor] >= needed_extra:
+                    donor_virtual[donor] -= needed_extra
+                    allocated_by_donor[donor] = min_w
+                else:
+                    donor_virtual[donor] += send_amount
+                    allocated_by_donor.pop(donor, None)
 
         def _build_plan() -> tuple[
-            list[tuple[ExchangeId, Decimal, Decimal, Decimal, int, str | None]],
-            Decimal,
+            list[tuple[ExchangeId, Decimal, Decimal, Decimal, int, str | None]], Decimal
         ]:
             planned: list[tuple[ExchangeId, Decimal, Decimal, Decimal, int, str | None]] = []
             receive_sum = ZERO
@@ -591,22 +560,56 @@ class PortfolioLedger:
                 receive_sum += receive_amount
             return planned, receive_sum
 
+        _enforce_min_withdraw()
         planned_transfers, total_receive = _build_plan()
 
-        # Pass 3: top up any shortfall caused by multi-donor flat fees
-        if total_receive < deficit:
+        # Pass 3: top up any shortfall from multi-donor flat or percentage withdrawal fees
+        for _ in range(len(donors) + 2):
+            if total_receive >= deficit:
+                break
             shortfall = deficit - total_receive
+            progressed = False
             for donor in donors:
                 if shortfall <= ZERO:
                     break
                 avail = donor_virtual[donor]
                 if avail <= ZERO:
                     continue
-                extra = min(avail, shortfall)
+                check = donor_checks.get(donor)
+                existing_send = allocated_by_donor.get(donor, ZERO)
+                uses_pct_fee = (
+                    (check is None or check.network is None or not check.is_flat_fee)
+                    and self._rebalance_fee_pct > ZERO
+                )
+                desired_extra = shortfall
+                if uses_pct_fee and net_factor > ZERO:
+                    desired_extra = (
+                        (shortfall / net_factor).quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN)
+                        + VOLUME_QUANTIZE
+                    )
+                elif (
+                    existing_send <= ZERO
+                    and check is not None
+                    and check.network is not None
+                    and check.is_flat_fee
+                    and check.withdraw_fee_asset > ZERO
+                ):
+                    desired_extra = shortfall + check.withdraw_fee_asset
+                if check is not None and check.min_withdraw > ZERO and existing_send <= ZERO:
+                    if avail < check.min_withdraw:
+                        continue
+                    desired_extra = max(desired_extra, check.min_withdraw)
+                extra = min(avail, desired_extra)
+                if extra <= ZERO:
+                    continue
                 donor_virtual[donor] -= extra
-                allocated_by_donor[donor] = allocated_by_donor.get(donor, ZERO) + extra
+                allocated_by_donor[donor] = existing_send + extra
                 shortfall -= extra
+                progressed = True
+            _enforce_min_withdraw()
             planned_transfers, total_receive = _build_plan()
+            if not progressed:
+                break
 
         return donor_virtual, planned_transfers, total_receive
 
@@ -620,7 +623,6 @@ class PortfolioLedger:
         planned_transfers: Sequence[tuple[ExchangeId, Decimal, Decimal, Decimal, int, str | None]],
         now_ms: int,
     ) -> tuple[bool, list[RebalanceEvent], int]:
-        """Debit donors, settle immediate or schedule delayed transfers, and emit RebalanceEvents."""
         for donor, new_bal in donor_virtual.items():
             self._balances[donor][asset_key] = new_bal
 
@@ -699,7 +701,6 @@ class PortfolioLedger:
         required_amount: Decimal,
         now_ms: int,
     ) -> tuple[ExecutionErrorCode | None, str | None, list[RebalanceEvent]]:
-        """Rebalance `asset` into `target_exchange` immediately or via delayed transit."""
         asset_key = asset.upper()
         target_wallet = self._balances[target_exchange]
         current = target_wallet.get(asset_key, ZERO)
@@ -717,8 +718,7 @@ class PortfolioLedger:
 
         num_exchanges = max(len(self._balances), 1)
         target_level = (self.total_asset_balance(asset_key) / Decimal(num_exchanges)).quantize(
-            VOLUME_QUANTIZE,
-            rounding=ROUND_DOWN,
+            VOLUME_QUANTIZE, rounding=ROUND_DOWN
         )
         donors, donor_checks, last_block_reason = self._select_rebalance_donors(
             target_exchange=target_exchange,
@@ -777,39 +777,27 @@ class PortfolioLedger:
         required_base_on_sell: Decimal,
         now_ms: int,
     ) -> BalanceReservationResult:
-        """Verify buy-side quote and sell-side base sufficiency, triggering auto-rebalance if enabled."""
         buy_wallet = self._balances[buy_exchange]
         sell_wallet = self._balances[sell_exchange]
 
-        can_cover_quote = buy_wallet.get(quote_asset, ZERO) >= required_quote_on_buy or (
-            self._auto_rebalance
-            and (self.total_asset_balance(quote_asset) + self.in_transit_asset_balance(quote_asset))
-            >= required_quote_on_buy
-        )
-        if not can_cover_quote:
-            return BalanceReservationResult(
-                ok=False,
-                error_code=ExecutionErrorCode.INSUFFICIENT_BALANCE,
-                reason=(
-                    f"Insufficient {quote_asset} balance on {buy_exchange}: "
-                    f"have {buy_wallet.get(quote_asset, ZERO)}, need {required_quote_on_buy}"
-                ),
+        for wallet, exchange, asset, required, label in (
+            (buy_wallet, buy_exchange, quote_asset, required_quote_on_buy, "balance"),
+            (sell_wallet, sell_exchange, base_asset, required_base_on_sell, "reserve"),
+        ):
+            can_cover = wallet.get(asset, ZERO) >= required or (
+                self._auto_rebalance
+                and (self.total_asset_balance(asset) + self.in_transit_asset_balance(asset))
+                >= required
             )
-
-        can_cover_base = sell_wallet.get(base_asset, ZERO) >= required_base_on_sell or (
-            self._auto_rebalance
-            and (self.total_asset_balance(base_asset) + self.in_transit_asset_balance(base_asset))
-            >= required_base_on_sell
-        )
-        if not can_cover_base:
-            return BalanceReservationResult(
-                ok=False,
-                error_code=ExecutionErrorCode.INSUFFICIENT_BALANCE,
-                reason=(
-                    f"Insufficient {base_asset} reserve on {sell_exchange}: "
-                    f"have {sell_wallet.get(base_asset, ZERO)}, need {required_base_on_sell}"
-                ),
-            )
+            if not can_cover:
+                return BalanceReservationResult(
+                    ok=False,
+                    error_code=ExecutionErrorCode.INSUFFICIENT_BALANCE,
+                    reason=(
+                        f"Insufficient {asset} {label} on {exchange}: "
+                        f"have {wallet.get(asset, ZERO)}, need {required}"
+                    ),
+                )
 
         if not self._auto_rebalance:
             return BalanceReservationResult(ok=True)
@@ -817,30 +805,16 @@ class PortfolioLedger:
         events: list[RebalanceEvent] = []
         transit_msgs: list[str] = []
         last_code: ExecutionErrorCode | None = None
-
-        if buy_wallet.get(quote_asset, ZERO) < required_quote_on_buy:
-            code, msg, ev = self._schedule_or_execute_rebalance(
-                buy_exchange,
-                quote_asset,
-                required_quote_on_buy,
-                now_ms,
-            )
-            events.extend(ev)
-            if msg is not None:
-                last_code = code
-                transit_msgs.append(msg)
-
-        if sell_wallet.get(base_asset, ZERO) < required_base_on_sell:
-            code, msg, ev = self._schedule_or_execute_rebalance(
-                sell_exchange,
-                base_asset,
-                required_base_on_sell,
-                now_ms,
-            )
-            events.extend(ev)
-            if msg is not None:
-                last_code = code
-                transit_msgs.append(msg)
+        for wallet, exchange, asset, required in (
+            (buy_wallet, buy_exchange, quote_asset, required_quote_on_buy),
+            (sell_wallet, sell_exchange, base_asset, required_base_on_sell),
+        ):
+            if wallet.get(asset, ZERO) < required:
+                code, msg, ev = self._schedule_or_execute_rebalance(exchange, asset, required, now_ms)
+                events.extend(ev)
+                if msg is not None:
+                    last_code = code
+                    transit_msgs.append(msg)
 
         if transit_msgs:
             return BalanceReservationResult(
@@ -865,7 +839,6 @@ class PortfolioLedger:
         sell_notional: Decimal,
         sell_fee: Decimal,
     ) -> None:
-        """Apply executed primary buy and sell leg deltas to exchange wallets."""
         if buy_vol > ZERO:
             buy_wallet = self._balances[buy_exchange]
             buy_wallet[quote_asset] -= total_buy_debit
@@ -885,7 +858,6 @@ class PortfolioLedger:
         unwind_notional: Decimal,
         unwind_fee: Decimal,
     ) -> None:
-        """Apply market-sell unwind deltas on `exchange`."""
         if unwind_vol <= ZERO:
             return
         wallet = self._balances[exchange]
@@ -903,16 +875,12 @@ class PortfolioLedger:
         unwind_fee_rate: Decimal,
         fee_mode: FeeMode,
     ) -> Decimal:
-        """Apply market-buy unwind deltas on `exchange` and return fee in USDT."""
         if unwind_vol <= ZERO:
             return ZERO
         wallet = self._balances[exchange]
         avg_price = unwind_notional / unwind_vol
         if fee_mode is FeeMode.BASE_ON_BUY:
-            fee_base = (unwind_vol * unwind_fee_rate).quantize(
-                VOLUME_QUANTIZE,
-                rounding=ROUND_DOWN,
-            )
+            fee_base = (unwind_vol * unwind_fee_rate).quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN)
             wallet[quote_asset] -= unwind_notional
             wallet[base_asset] += unwind_vol - fee_base
             return fee_base * avg_price
@@ -922,6 +890,26 @@ class PortfolioLedger:
         return unwind_fee
 
     @staticmethod
+    def _mean_fresh_mid_price(
+        market_snapshot: MarketSnapshot,
+        asset: str,
+        *,
+        max_quote_age_ms: int | None,
+        now_ms: int,
+    ) -> Decimal | None:
+        mids = [
+            (q.bid_price + q.ask_price) / TWO
+            for q in market_snapshot.get_pair_quotes(f"{asset}/USDT").values()
+            if q.bid_price > ZERO
+            and q.ask_price > ZERO
+            and (
+                max_quote_age_ms is None
+                or market_snapshot.is_quote_fresh(q, max_quote_age_ms, now_ms=now_ms)
+            )
+        ]
+        return (sum(mids, ZERO) / Decimal(len(mids))) if mids else None
+
+    @staticmethod
     def compute_valuation_from_snapshot(
         balances_snapshot: PortfolioBalancesSnapshot,
         market_snapshot: MarketSnapshot,
@@ -929,7 +917,6 @@ class PortfolioLedger:
         max_quote_age_ms: int | None = None,
         now_ms: int,
     ) -> PortfolioValuation:
-        """Compute exact Decimal Mark-to-Market equity purely from immutable snapshots."""
         current_totals: dict[str, Decimal] = {}
         for wallet in balances_snapshot.balances.values():
             for asset, amt in wallet.items():
@@ -951,21 +938,13 @@ class PortfolioLedger:
             if cur_qty == ZERO and init_qty == ZERO:
                 continue
 
-            if asset == "USDT":
-                mid_price: Decimal | None = ONE
-            else:
-                pair_quotes = market_snapshot.get_pair_quotes(f"{asset}/USDT")
-                mids: list[Decimal] = []
-                for q in pair_quotes.values():
-                    if q.bid_price <= ZERO or q.ask_price <= ZERO:
-                        continue
-                    if max_quote_age_ms is not None and not market_snapshot.is_quote_fresh(
-                        q, max_quote_age_ms, now_ms=now_ms
-                    ):
-                        continue
-                    mids.append((q.bid_price + q.ask_price) / TWO)
-                mid_price = (sum(mids, ZERO) / Decimal(len(mids))) if mids else None
-
+            mid_price = (
+                ONE
+                if asset == "USDT"
+                else PortfolioLedger._mean_fresh_mid_price(
+                    market_snapshot, asset, max_quote_age_ms=max_quote_age_ms, now_ms=now_ms
+                )
+            )
             if mid_price is None:
                 unpriced_assets.append(asset)
                 continue
@@ -973,7 +952,6 @@ class PortfolioLedger:
             entry_price = balances_snapshot.initial_asset_entry_prices.get(asset, mid_price)
             val_usdt = (cur_qty * mid_price).quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN)
             init_val_usdt = (init_qty * entry_price).quantize(VOLUME_QUANTIZE, rounding=ROUND_DOWN)
-
             asset_values_usdt[asset] = val_usdt
             total_equity_usdt += val_usdt
             initial_equity_usdt += init_val_usdt
@@ -993,7 +971,6 @@ class PortfolioLedger:
         max_quote_age_ms: int | None = None,
         now_ms: int,
     ) -> PortfolioValuation:
-        """Compute MTM equity using an immutable snapshot of current wallets and market prices."""
         bal_snap = self.snapshot()
         valuation = self.compute_valuation_from_snapshot(
             bal_snap,
@@ -1001,25 +978,11 @@ class PortfolioLedger:
             max_quote_age_ms=max_quote_age_ms,
             now_ms=now_ms,
         )
-        # Latch first-seen entry prices for assets that were just priced
         for asset in valuation.asset_values_usdt:
             if asset not in self._initial_asset_entry_prices and asset != "USDT":
-                pair_quotes = market_snapshot.get_pair_quotes(f"{asset}/USDT")
-                mids = [
-                    (q.bid_price + q.ask_price) / TWO
-                    for q in pair_quotes.values()
-                    if q.bid_price > ZERO
-                    and q.ask_price > ZERO
-                    and (
-                        max_quote_age_ms is None
-                        or market_snapshot.is_quote_fresh(q, max_quote_age_ms, now_ms=now_ms)
-                    )
-                ]
-                if mids:
-                    self._initial_asset_entry_prices.setdefault(
-                        asset, sum(mids, ZERO) / Decimal(len(mids))
-                    )
+                mid_price = self._mean_fresh_mid_price(
+                    market_snapshot, asset, max_quote_age_ms=max_quote_age_ms, now_ms=now_ms
+                )
+                if mid_price is not None:
+                    self._initial_asset_entry_prices.setdefault(asset, mid_price)
         return valuation
-
-
-VirtualPortfolio = PortfolioLedger

@@ -1,4 +1,4 @@
-"""Declarative Pydantic v2 configuration schema enforcing strict Decimal precision."""
+"""Pydantic v2 configuration schema enforcing strict Decimal precision."""
 
 from collections.abc import Mapping
 from decimal import Decimal
@@ -82,8 +82,6 @@ class _StrictConfigModel(BaseModel):
 
 
 class ExchangeSimProfileConfig(_StrictConfigModel):
-    """Per-exchange latency and REST rate-limit simulation profile."""
-
     base_network_rtt_ms: StrictInt = Field(default=50, ge=0)
     base_feed_delay_ms: StrictInt = Field(default=15, ge=0)
     order_processing_ms: StrictInt = Field(default=25, ge=0)
@@ -94,8 +92,6 @@ class ExchangeSimProfileConfig(_StrictConfigModel):
 
 
 class RiskConfig(_StrictConfigModel):
-    """Risk gates, sizing, and anti-storm cooldown intervals."""
-
     min_spread_pct: StrictDecimal = Decimal("0.05")
     min_profit_threshold_usdt: StrictDecimal = Field(default=ZERO, ge=ZERO)
     slippage_buffer_bps: StrictDecimal = Field(default=ZERO, ge=ZERO)
@@ -112,8 +108,6 @@ class RiskConfig(_StrictConfigModel):
 
 
 class PaperConfig(_StrictConfigModel):
-    """Virtual wallet balances and inter-exchange rebalance settings."""
-
     initial_usdt_balance: StrictDecimal = Field(default=Decimal("1000"), ge=ZERO)
     initial_crypto_balance: StrictDecimal = Field(default=Decimal("1000"), ge=ZERO)
     initial_crypto_value_usdt: StrictDecimal | None = Field(default=None, ge=ZERO)
@@ -123,15 +117,12 @@ class PaperConfig(_StrictConfigModel):
 
 
 class SimulationConfig(_StrictConfigModel):
-    """Market realism simulation parameters."""
-
     enabled: StrictBool = False
     latency_mode: ParsedLatencyMode = LatencyMode.LIVE
     min_live_rtt_samples: Annotated[StrictInt, _clamp_min(1)] = 5
     rtt_window_size: Annotated[StrictInt, _clamp_min(1)] = 25
     clock_offset_window_size: Annotated[StrictInt, _clamp_min(1)] = 9
     load_processing_scale_ms: StrictDecimal = Field(default=ZERO, ge=ZERO)
-    use_l2_orderbook: StrictBool = True
     binance_depth_update_ms: StrictInt = Field(default=100, ge=0)
     binance_realtime_bbo_overlay: StrictBool = False
     top_of_book_liquidity_ratio: StrictDecimal = Field(default=ONE, gt=ZERO, le=ONE)
@@ -144,7 +135,6 @@ class SimulationConfig(_StrictConfigModel):
     enforce_exchange_rules: StrictBool = False
     rest_metadata_sync: StrictBool = True
     rest_metadata_sync_interval_s: Annotated[StrictInt, _clamp_min(10)] = 60
-    rest_rtt_probe_interval_s: Annotated[StrictInt, _clamp_min(5)] = 15
     rest_probe_interval_ms: Annotated[StrictInt, _clamp_min(100)] = 2000
     rest_probe_window_size: Annotated[StrictInt, _clamp_min(1)] = 15
     rest_probe_timeout_ms: Annotated[StrictInt, _clamp_min(100)] = 1500
@@ -159,16 +149,11 @@ class SimulationConfig(_StrictConfigModel):
     require_open_transfers: StrictBool = True
     assume_withdraw_matches_deposit_when_unknown: StrictBool = True
     withdraw_processing_ms: StrictInt = Field(default=90_000, ge=0)
-    quote_refresh_interval_ms: Annotated[StrictInt, _clamp_min(0)] = 0
     max_ws_rtt_ms: Annotated[StrictInt, _clamp_min(100)] = 1500
     require_healthy_feeds: StrictBool = True
     telemetry_sync_interval_ms: StrictInt = Field(default=1000, gt=0)
     telemetry_ttl_ms: StrictInt = Field(default=60_000, gt=0)
     mtm_snapshot_interval_sec: Annotated[StrictInt, _clamp_min(1)] = 60
-    book_level_step_bps: StrictDecimal = Field(default=Decimal("2"), ge=ZERO)
-    partial_fill_only: StrictBool = False
-    max_depth_multiplier: StrictDecimal = Field(default=Decimal("20"), gt=ZERO)
-    abort_if_unprofitable_on_arrival: StrictBool = False
     seed: StrictInt | None = None
     wallet_overrides_raw: Mapping[str, Any] = Field(
         default_factory=lambda: MappingProxyType({}),
@@ -199,38 +184,55 @@ class SimulationConfig(_StrictConfigModel):
     @field_validator("wallet_overrides_raw", mode="before")
     @classmethod
     def _freeze_wallet_overrides(cls, value: Any) -> Mapping[str, Any]:
-        if isinstance(value, Mapping):
-            return MappingProxyType(dict(value))
-        return MappingProxyType({})
+        if value is None:
+            return MappingProxyType({})
+        if not isinstance(value, Mapping):
+            raise ValueError("Configuration field 'simulation.wallet_overrides' must be a mapping.")
+        return MappingProxyType(dict(value))
 
     @field_validator("withdrawal_fee_overrides", mode="before")
     @classmethod
     def _parse_withdrawal_fee_overrides(
         cls, value: Any
     ) -> Mapping[tuple[ExchangeId, str, str], Decimal]:
-        if not isinstance(value, Mapping):
+        if value is None:
             return MappingProxyType({})
+        if not isinstance(value, Mapping):
+            raise ValueError(
+                "Configuration field 'simulation.withdrawal_fee_overrides' must be a mapping."
+            )
         parsed: dict[tuple[ExchangeId, str, str], Decimal] = {}
         for key, entry in value.items():
             if isinstance(key, tuple) and len(key) == 3:
                 ex_id = _validate_exchange(key[0])
-                parsed[(ex_id, str(key[1]).upper(), str(key[2]).upper())] = to_strict_decimal(
-                    entry, f"simulation.withdrawal_fee_overrides.{key}"
-                )
+                fee = to_strict_decimal(entry, f"simulation.withdrawal_fee_overrides.{key}")
+                if fee < ZERO:
+                    raise ValueError(
+                        f"simulation.withdrawal_fee_overrides.{key} must be non-negative, got {fee}."
+                    )
+                parsed[(ex_id, str(key[1]).upper(), str(key[2]).upper())] = fee
                 continue
             if not isinstance(entry, Mapping):
-                continue
+                raise ValueError(
+                    f"simulation.withdrawal_fee_overrides.{key} must be a mapping."
+                )
             ex_id = _validate_exchange(key)
             for asset_name, nets_map in entry.items():
                 if not isinstance(nets_map, Mapping):
-                    continue
-                for net_name, fee_val in nets_map.items():
-                    parsed[(ex_id, str(asset_name).upper(), str(net_name).upper())] = (
-                        to_strict_decimal(
-                            fee_val,
-                            f"simulation.withdrawal_fee_overrides.{key}.{asset_name}.{net_name}",
-                        )
+                    raise ValueError(
+                        f"simulation.withdrawal_fee_overrides.{key}.{asset_name} must be a mapping."
                     )
+                for net_name, fee_val in nets_map.items():
+                    fee = to_strict_decimal(
+                        fee_val,
+                        f"simulation.withdrawal_fee_overrides.{key}.{asset_name}.{net_name}",
+                    )
+                    if fee < ZERO:
+                        raise ValueError(
+                            f"simulation.withdrawal_fee_overrides.{key}.{asset_name}.{net_name} "
+                            f"must be non-negative, got {fee}."
+                        )
+                    parsed[(ex_id, str(asset_name).upper(), str(net_name).upper())] = fee
         return MappingProxyType(parsed)
 
     @field_validator("exchanges", mode="before")
@@ -238,24 +240,48 @@ class SimulationConfig(_StrictConfigModel):
     def _parse_exchange_profiles(
         cls, value: Any
     ) -> Mapping[ExchangeId, ExchangeSimProfileConfig]:
-        if not isinstance(value, Mapping):
+        if value is None:
             return MappingProxyType({})
+        if not isinstance(value, Mapping):
+            raise ValueError("Configuration field 'simulation.exchanges' must be a mapping.")
         profiles: dict[ExchangeId, ExchangeSimProfileConfig] = {}
         for ex_name, prof_val in value.items():
             ex_id = _validate_exchange(ex_name)
             if isinstance(prof_val, ExchangeSimProfileConfig):
                 profiles[ex_id] = prof_val
                 continue
-            prof_dict = dict(prof_val) if isinstance(prof_val, Mapping) else {}
+            if prof_val is None:
+                prof_dict: dict[str, Any] = {}
+            elif isinstance(prof_val, Mapping):
+                prof_dict = dict(prof_val)
+            else:
+                raise ValueError(
+                    f"Configuration field 'simulation.exchanges.{ex_name}' must be a mapping."
+                )
             prof_dict.setdefault("rest_max_orders", _DEFAULT_REST_MAX_ORDERS.get(ex_id, 50))
             prof_dict.setdefault("rest_window_ms", _DEFAULT_REST_WINDOW_MS.get(ex_id, 10_000))
             profiles[ex_id] = ExchangeSimProfileConfig.model_validate(prof_dict)
         return MappingProxyType(profiles)
 
+    @model_validator(mode="after")
+    def _validate_cross_field_invariants(self) -> "SimulationConfig":
+        if self.min_top_of_book_liquidity_ratio > self.top_of_book_liquidity_ratio:
+            raise ValueError(
+                "simulation.min_top_of_book_liquidity_ratio cannot exceed "
+                "simulation.top_of_book_liquidity_ratio."
+            )
+        if self.latency_mode is LatencyMode.LIVE:
+            effective_window = min(self.rtt_window_size, self.rest_probe_window_size)
+            if self.min_live_rtt_samples > effective_window:
+                raise ValueError(
+                    f"simulation.min_live_rtt_samples ({self.min_live_rtt_samples}) cannot exceed "
+                    f"min(rtt_window_size={self.rtt_window_size}, "
+                    f"rest_probe_window_size={self.rest_probe_window_size}) in live latency mode."
+                )
+        return self
+
 
 class FeesConfig(_StrictConfigModel):
-    """Exchange taker fee configuration."""
-
     default_taker_fee: StrictDecimal = Field(default=Decimal("0.001"), ge=ZERO)
     exchanges: Mapping[ExchangeId, Decimal] = Field(
         default_factory=lambda: MappingProxyType({})
@@ -264,8 +290,10 @@ class FeesConfig(_StrictConfigModel):
     @field_validator("exchanges", mode="before")
     @classmethod
     def _parse_fee_overrides(cls, value: Any) -> Mapping[ExchangeId, Decimal]:
-        if not isinstance(value, Mapping):
+        if value is None:
             return MappingProxyType({})
+        if not isinstance(value, Mapping):
+            raise ValueError("Configuration field 'fees.exchanges' must be a mapping.")
         parsed: dict[ExchangeId, Decimal] = {}
         for ex_name, val in value.items():
             fee = to_strict_decimal(val, f"fees.exchanges.{ex_name}")
@@ -276,14 +304,10 @@ class FeesConfig(_StrictConfigModel):
 
 
 class StorageConfig(_StrictConfigModel):
-    """Trade persistence configuration."""
-
     db_path: str = "data/trades.db"
 
 
 class RedisConfig(_StrictConfigModel):
-    """Redis message bus configuration."""
-
     url: str = "redis://localhost:6379/0"
     stream: str = "market:quotes"
     consumer_group: str | None = "arb-engine"
@@ -291,8 +315,6 @@ class RedisConfig(_StrictConfigModel):
 
 
 class AppConfig(_StrictConfigModel):
-    """Validated top-level application configuration."""
-
     mode: Annotated[
         Literal["shadow"],
         BeforeValidator(lambda v: str(v).strip().lower()),
@@ -332,15 +354,12 @@ class AppConfig(_StrictConfigModel):
     def resolve_transfer_flags(self) -> tuple[bool, bool, bool]:
         """Return `(enforce_wallet_transfer_checks, effective_require_open, effective_block_suspended)`."""
         enforce_checks = self.risk.enforce_wallet_transfer_checks
-        if self.mode != "shadow":
-            enforce_checks = True
         effective_require_open = self.simulation.require_open_transfers and enforce_checks
         effective_block_suspended = self.simulation.block_on_suspended_transfers and enforce_checks
         return enforce_checks, effective_require_open, effective_block_suspended
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> Self:
-        """Parse and strictly validate a raw YAML dict into an AppConfig."""
         if not isinstance(raw, Mapping):
             raise ConfigValidationError("Root configuration must be a mapping.")
         try:

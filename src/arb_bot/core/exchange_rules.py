@@ -1,12 +1,9 @@
-"""Exchange trading filters (tick/lot/notional) and deposit/withdrawal transfer rules.
-
-Pure domain module: strictly decimal.Decimal (zero float, zero blocking I/O).
-"""
+"""Exchange trading filters (tick/lot/notional) and deposit/withdrawal transfer rules."""
 
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_HALF_UP, Decimal
 from typing import Any
 
 from arb_bot.core.errors import TransferBlockCode
@@ -23,7 +20,6 @@ from arb_bot.core.types import (
 DEFAULT_STEP_SIZE = VOLUME_QUANTIZE
 DEFAULT_TICK_SIZE = PRICE_QUANTIZE
 
-# Canonical chain mapping across exchanges (e.g. Binance <-> Bybit network names)
 _NETWORK_ALIASES: dict[str, str] = {
     "ARBI": "ARBITRUM",
     "ARBITRUM": "ARBITRUM",
@@ -57,7 +53,6 @@ _NETWORK_ALIASES: dict[str, str] = {
     "DOTAH": "DOTAH",
 }
 
-# Approximate block time in milliseconds per canonical network for realistic transfer delays
 _NETWORK_BLOCK_MS: dict[str, int] = {
     "SOL": 500,
     "BSC": 3000,
@@ -77,31 +72,20 @@ _NETWORK_BLOCK_MS: dict[str, int] = {
 
 
 def canonicalize_network_name(raw_network: str) -> str:
-    """Normalize exchange-specific chain identifiers to a shared canonical name."""
     cleaned = "".join(ch for ch in raw_network.upper() if ch.isalnum())
     return _NETWORK_ALIASES.get(cleaned, cleaned)
 
 
-def _quantize_down_step(value: Decimal, step: Decimal) -> Decimal:
-    """Floor `value` to an exact non-negative multiple of `step`."""
+def _quantize_step(value: Decimal, step: Decimal, rounding: str) -> Decimal:
     if value <= ZERO:
         return ZERO
     if step <= ZERO:
-        return value
-    units = (value / step).to_integral_value(rounding=ROUND_DOWN)
-    return (units * step).normalize() if units > ZERO else ZERO
-
-
-def _quantize_nearest_step(value: Decimal, step: Decimal) -> Decimal:
-    """Round `value` to the nearest multiple of `step`."""
-    if value <= ZERO or step <= ZERO:
-        return ZERO
-    units = (value / step).to_integral_value(rounding=ROUND_HALF_UP)
+        return ZERO if rounding == ROUND_HALF_UP else value
+    units = (value / step).to_integral_value(rounding=rounding)
     return (units * step).normalize() if units > ZERO else ZERO
 
 
 def _decimal_step_lcm(step_a: Decimal, step_b: Decimal) -> Decimal:
-    """Return the exact Decimal least common multiple of two positive step sizes."""
     if step_a <= ZERO:
         return step_b
     if step_b <= ZERO:
@@ -112,8 +96,7 @@ def _decimal_step_lcm(step_a: Decimal, step_b: Decimal) -> Decimal:
     exp_b = norm_b.as_tuple().exponent
     if not isinstance(exp_a, int) or not isinstance(exp_b, int):
         return max(norm_a, norm_b)
-    min_exp = min(exp_a, exp_b)
-    scale = ONE.scaleb(-min_exp)
+    scale = ONE.scaleb(-min(exp_a, exp_b))
     int_a = int((norm_a * scale).to_integral_exact())
     int_b = int((norm_b * scale).to_integral_exact())
     return (Decimal(math.lcm(int_a, int_b)) / scale).normalize()
@@ -121,8 +104,6 @@ def _decimal_step_lcm(step_a: Decimal, step_b: Decimal) -> Decimal:
 
 @dataclass(frozen=True, slots=True)
 class SymbolTradingRules:
-    """Per-exchange spot symbol filters (tickSize, stepSize, minQty, minNotional)."""
-
     exchange: ExchangeId
     symbol: str
     status: str = "TRADING"
@@ -141,55 +122,48 @@ class SymbolTradingRules:
 
     @property
     def is_trading(self) -> bool:
-        """Return True when the exchange allows active order placement on this symbol."""
         return self.status.strip().upper() in {"TRADING", "ONLINE", "ACTIVE"}
 
     def round_qty(self, qty: Decimal) -> Decimal:
-        """Floor `qty` to the exchange's `step_size` lot increment."""
-        return _quantize_down_step(qty, self.step_size)
+        return _quantize_step(qty, self.step_size, ROUND_DOWN)
 
-    def round_price(self, price: Decimal, *, round_down: bool = True) -> Decimal:
-        """Quantize `price` to the exchange's `tick_size` price increment."""
-        if round_down:
-            return _quantize_down_step(price, self.tick_size)
-        return _quantize_nearest_step(price, self.tick_size)
+    def round_price(
+        self,
+        price: Decimal,
+        *,
+        round_down: bool = True,
+        round_up: bool = False,
+    ) -> Decimal:
+        rounding = ROUND_CEILING if round_up else (ROUND_DOWN if round_down else ROUND_HALF_UP)
+        return _quantize_step(price, self.tick_size, rounding)
 
     def validate_order(self, qty: Decimal, price: Decimal) -> str | None:
-        """Validate status, lot size, and notional constraints; return error or None."""
         if not self.is_trading:
             return f"Symbol {self.symbol} on {self.exchange} is not trading (status={self.status})."
         if qty <= ZERO:
             return f"Rounded quantity is zero on {self.exchange} (step_size={self.step_size})."
         if self.min_qty > ZERO and qty < self.min_qty:
-            return (
-                f"Order qty {qty} on {self.exchange} below min_qty {self.min_qty} "
-                f"for {self.symbol}."
-            )
+            return f"Order qty {qty} on {self.exchange} below min_qty {self.min_qty} for {self.symbol}."
         if self.max_qty is not None and qty > self.max_qty:
-            return (
-                f"Order qty {qty} on {self.exchange} exceeds max_qty {self.max_qty} "
-                f"for {self.symbol}."
-            )
+            return f"Order qty {qty} on {self.exchange} exceeds max_qty {self.max_qty} for {self.symbol}."
         if price <= ZERO:
             return f"Order price must be positive on {self.exchange}."
         notional = qty * price
         if self.min_notional > ZERO and notional < self.min_notional:
             return (
-                f"Order notional {notional} USDT on {self.exchange} below "
-                f"min_notional {self.min_notional} for {self.symbol}."
+                f"Order notional {notional} USDT on {self.exchange} "
+                f"below min_notional {self.min_notional} for {self.symbol}."
             )
         if self.max_notional is not None and notional > self.max_notional:
             return (
-                f"Order notional {notional} USDT on {self.exchange} exceeds "
-                f"max_notional {self.max_notional} for {self.symbol}."
+                f"Order notional {notional} USDT on {self.exchange} "
+                f"exceeds max_notional {self.max_notional} for {self.symbol}."
             )
         return None
 
 
 @dataclass(frozen=True, slots=True)
 class CoinNetworkInfo:
-    """Deposit/withdrawal availability and fee parameters for one asset on one chain."""
-
     network: str
     deposit_enabled: bool = True
     withdraw_enabled: bool = True
@@ -199,14 +173,11 @@ class CoinNetworkInfo:
 
     @property
     def canonical_network(self) -> str:
-        """Normalized chain identifier for cross-exchange matching."""
         return canonicalize_network_name(self.network)
 
 
 @dataclass(frozen=True, slots=True)
 class CoinTransferRules:
-    """Deposit and withdrawal status for an asset on a specific exchange."""
-
     exchange: ExchangeId
     asset: str
     deposit_enabled: bool = True
@@ -222,20 +193,18 @@ class CoinTransferRules:
 
 @dataclass(frozen=True, slots=True)
 class TransferCheckResult:
-    """Outcome of checking whether an inter-exchange rebalance transfer can proceed."""
-
     allowed: bool
     block_code: TransferBlockCode | None = None
     reason: str | None = None
     network: str | None = None
     withdraw_fee_asset: Decimal = ZERO
     estimated_delay_ms: int = 0
+    is_flat_fee: bool = True
+    min_withdraw: Decimal = ZERO
 
 
 @dataclass(frozen=True, slots=True)
 class MatchedOrderSizing:
-    """Exchange-compliant rounded order quantities and prices for both arbitrage legs."""
-
     buy_qty: Decimal
     sell_qty: Decimal
     buy_limit_price: Decimal
@@ -243,8 +212,21 @@ class MatchedOrderSizing:
     error: str | None = None
 
 
+def _parse_bool_flag(raw: Any, *, default: bool = True) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in {"true", "1", "yes"}:
+            return True
+        if norm in {"false", "0", "no"}:
+            return False
+    return bool(raw)
+
+
 def parse_wallet_overrides_mapping(raw_overrides: Mapping[str, Any]) -> list[CoinTransferRules]:
-    """Parse static wallet deposit/withdrawal overrides from configuration mapping."""
     parsed: list[CoinTransferRules] = []
     for ex_name, assets_map in raw_overrides.items():
         if not isinstance(assets_map, Mapping):
@@ -257,8 +239,8 @@ def parse_wallet_overrides_mapping(raw_overrides: Mapping[str, Any]) -> list[Coi
                 CoinTransferRules(
                     exchange=ex_id,
                     asset=str(asset_name).upper(),
-                    deposit_enabled=bool(flags.get("deposit", True)),
-                    withdraw_enabled=bool(flags.get("withdraw", True)),
+                    deposit_enabled=_parse_bool_flag(flags.get("deposit"), default=True),
+                    withdraw_enabled=_parse_bool_flag(flags.get("withdraw"), default=True),
                     withdraw_status_known=True,
                 )
             )
@@ -287,35 +269,35 @@ class ExchangeRulesRegistry:
 
     @property
     def block_on_suspended_transfers(self) -> bool:
-        """Whether suspended deposits/withdrawals block transfers and pair eligibility."""
         return self._block_on_suspended_transfers
 
     def set_block_on_suspended_transfers(self, enabled: bool) -> None:
-        """Dynamically update whether suspended wallet transfers block execution."""
         self._block_on_suspended_transfers = bool(enabled)
 
+    def set_transfer_policy(
+        self,
+        *,
+        assume_withdraw_matches_deposit_when_unknown: bool,
+        default_exchange_withdraw_processing_ms: int,
+    ) -> None:
+        self._assume_withdraw_matches_deposit_when_unknown = bool(
+            assume_withdraw_matches_deposit_when_unknown
+        )
+        self._default_withdraw_processing_ms = max(0, default_exchange_withdraw_processing_ms)
+
     def replace_wallet_overrides(self, overrides: Sequence[CoinTransferRules]) -> None:
-        """Atomically replace static config wallet overrides."""
-        self._wallet_overrides = {
-            (rule.exchange, rule.asset): rule
-            for rule in overrides
-        }
+        self._wallet_overrides = {(rule.exchange, rule.asset): rule for rule in overrides}
 
     def replace_withdrawal_fee_overrides(
         self,
-        overrides: (
-            Mapping[tuple[ExchangeId, str, str], Decimal]
-            | Mapping[tuple[str, str, str], Decimal]
-        ),
+        overrides: Mapping[tuple[ExchangeId, str, str], Decimal] | Mapping[tuple[str, str, str], Decimal],
     ) -> None:
-        """Atomically replace flat withdrawal fee overrides keyed by (exchange, asset, network)."""
         updated: dict[tuple[ExchangeId, str, str], Decimal] = {}
         for (ex, asset, net), fee in overrides.items():
             parsed_fee = to_strict_decimal(fee, f"withdrawal_fee_overrides[{ex}][{asset}][{net}]")
             if parsed_fee < ZERO:
                 raise ValueError("Withdrawal fee override must be non-negative.")
-            key = (ExchangeId.parse(ex), asset.upper(), canonicalize_network_name(net))
-            updated[key] = parsed_fee
+            updated[(ExchangeId.parse(ex), asset.upper(), canonicalize_network_name(net))] = parsed_fee
         self._withdrawal_fee_overrides = updated
 
     def get_withdrawal_fee_override(
@@ -324,7 +306,6 @@ class ExchangeRulesRegistry:
         asset: str,
         network: str | None = None,
     ) -> Decimal | None:
-        """Return configured flat withdrawal fee override for `(exchange, asset, network?)`."""
         ex_key = ExchangeId.parse(exchange)
         asset_key = asset.upper()
         if network is not None:
@@ -339,45 +320,29 @@ class ExchangeRulesRegistry:
         return min(matching) if matching else None
 
     def update_symbol_rules(self, rules: SymbolTradingRules) -> None:
-        """Store or refresh symbol trading rules for `(exchange, symbol)`."""
         self._symbol_rules[(rules.exchange, rules.symbol)] = rules
 
     def update_wallet_rules(self, rules: CoinTransferRules) -> None:
-        """Store or refresh live wallet deposit/withdrawal rules for `(exchange, asset)`."""
         self._wallet_rules[(rules.exchange, rules.asset)] = rules
 
     def set_wallet_override(self, rules: CoinTransferRules) -> None:
-        """Set a static config/manual override for `(exchange, asset)` transfer status."""
         self._wallet_overrides[(rules.exchange, rules.asset)] = rules
 
     def clear_live_rules(self) -> None:
-        """Clear dynamically fetched rules while keeping static config overrides."""
         self._symbol_rules.clear()
         self._wallet_rules.clear()
 
-    def get_symbol_rules(
-        self,
-        exchange: ExchangeId | str,
-        symbol: str,
-    ) -> SymbolTradingRules | None:
-        """Return trading rules for `(exchange, symbol)`, if available."""
+    def get_symbol_rules(self, exchange: ExchangeId | str, symbol: str) -> SymbolTradingRules | None:
         return self._symbol_rules.get((ExchangeId.parse(exchange), symbol.upper()))
 
-    def get_wallet_rules(
-        self,
-        exchange: ExchangeId | str,
-        asset: str,
-    ) -> CoinTransferRules | None:
-        """Return effective wallet status (override takes precedence over live)."""
+    def get_wallet_rules(self, exchange: ExchangeId | str, asset: str) -> CoinTransferRules | None:
         key = (ExchangeId.parse(exchange), asset.upper())
         return self._wallet_overrides.get(key) or self._wallet_rules.get(key)
 
     def list_symbol_rules(self) -> list[SymbolTradingRules]:
-        """Return all stored symbol rules."""
         return list(self._symbol_rules.values())
 
     def list_wallet_rules(self) -> list[CoinTransferRules]:
-        """Return all effective wallet rules (overrides merged over live)."""
         merged = dict(self._wallet_rules)
         merged.update(self._wallet_overrides)
         return list(merged.values())
@@ -393,50 +358,30 @@ class ExchangeRulesRegistry:
         sell_price: Decimal,
     ) -> MatchedOrderSizing:
         """Quantize arbitrage quantities & limit prices to both exchanges' filters."""
-        buy_ex = ExchangeId.parse(buy_exchange)
-        sell_ex = ExchangeId.parse(sell_exchange)
-        buy_rules = self.get_symbol_rules(buy_ex, pair)
-        sell_rules = self.get_symbol_rules(sell_ex, pair)
+        buy_rules = self.get_symbol_rules(buy_exchange, pair)
+        sell_rules = self.get_symbol_rules(sell_exchange, pair)
 
         step_buy = buy_rules.step_size if buy_rules is not None else DEFAULT_STEP_SIZE
         step_sell = sell_rules.step_size if sell_rules is not None else DEFAULT_STEP_SIZE
-        common_step = _decimal_step_lcm(step_buy, step_sell)
-
-        qty = _quantize_down_step(raw_qty, common_step)
+        qty = _quantize_step(raw_qty, _decimal_step_lcm(step_buy, step_sell), ROUND_DOWN)
         if buy_rules is not None:
             qty = buy_rules.round_qty(qty)
         if sell_rules is not None:
             qty = sell_rules.round_qty(qty)
 
-        buy_limit_price = (
-            buy_rules.round_price(buy_price, round_down=False)
-            if buy_rules is not None
-            else buy_price
-        )
-        sell_limit_price = (
-            sell_rules.round_price(sell_price, round_down=False)
-            if sell_rules is not None
-            else sell_price
-        )
+        buy_limit_price = buy_rules.round_price(buy_price, round_down=False) if buy_rules else buy_price
+        sell_limit_price = sell_rules.round_price(sell_price, round_down=True) if sell_rules else sell_price
 
-        if buy_rules is not None:
-            err = buy_rules.validate_order(qty, buy_limit_price)
-            if err is not None:
-                return MatchedOrderSizing(qty, qty, buy_limit_price, sell_limit_price, error=err)
-        if sell_rules is not None:
-            err = sell_rules.validate_order(qty, sell_limit_price)
-            if err is not None:
-                return MatchedOrderSizing(qty, qty, buy_limit_price, sell_limit_price, error=err)
+        for rules, px in ((buy_rules, buy_limit_price), (sell_rules, sell_limit_price)):
+            if rules is not None:
+                err = rules.validate_order(qty, px)
+                if err is not None:
+                    return MatchedOrderSizing(qty, qty, buy_limit_price, sell_limit_price, error=err)
 
         if qty <= ZERO:
             return MatchedOrderSizing(
-                ZERO,
-                ZERO,
-                buy_limit_price,
-                sell_limit_price,
-                error=f"Rounded quantity is zero for {pair}.",
+                ZERO, ZERO, buy_limit_price, sell_limit_price, error=f"Rounded quantity is zero for {pair}."
             )
-
         return MatchedOrderSizing(
             buy_qty=qty,
             sell_qty=qty,
@@ -448,9 +393,7 @@ class ExchangeRulesRegistry:
     def _effective_withdraw_enabled(self, rules: CoinTransferRules) -> bool:
         if rules.withdraw_status_known:
             return rules.withdraw_enabled
-        if self._assume_withdraw_matches_deposit_when_unknown:
-            return rules.deposit_enabled
-        return True
+        return rules.deposit_enabled if self._assume_withdraw_matches_deposit_when_unknown else True
 
     def _check_exchange_level_blocks(
         self,
@@ -468,46 +411,34 @@ class ExchangeRulesRegistry:
             return TransferCheckResult(
                 allowed=False,
                 block_code=TransferBlockCode.WALLET_NOT_SYNCED,
-                reason=(
-                    f"Rebalance blocked: {asset_key} wallet status not yet synced on {from_key}"
-                ),
+                reason=f"Rebalance blocked: {asset_key} wallet status not yet synced on {from_key}",
             )
         if require_known_wallets and to_rules is None:
             return TransferCheckResult(
                 allowed=False,
                 block_code=TransferBlockCode.WALLET_NOT_SYNCED,
-                reason=(
-                    f"Rebalance blocked: {asset_key} wallet status not yet synced on {to_key}"
-                ),
+                reason=f"Rebalance blocked: {asset_key} wallet status not yet synced on {to_key}",
             )
         if from_rules is not None and not self._effective_withdraw_enabled(from_rules):
             return TransferCheckResult(
                 allowed=False,
                 block_code=TransferBlockCode.WITHDRAW_SUSPENDED,
-                reason=(
-                    f"Rebalance blocked: {asset_key} withdrawals suspended on {from_key}"
-                ),
+                reason=f"Rebalance blocked: {asset_key} withdrawals suspended on {from_key}",
             )
         if to_rules is not None and not to_rules.deposit_enabled:
             return TransferCheckResult(
                 allowed=False,
                 block_code=TransferBlockCode.DEPOSIT_SUSPENDED,
-                reason=(
-                    f"Rebalance blocked: {asset_key} deposits suspended on {to_key}"
-                ),
+                reason=f"Rebalance blocked: {asset_key} deposits suspended on {to_key}",
             )
         return None
 
     def _is_source_network_withdrawable(
-        self,
-        from_rules: CoinTransferRules,
-        src_net: CoinNetworkInfo,
+        self, from_rules: CoinTransferRules, src_net: CoinNetworkInfo
     ) -> bool:
         if from_rules.withdraw_status_known:
             return src_net.withdraw_enabled
-        if self._assume_withdraw_matches_deposit_when_unknown:
-            return src_net.deposit_enabled
-        return True
+        return src_net.deposit_enabled if self._assume_withdraw_matches_deposit_when_unknown else True
 
     def _find_matching_network_candidates(
         self,
@@ -539,8 +470,7 @@ class ExchangeRulesRegistry:
                 if min_withdraw_floor is None or src_net.min_withdraw < min_withdraw_floor:
                     min_withdraw_floor = src_net.min_withdraw
                 continue
-            for dst_net in active_dst_nets:
-                candidates.append((src_net, dst_net))
+            candidates.extend((src_net, dst_net) for dst_net in active_dst_nets)
         return candidates, min_withdraw_floor
 
     def _select_best_network_route(
@@ -553,39 +483,32 @@ class ExchangeRulesRegistry:
         fallback_fee_pct: Decimal,
         candidates: Sequence[tuple[CoinNetworkInfo, CoinNetworkInfo]],
     ) -> TransferCheckResult:
-        def _effective_candidate_fee(src_net: CoinNetworkInfo) -> Decimal:
+        def _fee_info(src_net: CoinNetworkInfo) -> tuple[Decimal, bool]:
             if src_net.withdraw_fee > ZERO:
-                return src_net.withdraw_fee
-            override_fee = self.get_withdrawal_fee_override(
-                from_key,
-                asset_key,
-                src_net.network,
-            )
+                return src_net.withdraw_fee, True
+            override_fee = self.get_withdrawal_fee_override(from_key, asset_key, src_net.network)
             if override_fee is not None:
-                return override_fee
-            return amount * fallback_fee_pct
+                return override_fee, True
+            return amount * fallback_fee_pct, False
 
         best_src, best_dst = min(
             candidates,
-            key=lambda pair_nets: (
-                _effective_candidate_fee(pair_nets[0]),
-                pair_nets[1].min_confirm,
-            ),
+            key=lambda pair_nets: (_fee_info(pair_nets[0])[0], pair_nets[1].min_confirm),
         )
+        fee_asset, is_flat_fee = _fee_info(best_src)
         canon = best_src.canonical_network
         block_ms = _NETWORK_BLOCK_MS.get(canon, 5_000)
-        confirms = max(best_dst.min_confirm, 1)
-        chain_delay_ms = self._default_withdraw_processing_ms + (confirms * block_ms)
+        chain_delay_ms = self._default_withdraw_processing_ms + (max(best_dst.min_confirm, 1) * block_ms)
         effective_delay_ms = (
             max(fallback_delay_ms, chain_delay_ms) if fallback_delay_ms > 0 else chain_delay_ms
         )
         return TransferCheckResult(
             allowed=True,
-            block_code=None,
-            reason=None,
             network=canon,
-            withdraw_fee_asset=_effective_candidate_fee(best_src),
+            withdraw_fee_asset=fee_asset,
             estimated_delay_ms=effective_delay_ms,
+            is_flat_fee=is_flat_fee,
+            min_withdraw=best_src.min_withdraw,
         )
 
     def check_transfer(
@@ -600,7 +523,6 @@ class ExchangeRulesRegistry:
         require_known_wallets: bool = False,
         enforce_min_withdraw: bool = True,
     ) -> TransferCheckResult:
-        """Verify whether `asset` can be withdrawn from `from_exchange` and deposited to `to_exchange`."""
         asset_key = asset.upper()
         from_key = ExchangeId.parse(from_exchange)
         to_key = ExchangeId.parse(to_exchange)
@@ -655,14 +577,9 @@ class ExchangeRulesRegistry:
                 )
 
         override_fallback = self.get_withdrawal_fee_override(from_key, asset_key, None)
-        fallback_fee = (
-            override_fallback if override_fallback is not None else (amount * fallback_fee_pct)
-        )
+        fallback_fee = override_fallback if override_fallback is not None else (amount * fallback_fee_pct)
         return TransferCheckResult(
             allowed=True,
-            block_code=None,
-            reason=None,
-            network=None,
             withdraw_fee_asset=fallback_fee,
             estimated_delay_ms=fallback_delay_ms,
         )
@@ -678,14 +595,11 @@ class ExchangeRulesRegistry:
         require_known_wallets: bool = False,
         enforce_min_withdraw: bool = False,
     ) -> TransferCheckResult:
-        """Check whether both base (buy->sell) and quote (sell->buy) assets can be rebalanced."""
         try:
             base_asset, quote_asset = split_pair(pair)
         except ValueError as exc:
             return TransferCheckResult(
-                allowed=False,
-                block_code=TransferBlockCode.INVALID_PAIR,
-                reason=str(exc),
+                allowed=False, block_code=TransferBlockCode.INVALID_PAIR, reason=str(exc)
             )
 
         base_check = self.check_transfer(
@@ -707,7 +621,4 @@ class ExchangeRulesRegistry:
             require_known_wallets=require_known_wallets,
             enforce_min_withdraw=enforce_min_withdraw,
         )
-        if not quote_check.allowed:
-            return quote_check
-
-        return TransferCheckResult(allowed=True)
+        return quote_check if not quote_check.allowed else TransferCheckResult(allowed=True)

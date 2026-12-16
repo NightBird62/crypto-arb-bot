@@ -65,7 +65,6 @@ simulation:
   rtt_window_size: 15
   clock_offset_window_size: 9
   load_processing_scale_ms: "2.0"
-  use_l2_orderbook: true
   binance_realtime_bbo_overlay: true
   top_of_book_liquidity_ratio: "0.75"
   min_top_of_book_liquidity_ratio: "0.10"
@@ -75,7 +74,6 @@ simulation:
   enforce_exchange_rules: true
   rest_metadata_sync: true
   rest_metadata_sync_interval_s: 60
-  rest_rtt_probe_interval_s: 15
   rest_probe_interval_ms: 2000
   rest_probe_window_size: 15
   rest_probe_timeout_ms: 1500
@@ -90,16 +88,11 @@ simulation:
   require_open_transfers: true
   assume_withdraw_matches_deposit_when_unknown: true
   withdraw_processing_ms: 90000
-  quote_refresh_interval_ms: 0
   max_ws_rtt_ms: 1500
   require_healthy_feeds: true
   telemetry_sync_interval_ms: 1000
   telemetry_ttl_ms: 20000
   mtm_snapshot_interval_sec: 60
-  book_level_step_bps: "10"
-  partial_fill_only: true
-  max_depth_multiplier: "3"
-  abort_if_unprofitable_on_arrival: false
   withdrawal_fee_overrides:
     bybit:
       USDT:

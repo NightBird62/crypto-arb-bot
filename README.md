@@ -1,113 +1,94 @@
 # Crypto Arb Bot (v0.1 — Shadow Mode)
 
-An asynchronous, event-driven **CEX–CEX cryptocurrency arbitrage simulator** (Binance ↔ Bybit) built with Python 3.11+, hexagonal architecture, strict `decimal.Decimal` financial arithmetic, and realistic market microstructure simulation.
+Asynchronous, event-driven CEX-CEX spot arbitrage simulator (Binance <-> Bybit) written in Python 3.11+ with strict `decimal.Decimal` arithmetic, live L2 order book ingestion, and realistic execution modeling.
 
-> **Shadow Mode Only (Paper Trading):** Version `0.1` operates strictly on public market data streams with zero API keys, zero order signing, and zero real-money execution. The `engine` and `redis` containers run on an isolated internal network (`internal: true`) with no internet egress.
-
----
-
-## Key Features
-
-- **Hexagonal & Event-Driven Architecture:** Clean separation between pure domain logic (`src/arb_bot/core/`), exchange/bus/storage adapters (`src/arb_bot/adapters/`), and runnable services (`src/arb_bot/services/`), decoupled via Redis Streams (`market:quotes`).
-- **Strict `decimal.Decimal` Precision:** All prices, volumes, spreads, fees, and P&L use `decimal.Decimal` end-to-end (validated by Pydantic `StrictDecimal`, YAML string parsing, SQLite `TEXT` storage, and automated AST/token tests forbidding `float` in `core/`).
-- **Live L2 Market Data & Feed Hygiene:** Streams live Level-2 order books from Binance (`@depth20@100ms`) and Bybit (`orderbook.50`) with crossed-book rejection, active WebSocket RTT probing, circuit-breaker reconnects, and cross-exchange quote skew filtering (`max_quote_skew_ms`).
-- **Realistic Paper Execution Simulation:**
-  - Depth-aware L2 VWAP evaluation and configurable L2 liquidity cushion (`min_depth_multiplier`).
-  - Hybrid live + synthetic per-leg latency modeling (`HybridLatencyModel` + non-blocking `ExecutionScheduler`) that snapshots actual arrival books to reproduce spread evaporation and adverse selection.
-  - `LIMIT IOC` slippage caps, live exchange filter/lot/tick quantization, simulated REST HTTP 400/429 limits, local liquidity consumption, automatic one-leg market unwind, wallet transfer/network checks, and delayed auto-rebalancing.
-- **Rootless Podman Hardening:** Runs as non-root (`10001:10001`) with `cap_drop: ALL`, `no-new-privileges:true`, and network isolation between `ingestor` (public WS egress) and `engine`/`redis` (internal only).
-
----
+Version `0.1` runs exclusively in Shadow Mode (`mode: "shadow"`) on public market data with zero API keys, zero order signing, and zero live transactions.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    BIN["Binance Spot WS\n(@depth20@100ms)"] --> ING["ingestor\n(BinanceFeed / BybitFeed)"]
-    BYB["Bybit v5 Spot WS\n(orderbook.50)"] --> ING
-    ING -->|"XADD market:quotes"| REDIS[("Redis Streams\n(arb_internal)")]
-    REDIS -->|"XREAD"| ENG["engine\n(MarketState -> Strategy -> Risk -> PaperExecutor)"]
-    ENG -->|"aiosqlite WAL"| DB[("SQLite\ndata/trades.db")]
+    BIN["Binance Spot WS + REST\n(@depth20@100ms + @bookTicker)"] --> ING["ingestor\n(Feeds + RestLatencyProber)"]
+    BYB["Bybit v5 Spot WS + REST\n(orderbook.50)"] --> ING
+    ING -->|"XADD market:quotes + HSET metadata"| REDIS[("Redis\n(arb_internal)")]
+    REDIS -->|"XREADGROUP / XACK"| ENG["engine\n(Strategy -> Risk -> Scheduler -> PaperExecutor)"]
+    ENG -->|"aiosqlite WAL"| DB[("SQLite\n(data/trades.db)")]
 ```
 
-| Service | Network | Responsibility |
-| :--- | :--- | :--- |
-| `redis` | `arb_internal` | In-memory event bus (`Redis Streams`) and live telemetry/rules cache |
-| `ingestor` | `arb_internal`, `arb_egress` | Connects to public Binance & Bybit WebSockets and public REST metadata endpoints |
-| `engine` | `arb_internal` | Maintains `MarketState`, evaluates spreads & risk gates, schedules simulated fills, persists trades to SQLite |
+## Core Design Choices
 
----
+- **Hexagonal Layout (`src/arb_bot/`)**: `core/` contains pure stdlib + `Decimal` domain logic (zero `float`, zero wall-clock `time`, zero logging/I/O, Pydantic restricted to `core/config.py`); `adapters/` implements Binance/Bybit WebSocket & public REST clients, `RedisBus`, `PaperExecutor`, and `SqliteRepository`; `services/` wires `ingestor`, `engine`, and the `admin` CLI.
+- **Strict `Decimal` Arithmetic**: All prices, volumes, spreads, fees, and P&L use `decimal.Decimal` end-to-end (quoted YAML strings in [config/config.yaml](config/config.yaml), `loads_decimal` JSON parsing, SQLite `TEXT` columns, and AST/token checks in `tests/`).
+- **Redis Streams Event Bus**: `ingestor` publishes L2 order books and quotes to `market:quotes` (`maxlen=10000`) alongside live latency telemetry, symbol trading rules, and wallet status hashes. `engine` consumes via `XREADGROUP` with per-event `XACK`, startup PEL draining, `NOGROUP` recovery, and backlog coalescing.
+- **Rootless Podman & Network Isolation**: Multi-stage `Containerfile` runs as non-root `USER 10001:10001` with `read_only: true`, `cap_drop: ALL`, and `no-new-privileges:true`. `redis` and `engine` attach only to `arb_internal` (`internal: true`, zero internet egress), while `ingestor` bridges `arb_internal` and `arb_egress`.
 
 ## Quick Start
 
-### Option 1: Rootless Podman (Recommended)
+### Rootless Podman
 
 ```bash
-# Build and start redis, ingestor, and engine
-podman compose up -d --build
+# Build and start redis, ingestor, and engine (--in-pod false avoids keep-id UID conflict with redis)
+podman-compose --in-pod false up -d --build
 
-# Follow engine logs
-podman compose logs -f engine
+# Inspect container health and follow engine logs
+podman ps
+podman logs --tail 50 -f crypto-arb-bot_engine_1
 
-# Stop the stack gracefully
-podman compose down
+# Stop the stack cleanly
+podman-compose --in-pod false down
 ```
 
-### Option 2: Local Development with `uv`
+### Local Development (`uv`)
 
-Requirements: Python `>=3.11,<3.14` and [`uv`](https://docs.astral.sh/uv/).
+Requirements: Python `>=3.11,<3.14` and `uv`.
 
 ```bash
-# Install dependencies
 uv sync
-
-# Run the test suite
+uv run ruff check .
+uv run mypy src
 uv run pytest -v
 ```
 
----
+Run services against a local Redis instance and use `arb_bot.services.admin` for reporting, pair inspection, or full state reset (inside Podman: `podman exec crypto-arb-bot_engine_1 python -m arb_bot.services.admin ...`):
 
-## Configuration
+```bash
+REDIS_URL=redis://localhost:6379/0 uv run python -m arb_bot.services.ingestor
+REDIS_URL=redis://localhost:6379/0 uv run python -m arb_bot.services.engine
 
-All runtime settings live in [`config/config.yaml`](config/config.yaml) (decimal values are quoted strings to prevent YAML `float` parsing). Key parameters include:
-
-- `mode`: Must remain `"shadow"` (enforced at startup).
-- `pairs`: 21 USDT spot pairs across majors, L1/L2, DeFi, and memecoins.
-- `risk`: `min_spread_pct` (`"0.06"`), `min_profit_threshold_usdt` (`"0.005"`), `slippage_buffer_bps` (`"2"`), `inventory_skew_max_bps` (`"8"`), `max_quote_age_ms` (`2000`), `max_quote_skew_ms` (`600`), `min_depth_multiplier` (`"1.5"`), `default_trade_size_usdt` (`"25.0"`), rate limits, and cooldowns.
-- `simulation`: L2 order book walking (`binance_realtime_bbo_overlay: true`), `limit_ioc` slippage (`"8"` bps), live latency mode (`latency_mode: "live"` with `RestLatencyProber`), feed health circuit breaker (`max_ws_rtt_ms: 1500`), exchange latency profiles, and wallet transfer checks.
-
----
-
-## Project Structure
-
-```text
-├── config/
-│   └── config.yaml           # Strategy, risk, paper wallet, and simulation settings
-├── docs/
-│   ├── ARCHITECTURE.md       # System architecture overview (EN)
-│   ├── MANUAL.md             # Full operations & troubleshooting manual (EN)
-│   ├── MARKET.md             # Market realism simulation & projections (EN)
-│   └── PLAN.md               # Implementation roadmap (EN)
-├── src/arb_bot/
-│   ├── core/                 # Domain models, interfaces, strategy, risk, latency & fill models
-│   ├── adapters/             # Binance/Bybit WS & REST, Redis Streams bus, PaperExecutor, SQLite
-│   └── services/             # ingestor, engine, and admin CLI entrypoints
-├── tests/                    # Unit, integration, simulation, and code-standard tests
-├── Containerfile             # Rootless container image definition
-├── docker-compose.yml        # Podman / Docker Compose stack with network isolation
-└── pyproject.toml            # Project metadata and uv dependencies
+uv run python -m arb_bot.services.admin profits
+uv run python -m arb_bot.services.admin trades --limit 20 --status full_arbitrage
+uv run python -m arb_bot.services.admin inspect-pair SOL/USDT --watch --interval 2
+uv run python -m arb_bot.services.admin reset
 ```
 
----
+All runtime parameters live in [config/config.yaml](config/config.yaml); the realism model and unit economics are documented in [docs/MARKET.md](docs/MARKET.md).
 
-## Documentation
+## Sample Output
 
-- [**Market Realism & Projections**](docs/MARKET.md) — Detailed breakdown of the latency, L2 fill, one-leg unwind, and fee/rebalance simulation model (English).
-- [**Operations Manual**](docs/MANUAL.md) — Container lifecycle, live monitoring, SQLite analytics queries, and troubleshooting (English).
-- [**Architecture**](docs/ARCHITECTURE.md) & [**Implementation Plan**](docs/PLAN.md) — Core design notes and phase checklist (English).
+```text
+=== Crypto Arb Bot — Profit Report (Shadow Mode) ===
+Total trades      : 42 (successful=38, failed=4 | full_arbitrage=38, one_leg_unwound=3, one_leg_failed=0, rejected_pre_trade=1)
+Gross PnL (USDT)  : 3.18420000
+Total fees (USDT) : 2.10480000
+Realized Arb PnL  : 1.07940000 USDT
+Rebalance Fees    : 0.30000000 USDT
+Net PnL (USDT)    : 0.77940000
+Execution Status  :
+  - full_arbitrage     : 38 (PnL: 1.19420000 USDT)
+  - one_leg_unwound    : 3 (PnL: -0.11480000 USDT)
+  - one_leg_failed     : 0 (PnL: 0 USDT)
+  - rejected_pre_trade : 1 (PnL: 0 USDT)
+Unrealized MTM PnL: 0.14250000 USDT
+Net Total Equity  : 5500.92190000 USDT (Initial: 5500.00000000 USDT)
+Net PnL by pair   :
+  - ARB/USDT: 0.31200000 USDT
+  - LINK/USDT: 0.24180000 USDT
+  - SOL/USDT: 0.52560000 USDT
+```
 
----
+## Limitations
 
-## Disclaimer
-
-This project is intended for **educational and research purposes only**. It simulates paper trading against public market data and does not provide financial advice or live trading functionality.
+- **Shadow Mode Only**: Simulates execution against public L2 streams and synthetic REST faults; no private order signing, user-data WebSocket streams, or live fills are implemented.
+- **Heuristic Queue Model**: `RealOrderBookFillModel` scales level-0 liquidity by L2 update rate rather than simulating true matching-engine FIFO queue priority.
+- **Unhedged Spot Inventory**: Holding spot balances across 21 altcoin pairs creates directional Mark-to-Market variance that can exceed realized arbitrage P&L.
+- **Bybit Public API Limits**: Bybit's public API lacks live withdrawal suspension switches and on-chain fee endpoints, so static `withdrawal_fee_overrides` and deposit-status inference are used.

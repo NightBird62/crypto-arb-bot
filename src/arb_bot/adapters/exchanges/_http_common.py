@@ -17,8 +17,6 @@ from arb_bot.core.types import ExchangeId
 
 
 class ExchangeQuarantinedError(aiohttp.ClientError):
-    """Raised when an exchange REST endpoint is temporarily quarantined after HTTP 429 or 418."""
-
     def __init__(self, exchange: ExchangeId, status: int, remaining_ms: int) -> None:
         self.exchange = exchange
         self.status = status
@@ -35,7 +33,6 @@ def loads_decimal(raw: str | bytes) -> Any:
 
 
 def parse_json_object(raw: str | bytes) -> dict[str, Any] | None:
-    """Safely decode a JSON object mapping with exact Decimal float parsing, or return None."""
     try:
         payload = loads_decimal(raw)
     except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError, InvalidOperation):
@@ -43,12 +40,7 @@ def parse_json_object(raw: str | bytes) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def compute_ntp_clock_offset_ms(
-    local_send_ms: int,
-    rtt_ms: int,
-    server_time_ms: int,
-) -> int:
-    """Compute NTP-style midpoint exchange clock offset: server_time - (local_send + rtt // 2)."""
+def compute_ntp_clock_offset_ms(local_send_ms: int, rtt_ms: int, server_time_ms: int) -> int:
     return server_time_ms - (local_send_ms + (rtt_ms // 2))
 
 
@@ -97,7 +89,6 @@ async def close_owned_session(
     session: aiohttp.ClientSession | None,
     external_session: aiohttp.ClientSession | None,
 ) -> None:
-    """Close `session` only when owned by the adapter (not externally injected)."""
     if session is not None and session is not external_session and not session.closed:
         await session.close()
         if sys.platform == "win32":
@@ -110,7 +101,6 @@ def parse_retry_after_ms(
     default_ms: int,
     max_ms: int = 300_000,
 ) -> int:
-    """Extract `Retry-After` header duration in milliseconds, clamped to `[100, max_ms]`."""
     if headers is None:
         return default_ms
     raw: Any = None
@@ -126,8 +116,7 @@ def parse_retry_after_ms(
         return default_ms
     if not seconds.is_finite() or seconds <= Decimal("0"):
         return default_ms
-    parsed_ms = int(seconds * Decimal("1000"))
-    return max(100, min(max_ms, parsed_ms))
+    return max(100, min(max_ms, int(seconds * Decimal("1000"))))
 
 
 def compute_jittered_backoff_ms(
@@ -137,7 +126,6 @@ def compute_jittered_backoff_ms(
     max_ms: int,
     rng: random.Random | None = None,
 ) -> int:
-    """Compute exponential backoff `base_ms * 2^attempt` with +/-25% jitter, capped at `max_ms`."""
     raw_ms = min(max_ms, max(50, base_ms * (1 << max(0, min(attempt, 16)))))
     rand_fn = rng.uniform if rng is not None else random.uniform
     jittered = int(raw_ms * rand_fn(0.75, 1.25))
@@ -178,7 +166,6 @@ class ExchangeHttpBackoffGate:
         self._entries: dict[ExchangeId, _QuarantineEntry] = {}
 
     def remaining_quarantine_ms(self, exchange: ExchangeId, *, now_ms: int | None = None) -> int:
-        """Return remaining quarantine milliseconds for `exchange`, or 0 when clear."""
         entry = self._entries.get(exchange)
         if entry is None or entry.until_ms <= 0:
             return 0
@@ -186,14 +173,12 @@ class ExchangeHttpBackoffGate:
         return max(0, entry.until_ms - current)
 
     def assert_not_quarantined(self, exchange: ExchangeId, *, now_ms: int | None = None) -> None:
-        """Raise `ExchangeQuarantinedError` if `exchange` is under an active 429/418 cooldown."""
         remaining = self.remaining_quarantine_ms(exchange, now_ms=now_ms)
         if remaining > 0:
             entry = self._entries[exchange]
             raise ExchangeQuarantinedError(exchange, entry.last_status, remaining)
 
     def record_success(self, exchange: ExchangeId) -> None:
-        """Clear strike counters and expired quarantines upon a 2xx response."""
         entry = self._entries.get(exchange)
         if entry is not None:
             entry.until_ms = 0
@@ -209,64 +194,38 @@ class ExchangeHttpBackoffGate:
         *,
         now_ms: int | None = None,
     ) -> int:
-        """Record an HTTP error status and return recommended backoff delay in milliseconds."""
         current = now_ms if now_ms is not None else self._now_ms_fn()
         entry = self._entries.setdefault(exchange, _QuarantineEntry())
         entry.last_status = status
 
-        if status == 418:
+        if status in (418, 429):
             attempt = entry.rate_limit_strikes
             entry.rate_limit_strikes += 1
-            fallback = compute_jittered_backoff_ms(
-                self._base_418_ms,
-                attempt,
-                max_ms=self._max_418_ms,
-                rng=self._rng,
-            )
-            delay_ms = parse_retry_after_ms(
-                headers,
-                default_ms=fallback,
-                max_ms=self._max_418_ms,
-            )
+            base_ms = self._base_418_ms if status == 418 else self._base_429_ms
+            max_ms = self._max_418_ms if status == 418 else self._max_429_ms
+            fallback = compute_jittered_backoff_ms(base_ms, attempt, max_ms=max_ms, rng=self._rng)
+            delay_ms = parse_retry_after_ms(headers, default_ms=fallback, max_ms=max_ms)
             entry.until_ms = max(entry.until_ms, current + delay_ms)
-            logger.error(
-                "HTTP 418 IP auto-ban detected on {}! Quarantining REST calls for {}ms",
-                exchange.value,
-                delay_ms,
-            )
-            return delay_ms
-
-        if status == 429:
-            attempt = entry.rate_limit_strikes
-            entry.rate_limit_strikes += 1
-            fallback = compute_jittered_backoff_ms(
-                self._base_429_ms,
-                attempt,
-                max_ms=self._max_429_ms,
-                rng=self._rng,
-            )
-            delay_ms = parse_retry_after_ms(
-                headers,
-                default_ms=fallback,
-                max_ms=self._max_429_ms,
-            )
-            entry.until_ms = max(entry.until_ms, current + delay_ms)
-            logger.warning(
-                "HTTP 429 rate limit on {}; backing off REST calls for {}ms (strike={})",
-                exchange.value,
-                delay_ms,
-                entry.rate_limit_strikes,
-            )
+            if status == 418:
+                logger.error(
+                    "HTTP 418 IP auto-ban detected on {}! Quarantining REST calls for {}ms",
+                    exchange.value,
+                    delay_ms,
+                )
+            else:
+                logger.warning(
+                    "HTTP 429 rate limit on {}; backing off REST calls for {}ms (strike={})",
+                    exchange.value,
+                    delay_ms,
+                    entry.rate_limit_strikes,
+                )
             return delay_ms
 
         if 500 <= status < 600:
             attempt = entry.server_error_strikes
             entry.server_error_strikes += 1
             delay_ms = compute_jittered_backoff_ms(
-                self._base_5xx_ms,
-                attempt,
-                max_ms=self._max_5xx_ms,
-                rng=self._rng,
+                self._base_5xx_ms, attempt, max_ms=self._max_5xx_ms, rng=self._rng
             )
             logger.warning(
                 "HTTP {} server error on {}; backoff={}ms (strike={})",

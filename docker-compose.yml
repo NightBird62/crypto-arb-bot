@@ -1,13 +1,33 @@
 services:
   redis:
-    image: docker.io/library/redis:7-alpine
+    image: docker.io/library/redis:7.4-alpine
     restart: unless-stopped
     user: "999:999"
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    command:
+      - "redis-server"
+      - "--save"
+      - ""
+      - "--appendonly"
+      - "no"
+      - "--maxmemory"
+      - "256mb"
+      - "--maxmemory-policy"
+      - "noeviction"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    mem_limit: 384m
+    cpus: "0.5"
+    pids_limit: 128
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - arb_internal
     healthcheck:
@@ -17,50 +37,96 @@ services:
       retries: 5
 
   ingestor:
+    image: localhost/crypto-arb-bot:0.1
     build:
       context: .
       dockerfile: Containerfile
     command: ["python", "-m", "arb_bot.services.ingestor"]
     restart: unless-stopped
     userns_mode: "keep-id:uid=10001,gid=10001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 128
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       redis:
         condition: service_healthy
     environment:
       CONFIG_PATH: "/app/config/config.yaml"
       REDIS_URL: "redis://redis:6379/0"
+      HEALTHCHECK_FILE: "/tmp/ingestor.healthy"
     volumes:
       - ./config:/app/config:ro,Z
     networks:
       - arb_internal
       - arb_egress
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import os, time, sys; p = os.environ['HEALTHCHECK_FILE']; sys.exit(0 if os.path.exists(p) and (time.time() - os.path.getmtime(p)) < 30 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
   engine:
+    image: localhost/crypto-arb-bot:0.1
     build:
       context: .
       dockerfile: Containerfile
     command: ["python", "-m", "arb_bot.services.engine"]
     restart: unless-stopped
     userns_mode: "keep-id:uid=10001,gid=10001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 128
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       redis:
         condition: service_healthy
     environment:
       CONFIG_PATH: "/app/config/config.yaml"
       REDIS_URL: "redis://redis:6379/0"
+      HEALTHCHECK_FILE: "/tmp/engine.healthy"
     volumes:
       - ./config:/app/config:ro,Z
       - ./data:/app/data:Z
     networks:
       - arb_internal
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import os, time, sys; p = os.environ['HEALTHCHECK_FILE']; sys.exit(0 if os.path.exists(p) and (time.time() - os.path.getmtime(p)) < 30 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 25s
 
 networks:
   # Isolated internal network for Redis <-> Ingestor <-> Engine communication

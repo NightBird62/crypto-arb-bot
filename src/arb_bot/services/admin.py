@@ -1,4 +1,4 @@
-"""On-demand profit reporting, pair inspection, and full program reset utilities/CLI."""
+"""On-demand profit reporting, pair inspection, and full state reset CLI."""
 
 import argparse
 import asyncio
@@ -21,49 +21,28 @@ from arb_bot.adapters.storage.sqlite_repo import SqliteRepository
 from arb_bot.clock import now_ms as clock_now_ms
 from arb_bot.core.config import AppConfig
 from arb_bot.core.errors import BusError
-from arb_bot.core.exchange_rules import (
-    CoinTransferRules,
-    ExchangeRulesRegistry,
-)
+from arb_bot.core.exchange_rules import CoinTransferRules, ExchangeRulesRegistry
 from arb_bot.core.interfaces import ExecutionEngine, MessageBus, TradeRepository
 from arb_bot.core.market_state import MarketState
 from arb_bot.core.models import ExecutionResult, ProfitSummary, Quote
 from arb_bot.core.risk import RiskManager
 from arb_bot.core.strategy import ArbitrageStrategy
-from arb_bot.core.types import (
-    HUNDRED,
-    ZERO,
-    ExchangeId,
-    ExecutionStatus,
-    normalize_pair,
-)
+from arb_bot.core.types import HUNDRED, ZERO, ExchangeId, ExecutionStatus, normalize_pair
 from arb_bot.services.wiring import build_populated_rules_registry
 
 
 def _load_optional_app_config(config_path: str | Path) -> AppConfig:
     path = Path(config_path)
-    if not path.exists():
-        return AppConfig()
-    return load_app_config(path)
+    return load_app_config(path) if path.exists() else AppConfig()
 
 
 def _load_runtime_settings(config_path: str | Path) -> tuple[str, str, str]:
-    """Resolve `(db_path, redis_url, stream_name)` from config and environment."""
     cfg = _load_optional_app_config(config_path)
-    db_path = os.environ.get("DB_PATH") or cfg.storage.db_path
-    redis_url = os.environ.get("REDIS_URL") or cfg.redis.url
-    stream_name = cfg.redis.stream
-    return db_path, redis_url, stream_name
-
-
-async def _load_optional_app_config_async(config_path: str | Path) -> AppConfig:
-    """Offload synchronous YAML config loading to a worker thread."""
-    return await asyncio.to_thread(_load_optional_app_config, config_path)
-
-
-async def _load_runtime_settings_async(config_path: str | Path) -> tuple[str, str, str]:
-    """Offload synchronous runtime settings resolution to a worker thread."""
-    return await asyncio.to_thread(_load_runtime_settings, config_path)
+    return (
+        os.environ.get("DB_PATH") or cfg.storage.db_path,
+        os.environ.get("REDIS_URL") or cfg.redis.url,
+        cfg.redis.stream,
+    )
 
 
 async def calculate_profits(
@@ -72,14 +51,12 @@ async def calculate_profits(
     *,
     repository: TradeRepository | None = None,
 ) -> ProfitSummary:
-    """Calculate cumulative exact Decimal profits from the TradeRepository port."""
-    default_db_path, _, _ = await _load_runtime_settings_async(config_path)
-    resolved_db = str(db_path) if db_path is not None else default_db_path
-
     if repository is not None:
         return await repository.get_profit_summary()
-
-    repo: TradeRepository = SqliteRepository(db_path=resolved_db)
+    default_db_path, _, _ = await asyncio.to_thread(_load_runtime_settings, config_path)
+    repo: TradeRepository = SqliteRepository(
+        db_path=str(db_path) if db_path is not None else default_db_path
+    )
     await repo.initialize()
     try:
         return await repo.get_profit_summary()
@@ -88,7 +65,6 @@ async def calculate_profits(
 
 
 def format_profit_report(summary: ProfitSummary) -> str:
-    """Format a human-readable profit summary report preserving exact Decimal digits."""
     full_pnl = summary.pnl_by_status.get(ExecutionStatus.FULL_ARBITRAGE, ZERO)
     unwound_pnl = summary.pnl_by_status.get(ExecutionStatus.ONE_LEG_UNWOUND, ZERO)
     failed_pnl = summary.pnl_by_status.get(ExecutionStatus.ONE_LEG_FAILED, ZERO)
@@ -118,12 +94,10 @@ def format_profit_report(summary: ProfitSummary) -> str:
         snap = summary.latest_snapshot
         lines.append(f"Unrealized MTM PnL: {snap.unrealized_inventory_pnl_usdt} USDT")
         lines.append(
-            f"Net Total Equity  : {snap.total_equity_usdt} USDT "
-            f"(Initial: {snap.initial_equity_usdt} USDT)"
+            f"Net Total Equity  : {snap.total_equity_usdt} USDT (Initial: {snap.initial_equity_usdt} USDT)"
         )
     else:
-        lines.append("Unrealized MTM PnL: n/a (no MTM snapshot recorded)")
-        lines.append("Net Total Equity  : n/a")
+        lines.extend(["Unrealized MTM PnL: n/a (no MTM snapshot recorded)", "Net Total Equity  : n/a"])
     if summary.pnl_by_pair:
         lines.append("Net PnL by pair   :")
         for pair in sorted(summary.pnl_by_pair):
@@ -141,17 +115,16 @@ async def fetch_recent_trades(
     status: ExecutionStatus | str | None = None,
     repository: TradeRepository | None = None,
 ) -> list[ExecutionResult]:
-    """Fetch recent trades from TradeRepository with optional ExecutionStatus filter."""
     if limit <= 0:
         return []
     status_filter = ExecutionStatus.parse(status) if status is not None else None
-
     if repository is not None:
         return await repository.get_recent_trades(limit, status=status_filter)
 
-    default_db_path, _, _ = await _load_runtime_settings_async(config_path)
-    resolved_db = str(db_path) if db_path is not None else default_db_path
-    repo: TradeRepository = SqliteRepository(db_path=resolved_db)
+    default_db_path, _, _ = await asyncio.to_thread(_load_runtime_settings, config_path)
+    repo: TradeRepository = SqliteRepository(
+        db_path=str(db_path) if db_path is not None else default_db_path
+    )
     await repo.initialize()
     try:
         return await repo.get_recent_trades(limit, status=status_filter)
@@ -160,7 +133,6 @@ async def fetch_recent_trades(
 
 
 def format_trades_report(trades: Sequence[ExecutionResult]) -> str:
-    """Format persisted ExecutionResult rows with explicit execution status."""
     lines = ["=== Crypto Arb Bot — Recent Trades (Shadow Mode) ==="]
     if not trades:
         lines.append("(no trades recorded)")
@@ -171,56 +143,23 @@ def format_trades_report(trades: Sequence[ExecutionResult]) -> str:
         f"{'Status':<18} | {'Ok':<3} | {'Volume':<14} | {'Buy':<12} | "
         f"{'Sell':<12} | {'Fees':<12} | {'Net PnL':<14} | {'Code / Details'}"
     )
-    lines.append(header)
-    lines.append("-" * len(header))
+    lines.extend([header, "-" * len(header)])
     for trade in trades:
         secs, ms = divmod(trade.timestamp_ms, 1000)
-        ts_str = (
-            f"{datetime.fromtimestamp(secs, tz=UTC).strftime('%Y-%m-%d %H:%M:%S')}.{ms:03d}"
-        )
+        ts_str = f"{datetime.fromtimestamp(secs, tz=UTC).strftime('%Y-%m-%d %H:%M:%S')}.{ms:03d}"
         route = f"{trade.buy_exchange.value}->{trade.sell_exchange.value}"
-        ok_str = "yes" if trade.success else "no"
         code_part = trade.error_code.value if trade.error_code is not None else "-"
         details = f"{code_part}: {trade.error_message}" if trade.error_message else code_part
         lines.append(
             f"{ts_str:<23} | {trade.pair:<11} | {route:<16} | "
-            f"{trade.status.value:<18} | {ok_str:<3} | {trade.volume!s:<14} | "
+            f"{trade.status.value:<18} | {'yes' if trade.success else 'no':<3} | {trade.volume!s:<14} | "
             f"{trade.executed_buy_price!s:<12} | {trade.executed_sell_price!s:<12} | "
             f"{trade.fees_total_usdt!s:<12} | {trade.net_pnl_usdt!s:<14} | {details}"
         )
     return "\n".join(lines)
 
 
-async def print_trades(
-    db_path: str | Path | None = None,
-    config_path: str | Path = "config/config.yaml",
-    *,
-    limit: int = 20,
-    status: ExecutionStatus | str | None = None,
-) -> list[ExecutionResult]:
-    """Fetch recent trades and print the formatted table on demand."""
-    trades = await fetch_recent_trades(
-        db_path=db_path,
-        config_path=config_path,
-        limit=limit,
-        status=status,
-    )
-    print(format_trades_report(trades))
-    return trades
-
-
-async def print_profits(
-    db_path: str | Path | None = None,
-    config_path: str | Path = "config/config.yaml",
-) -> ProfitSummary:
-    """Compute cumulative profits and print the formatted report on demand."""
-    summary = await calculate_profits(db_path=db_path, config_path=config_path)
-    print(format_profit_report(summary))
-    return summary
-
-
 def _signal_running_engine_reset() -> bool:
-    """Send SIGHUP to any running `arb_bot.services.engine` process to reset RAM & reload config."""
     if not hasattr(signal, "SIGHUP"):
         return False
     sighup = signal.SIGHUP
@@ -230,26 +169,28 @@ def _signal_running_engine_reset() -> bool:
         return False
 
     candidate_pids: list[int] = [1]
-    try:
+    with contextlib.suppress(OSError):
         for entry in proc_root.iterdir():
             if entry.name.isdigit():
                 pid = int(entry.name)
                 if pid not in (1, my_pid):
                     candidate_pids.append(pid)
-    except OSError:
-        pass
 
     signaled = False
     for pid in candidate_pids:
         if pid == my_pid:
             continue
-        cmdline_path = proc_root / str(pid) / "cmdline"
         try:
-            raw = cmdline_path.read_bytes()
+            raw = (proc_root / str(pid) / "cmdline").read_bytes()
         except OSError:
             continue
-        cmdline = raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore")
-        if "arb_bot.services.engine" not in cmdline:
+        args = [part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part]
+        is_engine_module = any(
+            args[i] == "-m" and i + 1 < len(args) and args[i + 1] == "arb_bot.services.engine"
+            for i in range(len(args))
+        )
+        is_engine_script = any(arg.endswith("arb_bot/services/engine.py") for arg in args[1:])
+        if not (is_engine_module or is_engine_script):
             continue
         try:
             os.kill(pid, sighup)
@@ -273,8 +214,9 @@ async def reset_program(
     repository: TradeRepository | None = None,
     bus: MessageBus | None = None,
 ) -> dict[str, Any]:
-    """Reset persisted database records, profit counter, Redis stream, and in-memory state."""
-    default_db, default_redis_url, default_stream = await _load_runtime_settings_async(config_path)
+    default_db, default_redis_url, default_stream = await asyncio.to_thread(
+        _load_runtime_settings, config_path
+    )
     resolved_db = str(db_path) if db_path is not None else default_db
     resolved_redis_url = redis_url if redis_url is not None else default_redis_url
     resolved_stream = stream_name if stream_name is not None else default_stream
@@ -299,11 +241,7 @@ async def reset_program(
             await active_bus.clear_stream()
             redis_cleared = True
         except (BusError, OSError) as exc:
-            logger.warning(
-                "Skipped Redis stream reset ({}): {}",
-                resolved_redis_url,
-                exc,
-            )
+            logger.warning("Skipped Redis stream reset ({}): {}", resolved_redis_url, exc)
         finally:
             if owns_bus:
                 try:
@@ -319,7 +257,6 @@ async def reset_program(
         risk_manager.reset()
 
     engine_signaled = await asyncio.to_thread(_signal_running_engine_reset) if notify_engine else False
-
     return {
         "db_path": resolved_db,
         "deleted_trades": deleted_trades,
@@ -333,8 +270,7 @@ def _format_ts_ms(ts_ms: int | None) -> str:
     if ts_ms is None or ts_ms <= 0:
         return "n/a"
     secs, ms = divmod(ts_ms, 1000)
-    dt = datetime.fromtimestamp(secs, tz=UTC)
-    return f"{ts_ms} ({dt.strftime('%H:%M:%S')}.{ms:03d} UTC)"
+    return f"{ts_ms} ({datetime.fromtimestamp(secs, tz=UTC).strftime('%H:%M:%S')}.{ms:03d} UTC)"
 
 
 def _wallet_source_info(exchange: ExchangeId, from_redis: bool) -> str:
@@ -351,8 +287,6 @@ def _wallet_source_info(exchange: ExchangeId, from_redis: bool) -> str:
 
 @dataclass(frozen=True, slots=True)
 class RouteInspectionEntry:
-    """Single directional route metrics and transfer eligibility row."""
-
     route: str
     buy_ask: Decimal | None
     sell_bid: Decimal | None
@@ -365,8 +299,6 @@ class RouteInspectionEntry:
 
 @dataclass(frozen=True, slots=True)
 class PairInspectionSnapshot:
-    """Typed inspection payload for terminal rendering and diagnostics."""
-
     pair: str
     asset: str
     now_ms: int
@@ -413,9 +345,8 @@ async def _fetch_cached_from_redis(
         for q, _ in events:
             if q.symbol.upper() == norm_pair:
                 quotes[q.exchange] = q
-        fetched_wallets = await bus.fetch_wallet_statuses()
         _bucket_wallet_rules(
-            fetched_wallets,
+            await bus.fetch_wallet_statuses(),
             base_asset=base_asset,
             quote_asset=quote_asset,
             wallets=wallets,
@@ -423,8 +354,7 @@ async def _fetch_cached_from_redis(
         )
         if clock_offsets_ms is not None:
             try:
-                telemetries = await bus.fetch_exchange_telemetries()
-                for ex_id, telem in telemetries.items():
+                for ex_id, telem in (await bus.fetch_exchange_telemetries()).items():
                     if telem.clock_offset_ms is not None:
                         clock_offsets_ms[ex_id] = telem.clock_offset_ms
             except (BusError, OSError, ValueError) as exc:
@@ -492,11 +422,8 @@ async def _collect_pair_market_and_wallets(
             elif rest_quotes:
                 quote_source = "RedisBus + PublicExchangeRestClient (mixed)"
         if missing_wallet_ex:
-            rest_wallets = await rest_client.fetch_wallet_statuses(
-                missing_wallet_ex, [norm_pair]
-            )
             _bucket_wallet_rules(
-                rest_wallets,
+                await rest_client.fetch_wallet_statuses(missing_wallet_ex, [norm_pair]),
                 base_asset=base_asset,
                 quote_asset=quote_asset,
                 wallets=wallets,
@@ -521,13 +448,9 @@ def _build_route_inspection_entries(
         for sell_ex in exchanges:
             if buy_ex == sell_ex:
                 continue
-            bq = quotes.get(buy_ex)
-            sq = quotes.get(sell_ex)
+            bq, sq = quotes.get(buy_ex), quotes.get(sell_ex)
             xfer_res = registry.is_pair_transferable(
-                pair=norm_pair,
-                buy_exchange=buy_ex,
-                sell_exchange=sell_ex,
-                require_known_wallets=True,
+                pair=norm_pair, buy_exchange=buy_ex, sell_exchange=sell_ex, require_known_wallets=True
             )
             fee_buy = strategy.get_taker_fee(buy_ex)
             fee_sell = strategy.get_taker_fee(sell_ex)
@@ -547,19 +470,14 @@ def _build_route_inspection_entries(
                 )
                 continue
 
-            gross_pct = strategy.calculate_gross_spread(bq.ask_price, sq.bid_price) * HUNDRED
-            net_pct = (
-                strategy.calculate_net_spread(bq.ask_price, sq.bid_price, fee_buy, fee_sell)
-                * HUNDRED
-            )
             routes.append(
                 RouteInspectionEntry(
                     route=f"{buy_ex}->{sell_ex}",
                     buy_ask=bq.ask_price,
                     sell_bid=sq.bid_price,
-                    gross_pct=gross_pct,
+                    gross_pct=strategy.calculate_gross_spread(bq.ask_price, sq.bid_price) * HUNDRED,
                     fees_pct=fees_pct,
-                    net_pct=net_pct,
+                    net_pct=strategy.calculate_net_spread(bq.ask_price, sq.bid_price, fee_buy, fee_sell) * HUNDRED,
                     transferable=xfer_res.allowed,
                     block_reason=xfer_res.reason,
                 )
@@ -574,12 +492,12 @@ async def inspect_pair_snapshot(
     redis_url: str | None = None,
     live_rest: bool = False,
 ) -> PairInspectionSnapshot:
-    """Collect live quotes, spreads, and wallet transfer status for `pair` without blocking Engine."""
     norm_pair = normalize_pair(pair)
     base_asset, quote_asset = norm_pair.split("/", 1)
-    app_cfg = await _load_optional_app_config_async(config_path)
-    resolved_redis_url = redis_url if redis_url is not None else (os.environ.get("REDIS_URL") or app_cfg.redis.url)
-    stream_name = app_cfg.redis.stream
+    app_cfg = await asyncio.to_thread(_load_optional_app_config, config_path)
+    resolved_redis_url = (
+        redis_url if redis_url is not None else (os.environ.get("REDIS_URL") or app_cfg.redis.url)
+    )
 
     exchanges = tuple(app_cfg.exchanges)
     strategy = ArbitrageStrategy(
@@ -595,29 +513,22 @@ async def inspect_pair_snapshot(
             quote_asset=quote_asset,
             exchanges=exchanges,
             resolved_redis_url=resolved_redis_url,
-            stream_name=stream_name,
+            stream_name=app_cfg.redis.stream,
             live_rest=live_rest,
         )
     )
 
     registry = build_populated_rules_registry(app_cfg)
-    for w in wallets.values():
-        registry.update_wallet_rules(w)
-    for w in quote_wallets.values():
+    for w in (*wallets.values(), *quote_wallets.values()):
         registry.update_wallet_rules(w)
 
-    now_ms = clock_now_ms()
     routes = _build_route_inspection_entries(
-        norm_pair=norm_pair,
-        exchanges=exchanges,
-        quotes=quotes,
-        strategy=strategy,
-        registry=registry,
+        norm_pair=norm_pair, exchanges=exchanges, quotes=quotes, strategy=strategy, registry=registry
     )
     return PairInspectionSnapshot(
         pair=norm_pair,
         asset=base_asset,
-        now_ms=now_ms,
+        now_ms=clock_now_ms(),
         exchanges=exchanges,
         quotes=quotes,
         quote_source=quote_source,
@@ -629,7 +540,6 @@ async def inspect_pair_snapshot(
 
 
 def format_pair_inspection(snapshot: PairInspectionSnapshot) -> str:
-    """Format live market quotes, spreads, and wallet transfer status as readable terminal tables."""
     lines: list[str] = [
         f"=== Live Market & Wallet Inspector: {snapshot.pair} ===",
         f"Checked at   : {_format_ts_ms(snapshot.now_ms)}",
@@ -642,45 +552,35 @@ def format_pair_inspection(snapshot: PairInspectionSnapshot) -> str:
     for ex in snapshot.exchanges:
         q = snapshot.quotes.get(ex)
         if q is None:
-            lines.append(
-                f"{ex.value:<10} | {'(no data)':<18} | {'(no data)':<18} | {'n/a':<28} | {'n/a':>10}"
-            )
+            lines.append(f"{ex.value:<10} | {'(no data)':<18} | {'(no data)':<18} | {'n/a':<28} | {'n/a':>10}")
         else:
-            normalized_ts_ms = q.timestamp_ms - snapshot.clock_offsets_ms.get(ex, 0)
-            age_ms = snapshot.now_ms - normalized_ts_ms
+            norm_ts = q.timestamp_ms - snapshot.clock_offsets_ms.get(ex, 0)
             lines.append(
                 f"{ex.value:<10} | {q.bid_price!s:<18} | {q.ask_price!s:<18} | "
-                f"{_format_ts_ms(normalized_ts_ms):<28} | {age_ms:>10}"
+                f"{_format_ts_ms(norm_ts):<28} | {snapshot.now_ms - norm_ts:>10}"
             )
 
-    lines.extend(
-        [
-            "",
-            "[2] Arbitrage Spreads (Decimal)",
-            f"{'Route':<18} | {'Buy Ask':<14} | {'Sell Bid':<14} | {'Gross %':>10} | {'Fees %':>8} | {'Net %':>10}",
-            "-" * 88,
-        ]
-    )
+    lines.extend([
+        "",
+        "[2] Arbitrage Spreads (Decimal)",
+        f"{'Route':<18} | {'Buy Ask':<14} | {'Sell Bid':<14} | {'Gross %':>10} | {'Fees %':>8} | {'Net %':>10}",
+        "-" * 88,
+    ])
     for r in snapshot.routes:
         if r.gross_pct is None or r.net_pct is None:
-            lines.append(
-                f"{r.route:<18} | {'n/a':<14} | {'n/a':<14} | {'n/a':>10} | "
-                f"{r.fees_pct:>7.4f}% | {'n/a':>10}"
-            )
+            lines.append(f"{r.route:<18} | {'n/a':<14} | {'n/a':<14} | {'n/a':>10} | {r.fees_pct:>7.4f}% | {'n/a':>10}")
         else:
             lines.append(
                 f"{r.route:<18} | {r.buy_ask!s:<14} | {r.sell_bid!s:<14} | "
                 f"{r.gross_pct:>9.4f}% | {r.fees_pct:>7.4f}% | {r.net_pct:>9.4f}%"
             )
 
-    lines.extend(
-        [
-            "",
-            f"[3] Wallet & Transfer Status ({snapshot.asset})",
-            f"{'Exchange':<10} | {'Deposit':<12} | {'Withdraw':<22} | {'Last Verified':<28} | {'Source'}",
-            "-" * 120,
-        ]
-    )
+    lines.extend([
+        "",
+        f"[3] Wallet & Transfer Status ({snapshot.asset})",
+        f"{'Exchange':<10} | {'Deposit':<12} | {'Withdraw':<22} | {'Last Verified':<28} | {'Source'}",
+        "-" * 120,
+    ])
     for ex in snapshot.exchanges:
         w = snapshot.wallets.get(ex)
         src = _wallet_source_info(ex, snapshot.wallet_from_redis and w is not None)
@@ -691,19 +591,15 @@ def format_pair_inspection(snapshot: PairInspectionSnapshot) -> str:
         wd_str = (
             ("Active" if w.withdraw_enabled else "Suspended")
             if w.withdraw_status_known
-            else f"{'Active' if w.deposit_enabled else 'Suspended'} (mirrors Deposit)"
+            else f"{dep_str} (mirrors Deposit)"
         )
-        lines.append(
-            f"{ex.value:<10} | {dep_str:<12} | {wd_str:<22} | {_format_ts_ms(w.updated_at_ms):<28} | {src}"
-        )
+        lines.append(f"{ex.value:<10} | {dep_str:<12} | {wd_str:<22} | {_format_ts_ms(w.updated_at_ms):<28} | {src}")
 
     if snapshot.routes:
         lines.extend(["", "[4] Route Execution Eligibility"])
         for r in snapshot.routes:
-            if r.transferable:
-                lines.append(f"  - {r.route}: ALLOWED (transfers open)")
-            else:
-                lines.append(f"  - {r.route}: BLOCKED ({r.block_reason})")
+            status_str = "ALLOWED (transfers open)" if r.transferable else f"BLOCKED ({r.block_reason})"
+            lines.append(f"  - {r.route}: {status_str}")
 
     return "\n".join(lines)
 
@@ -717,13 +613,9 @@ async def inspect_pair_cli(
     watch: bool = False,
     interval_s: int = 2,
 ) -> None:
-    """Run single-shot or periodic live market and wallet inspection for `pair`."""
     while True:
         snapshot = await inspect_pair_snapshot(
-            pair,
-            config_path=config_path,
-            redis_url=redis_url,
-            live_rest=live_rest,
+            pair, config_path=config_path, redis_url=redis_url, live_rest=live_rest
         )
         print(format_pair_inspection(snapshot))
         if not watch:
@@ -742,25 +634,13 @@ def _build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("CONFIG_PATH", "config/config.yaml"),
         help="Path to YAML configuration file.",
     )
-    parser.add_argument(
-        "--db-path",
-        default=None,
-        help="Override SQLite database path.",
-    )
+    parser.add_argument("--db-path", default=None, help="Override SQLite database path.")
 
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("profits", help="Count and print realized profits on demand.")
 
-    trades_parser = subparsers.add_parser(
-        "trades",
-        help="List recent persisted trades with explicit execution status.",
-    )
-    trades_parser.add_argument(
-        "--limit",
-        type=int,
-        default=20,
-        help="Maximum number of recent trades to display (default: 20).",
-    )
+    trades_parser = subparsers.add_parser("trades", help="List recent persisted trades.")
+    trades_parser.add_argument("--limit", type=int, default=20, help="Max trades to display (default: 20).")
     trades_parser.add_argument(
         "--status",
         choices=[s.value for s in ExecutionStatus],
@@ -768,74 +648,39 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Filter trades by explicit ExecutionStatus.",
     )
 
-    reset_parser = subparsers.add_parser(
-        "reset",
-        help="Delete all DB trades, zero profit counter, and reset state.",
-    )
-    reset_parser.add_argument(
-        "--no-redis",
-        action="store_true",
-        help="Skip clearing the Redis market:quotes stream.",
-    )
+    reset_parser = subparsers.add_parser("reset", help="Delete DB trades and reset state.")
+    reset_parser.add_argument("--no-redis", action="store_true", help="Skip clearing Redis stream.")
 
     inspect_parser = subparsers.add_parser(
-        "inspect-pair",
-        aliases=["monitor"],
-        help="Inspect live quotes, spreads, and wallet transfer status for a pair.",
+        "inspect-pair", aliases=["monitor"], help="Inspect live quotes, spreads, and wallet status."
     )
-    inspect_parser.add_argument(
-        "pair",
-        help="Trading pair to inspect (e.g. SOL/USDT, RUNE/USDT).",
-    )
-    inspect_parser.add_argument(
-        "--redis-url",
-        default=None,
-        help="Override Redis URL for reading cached market/wallet state.",
-    )
-    inspect_parser.add_argument(
-        "--live-rest",
-        action="store_true",
-        help="Query public exchange REST APIs directly instead of Redis.",
-    )
-    inspect_parser.add_argument(
-        "--watch",
-        action="store_true",
-        help="Continuously refresh inspection output.",
-    )
-    inspect_parser.add_argument(
-        "--interval",
-        type=int,
-        default=2,
-        help="Refresh interval in seconds when --watch is enabled (default: 2).",
-    )
+    inspect_parser.add_argument("pair", help="Trading pair (e.g. SOL/USDT).")
+    inspect_parser.add_argument("--redis-url", default=None, help="Override Redis URL.")
+    inspect_parser.add_argument("--live-rest", action="store_true", help="Query public REST directly.")
+    inspect_parser.add_argument("--watch", action="store_true", help="Continuously refresh output.")
+    inspect_parser.add_argument("--interval", type=int, default=2, help="Refresh interval seconds.")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point for on-demand profit inspection and full program reset."""
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-
+    args = _build_parser().parse_args(argv)
     match args.command:
         case "profits":
-            asyncio.run(print_profits(db_path=args.db_path, config_path=args.config))
+            summary = asyncio.run(calculate_profits(db_path=args.db_path, config_path=args.config))
+            print(format_profit_report(summary))
             return 0
         case "trades":
-            asyncio.run(
-                print_trades(
-                    db_path=args.db_path,
-                    config_path=args.config,
-                    limit=args.limit,
-                    status=args.status,
+            trades = asyncio.run(
+                fetch_recent_trades(
+                    db_path=args.db_path, config_path=args.config, limit=args.limit, status=args.status
                 )
             )
+            print(format_trades_report(trades))
             return 0
         case "reset":
             result = asyncio.run(
                 reset_program(
-                    db_path=args.db_path,
-                    config_path=args.config,
-                    clear_redis=not args.no_redis,
+                    db_path=args.db_path, config_path=args.config, clear_redis=not args.no_redis
                 )
             )
             print(

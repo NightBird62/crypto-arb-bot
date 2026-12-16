@@ -24,15 +24,13 @@ from arb_bot.core.types import ZERO, ExchangeId
 
 @dataclass(frozen=True, slots=True)
 class ParsedWsMessage:
-    """Typed outcome of parsing a single inbound exchange WebSocket message."""
-
     quote: Quote | None = None
     has_server_ts: bool = False
     reconnect_reason: str | None = None
 
 
 class BaseWebSocketFeed(ExchangeFeed):
-    """Shared WebSocket reconnect, keepalive, RTT circuit-breaker, and quote refresh engine."""
+    """Shared WebSocket reconnect, keepalive, RTT circuit-breaker, and book invalidation engine."""
 
     def __init__(
         self,
@@ -41,15 +39,12 @@ class BaseWebSocketFeed(ExchangeFeed):
         pairs: Sequence[str],
         initial_backoff_s: int = 1,
         max_backoff_s: int = 60,
-        quote_refresh_interval_ms: int = 0,
         max_ws_rtt_ms: int = 1500,
         liveness_timeout_ms: int = 5000,
         clock_offset_provider: Callable[[ExchangeId], int | None] | None = None,
     ) -> None:
         if not pairs:
             raise ValueError(f"{type(self).__name__} requires at least one trading pair.")
-        if quote_refresh_interval_ms < 0:
-            raise ValueError("quote_refresh_interval_ms must be non-negative.")
         if max_ws_rtt_ms <= 0:
             raise ValueError("max_ws_rtt_ms must be positive.")
 
@@ -57,11 +52,9 @@ class BaseWebSocketFeed(ExchangeFeed):
         self._pairs = list(pairs)
         self._initial_backoff_s = initial_backoff_s
         self._max_backoff_s = max_backoff_s
-        self._quote_refresh_interval_ms = quote_refresh_interval_ms
         self._max_ws_rtt_ms = max_ws_rtt_ms
         self._liveness_timeout_ms = liveness_timeout_ms
         self._clock_offset_provider = clock_offset_provider
-
         self._symbol_map: dict[str, str] = {
             pair.replace("/", "").upper(): pair for pair in pairs
         }
@@ -73,7 +66,6 @@ class BaseWebSocketFeed(ExchangeFeed):
 
         self._last_quotes: dict[str, Quote] = {}
         self._last_orderbooks: dict[str, OrderBookSnapshot] = {}
-        self._last_emitted_ms: dict[str, int] = {}
         self._seen_symbols: set[str] = set()
         self._last_rx_monotonic_ms: int = 0
         self._last_ping_sent_mono_ms: int | None = None
@@ -85,15 +77,12 @@ class BaseWebSocketFeed(ExchangeFeed):
 
     @property
     def is_healthy(self) -> bool:
-        """Return True when the exchange WebSocket stream is actively responsive."""
         return self._healthy
 
     def get_latest_orderbook(self, symbol: str) -> OrderBookSnapshot | None:
-        """Return latest cached L2 OrderBookSnapshot for `symbol`, if available."""
         return self._last_orderbooks.get(symbol)
 
     def map_symbol(self, exchange_symbol: str) -> str:
-        """Map exchange symbol (e.g. SOLUSDT) to normalized pair (e.g. SOL/USDT)."""
         normalized = exchange_symbol.upper()
         if normalized in self._symbol_map:
             return self._symbol_map[normalized]
@@ -102,10 +91,8 @@ class BaseWebSocketFeed(ExchangeFeed):
         return normalized
 
     def _invalidate_cached_books(self) -> None:
-        """Immediately purge cached quotes, L2 orderbooks, and subclass sequence state."""
         self._last_quotes.clear()
         self._last_orderbooks.clear()
-        self._last_emitted_ms.clear()
         self._reset_exchange_state()
 
     def _mark_unhealthy(self, reason: str) -> None:
@@ -127,11 +114,9 @@ class BaseWebSocketFeed(ExchangeFeed):
         self,
         provider: Callable[[ExchangeId], int | None] | None,
     ) -> None:
-        """Attach or replace the exchange clock-offset callback."""
         self._clock_offset_provider = provider
 
     def get_latency_metrics(self) -> ExchangeTelemetry | None:
-        """Return latest measured WebSocket RTT, feed latency, and health telemetry."""
         if (
             self._last_rtt_ms is None
             and self._last_feed_delay_ms is None
@@ -139,14 +124,13 @@ class BaseWebSocketFeed(ExchangeFeed):
             and not self._healthy
         ):
             return None
-        updated_ms = self._latency_updated_ms or clock_now_ms()
         return ExchangeTelemetry(
             exchange=self._exchange,
             network_rtt_ms=self._last_rtt_ms,
             feed_delay_ms=self._last_feed_delay_ms,
             healthy=self._healthy,
             unhealthy_reason=self._unhealthy_reason,
-            updated_at_ms=updated_ms,
+            updated_at_ms=self._latency_updated_ms or clock_now_ms(),
         )
 
     @staticmethod
@@ -164,7 +148,6 @@ class BaseWebSocketFeed(ExchangeFeed):
 
     @staticmethod
     def _parse_sequence_id(raw_seq: object) -> tuple[int | None, bool]:
-        """Parse an optional integer sequence ID; return `(parsed_int_or_none, is_malformed)`."""
         if raw_seq is None:
             return None, False
         if isinstance(raw_seq, bool):
@@ -173,13 +156,10 @@ class BaseWebSocketFeed(ExchangeFeed):
             parsed = int(str(raw_seq).strip())
         except (TypeError, ValueError):
             return None, True
-        if parsed < 0:
-            return None, True
-        return parsed, False
+        return (parsed, False) if parsed >= 0 else (None, True)
 
     @staticmethod
     def _parse_decimal_pair(raw_price: object, raw_volume: object) -> tuple[Decimal, Decimal] | None:
-        """Parse `(price, volume)` into finite non-negative Decimals without touching float."""
         if raw_price is None or raw_volume is None:
             return None
         if isinstance(raw_price, (bool, float)) or isinstance(raw_volume, (bool, float)):
@@ -193,9 +173,7 @@ class BaseWebSocketFeed(ExchangeFeed):
             volume = raw_volume if isinstance(raw_volume, Decimal) else Decimal(v_str)
         except (TypeError, ValueError, InvalidOperation):
             return None
-        if not price.is_finite() or not volume.is_finite():
-            return None
-        if price <= ZERO or volume < ZERO:
+        if not price.is_finite() or not volume.is_finite() or price <= ZERO or volume < ZERO:
             return None
         return price, volume
 
@@ -213,15 +191,11 @@ class BaseWebSocketFeed(ExchangeFeed):
             if not isinstance(level, (list, tuple)) or len(level) < 2:
                 continue
             parsed = cls._parse_decimal_pair(level[0], level[1])
-            if parsed is None:
-                continue
-            price, volume = parsed
-            if volume > ZERO:
-                agg[price] = agg.get(price, ZERO) + volume
+            if parsed is not None and parsed[1] > ZERO:
+                agg[parsed[0]] = agg.get(parsed[0], ZERO) + parsed[1]
         return tuple(sorted(agg.items(), key=lambda lvl: lvl[0], reverse=descending))
 
     def _record_pong_rtt(self) -> str | None:
-        """Record pong RTT, trip circuit breaker if over limit, and wake ping waiter."""
         self._pong_event.set()
         ping_sent_ms = self._last_ping_sent_mono_ms
         self._last_ping_sent_mono_ms = None
@@ -239,7 +213,8 @@ class BaseWebSocketFeed(ExchangeFeed):
                 reason,
             )
             return reason
-        self._mark_healthy()
+        if self._healthy or self._unhealthy_reason is None:
+            self._mark_healthy()
         logger.debug("Measured {} WebSocket RTT: {}ms", self._exchange.value.capitalize(), rtt)
         return None
 
@@ -260,7 +235,6 @@ class BaseWebSocketFeed(ExchangeFeed):
         interval_s: int,
         timeout_s: int,
     ) -> None:
-        """Send periodic JSON ping frames and await `self._pong_event` without busy-polling."""
         ex_label = self._exchange.value.capitalize()
         delay_s = min(1, interval_s)
         while self._running:
@@ -276,13 +250,11 @@ class BaseWebSocketFeed(ExchangeFeed):
             except asyncio.CancelledError:
                 raise
             except (WebSocketException, OSError, TimeoutError, RuntimeError) as exc:
-                reason = f"ws_ping_send_error({type(exc).__name__})"
-                self._mark_unhealthy(reason)
+                self._mark_unhealthy(f"ws_ping_send_error({type(exc).__name__})")
                 logger.warning("{} WebSocket ping send failed ({}); forcing reconnect", ex_label, exc)
                 await self._close_ws_quietly(ws, timeout=5)
                 return
 
-            logger.debug("Sent {} WebSocket ping", ex_label)
             try:
                 await asyncio.wait_for(self._pong_event.wait(), timeout=timeout_s)
             except asyncio.CancelledError:
@@ -301,7 +273,6 @@ class BaseWebSocketFeed(ExchangeFeed):
         interval_s: int,
         timeout_s: int,
     ) -> None:
-        """Measure protocol-level WebSocket ping/pong RTT and trip circuit breaker on timeout/lag."""
         if not hasattr(ws, "ping") or not callable(ws.ping):
             return
         ex_label = self._exchange.value.capitalize()
@@ -335,60 +306,29 @@ class BaseWebSocketFeed(ExchangeFeed):
                 return
 
     def _compute_backoff_delay(self, backoff_s: int) -> float:
-        jittered = backoff_s * random.uniform(0.75, 1.25)
-        return min(float(self._max_backoff_s), max(0.1, jittered))
-
-    def _build_refresh_quotes(self, now_mono_ms: int) -> list[Quote]:
-        """Re-emit standing BBO quotes only when explicitly configured and feed is healthy."""
-        if self._quote_refresh_interval_ms <= 0 or not self._healthy:
-            return []
-        if (now_mono_ms - self._last_rx_monotonic_ms) > self._liveness_timeout_ms:
-            return []
-
-        refreshed: list[Quote] = []
-        refresh_ts_ms = clock_now_ms() + self._get_clock_offset_ms()
-        for symbol, last_quote in self._last_quotes.items():
-            last_emitted = self._last_emitted_ms.get(symbol, 0)
-            if now_mono_ms - last_emitted < self._quote_refresh_interval_ms:
-                continue
-            self._last_emitted_ms[symbol] = now_mono_ms
-            if symbol in self._last_orderbooks:
-                self._last_orderbooks[symbol] = replace(
-                    self._last_orderbooks[symbol],
-                    timestamp_ms=refresh_ts_ms,
-                )
-            refreshed.append(replace(last_quote, timestamp_ms=refresh_ts_ms))
-        return refreshed
+        return min(float(self._max_backoff_s), max(0.1, backoff_s * random.uniform(0.75, 1.25)))
 
     @abstractmethod
-    def _build_connect_url(self) -> str:
-        """Return WebSocket URL to connect to."""
+    def _build_connect_url(self) -> str: ...
 
     def _reset_exchange_state(self) -> None:
-        """Reset subclass-specific caches before opening a new WebSocket connection."""
         return None
 
     async def _on_connected(self, ws: ClientConnection) -> None:
-        """Send initial subscription frames after opening the WebSocket connection."""
         return None
 
     def _create_keepalive_task(self, ws: ClientConnection) -> asyncio.Task[None] | None:
-        """Start background keepalive / RTT probe task for `ws`."""
         return None
 
     @abstractmethod
-    def _parse_frame(self, raw_message: str | bytes) -> ParsedWsMessage:
-        """Parse an exchange payload into a `ParsedWsMessage` without mutable side-flags."""
+    def _parse_frame(self, raw_message: str | bytes) -> ParsedWsMessage: ...
 
     def parse_message(self, raw_message: str | bytes) -> Quote | None:
-        """Parse a raw exchange JSON payload into a validated Quote, if present."""
         return self._parse_frame(raw_message).quote
 
     async def connect(self) -> None:
-        """Establish WebSocket connection, reset caches, subscribe, and start keepalive."""
         if self._ws is not None:
             return
-
         self._invalidate_cached_books()
         self._seen_symbols.clear()
         self._pong_event.clear()
@@ -413,7 +353,6 @@ class BaseWebSocketFeed(ExchangeFeed):
         self._ping_task = self._create_keepalive_task(self._ws)
 
     async def _cleanup_connection(self, *, invalidate_books: bool = True) -> None:
-        """Cancel keepalive task, close active WebSocket, and purge stale orderbook caches."""
         ex_label = self._exchange.value.capitalize()
         if invalidate_books:
             self._invalidate_cached_books()
@@ -438,7 +377,6 @@ class BaseWebSocketFeed(ExchangeFeed):
                 self._ws = None
 
     async def disconnect(self) -> None:
-        """Gracefully stop stream, invalidate cached books, and close WebSocket connection."""
         self._running = False
         had_ws = self._ws is not None
         self._mark_unhealthy("stopped")
@@ -459,16 +397,9 @@ class BaseWebSocketFeed(ExchangeFeed):
             raise TimeoutError(
                 f"{ex_label} WebSocket unhealthy ({self._unhealthy_reason}); reconnecting"
             )
-        raise OSError(
-            f"{ex_label} keepalive task exited ({self._unhealthy_reason or 'closed'})"
-        )
+        raise OSError(f"{ex_label} keepalive task exited ({self._unhealthy_reason or 'closed'})")
 
-    def _process_parsed_frame(
-        self,
-        parsed: ParsedWsMessage,
-        *,
-        now_mono_ms: int,
-    ) -> Quote | None:
+    def _process_parsed_frame(self, parsed: ParsedWsMessage) -> Quote | None:
         ex_label = self._exchange.value.capitalize()
         if parsed.reconnect_reason is not None:
             self._invalidate_cached_books()
@@ -486,13 +417,13 @@ class BaseWebSocketFeed(ExchangeFeed):
             if 0 <= feed_delay <= 60_000:
                 self._last_feed_delay_ms = feed_delay
                 self._latency_updated_ms = local_ts_ms
-                if feed_delay > self._max_ws_rtt_ms:
-                    reason = f"feed_delay_exceeded({feed_delay}ms>{self._max_ws_rtt_ms}ms)"
-                    self._mark_unhealthy(reason)
-                    self._invalidate_cached_books()
-                    raise TimeoutError(
-                        f"{ex_label} feed lag {feed_delay}ms exceeded max {self._max_ws_rtt_ms}ms"
-                    )
+            if feed_delay > self._max_ws_rtt_ms:
+                reason = f"feed_delay_exceeded({feed_delay}ms>{self._max_ws_rtt_ms}ms)"
+                self._mark_unhealthy(reason)
+                self._invalidate_cached_books()
+                raise TimeoutError(
+                    f"{ex_label} feed lag {feed_delay}ms exceeded max {self._max_ws_rtt_ms}ms"
+                )
             emitted_ts_ms = quote.timestamp_ms
         else:
             emitted_ts_ms = local_ts_ms + clock_offset_ms
@@ -510,11 +441,9 @@ class BaseWebSocketFeed(ExchangeFeed):
             and self._last_orderbooks[live_quote.symbol].timestamp_ms != emitted_ts_ms
         ):
             self._last_orderbooks[live_quote.symbol] = replace(
-                self._last_orderbooks[live_quote.symbol],
-                timestamp_ms=emitted_ts_ms,
+                self._last_orderbooks[live_quote.symbol], timestamp_ms=emitted_ts_ms
             )
         self._last_quotes[live_quote.symbol] = live_quote
-        self._last_emitted_ms[live_quote.symbol] = now_mono_ms
         if live_quote.symbol not in self._seen_symbols:
             self._seen_symbols.add(live_quote.symbol)
             logger.info(
@@ -526,34 +455,23 @@ class BaseWebSocketFeed(ExchangeFeed):
             )
         return live_quote
 
-    async def _poll_single_connection(
-        self,
-        ws: ClientConnection,
-        poll_timeout_s: float,
-    ) -> AsyncIterator[Quote]:
+    async def _poll_single_connection(self, ws: ClientConnection) -> AsyncIterator[Quote]:
         ex_label = self._exchange.value.capitalize()
-        last_refresh_check_ms = monotonic_ms()
-
         while self._running:
             self._assert_keepalive_healthy()
             try:
-                raw_message = await asyncio.wait_for(ws.recv(), timeout=poll_timeout_s)
+                raw_message = await asyncio.wait_for(ws.recv(), timeout=1.0)
             except TimeoutError:
-                now_mono_ms = monotonic_ms()
-                silence_ms = now_mono_ms - self._last_rx_monotonic_ms
+                silence_ms = monotonic_ms() - self._last_rx_monotonic_ms
                 if silence_ms > self._liveness_timeout_ms:
                     self._mark_unhealthy(f"ws_silent({silence_ms}ms)")
                     self._invalidate_cached_books()
                     raise TimeoutError(
                         f"{ex_label} WebSocket silent for {silence_ms}ms; reconnecting"
                     ) from None
-                last_refresh_check_ms = now_mono_ms
-                for refresh_quote in self._build_refresh_quotes(now_mono_ms):
-                    yield refresh_quote
                 continue
 
-            now_mono_ms = monotonic_ms()
-            self._last_rx_monotonic_ms = now_mono_ms
+            self._last_rx_monotonic_ms = monotonic_ms()
             try:
                 parsed = self._parse_frame(raw_message)
             except (ValueError, KeyError, TypeError, InvalidOperation, ModelValidationError) as exc:
@@ -565,28 +483,14 @@ class BaseWebSocketFeed(ExchangeFeed):
                 )
                 continue
 
-            live_quote = self._process_parsed_frame(parsed, now_mono_ms=now_mono_ms)
+            live_quote = self._process_parsed_frame(parsed)
             if live_quote is not None:
                 yield live_quote
 
-            if (
-                self._quote_refresh_interval_ms > 0
-                and now_mono_ms - last_refresh_check_ms >= self._quote_refresh_interval_ms
-            ):
-                last_refresh_check_ms = now_mono_ms
-                for refresh_quote in self._build_refresh_quotes(now_mono_ms):
-                    yield refresh_quote
-
     async def stream_quotes(self) -> AsyncIterator[Quote]:
-        """Yield normalized Quote events with exponential backoff and jitter on reconnect."""
         self._running = True
         ex_label = self._exchange.value.capitalize()
         backoff_s = self._initial_backoff_s
-        poll_timeout_s = (
-            1.0
-            if self._quote_refresh_interval_ms <= 0 or self._quote_refresh_interval_ms >= 1000
-            else self._quote_refresh_interval_ms / 1000.0
-        )
 
         while self._running:
             try:
@@ -594,8 +498,8 @@ class BaseWebSocketFeed(ExchangeFeed):
                 ws = self._ws
                 if ws is None:
                     raise OSError(f"{ex_label} WebSocket connection was not established")
-                backoff_s = self._initial_backoff_s
-                async for quote in self._poll_single_connection(ws, poll_timeout_s):
+                async for quote in self._poll_single_connection(ws):
+                    backoff_s = self._initial_backoff_s
                     yield quote
             except asyncio.CancelledError:
                 self._mark_unhealthy("cancelled")
@@ -608,12 +512,7 @@ class BaseWebSocketFeed(ExchangeFeed):
                     self._mark_unhealthy(f"disconnected({type(exc).__name__})")
                 await self._cleanup_connection(invalidate_books=True)
                 delay_s = self._compute_backoff_delay(backoff_s)
-                logger.warning(
-                    "{} WebSocket error: {}. Reconnecting in {:.2f}s...",
-                    ex_label,
-                    exc,
-                    delay_s,
-                )
+                logger.warning("{} WebSocket error: {}. Reconnecting in {:.2f}s...", ex_label, exc, delay_s)
                 backoff_s = min(backoff_s * 2, self._max_backoff_s)
                 if self._running:
                     await asyncio.sleep(delay_s)

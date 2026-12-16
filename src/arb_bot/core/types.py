@@ -16,94 +16,54 @@ PRICE_QUANTIZE = Decimal("0.000000000001")
 
 
 class _ParseableStrEnum(StrEnum):
-    """Base StrEnum providing case-insensitive, whitespace-trimmed `.parse()`."""
-
-    @classmethod
-    def _invalid_value_message(cls, value: str) -> str:
-        valid = ", ".join(f"'{m.value}'" for m in cls)
-        return f"Invalid {cls.__name__} '{value}'; expected one of: {valid}."
-
     @classmethod
     def parse(cls, value: Self | str) -> Self:
-        """Parse a string or enum instance case-insensitively into `cls`."""
         if isinstance(value, cls):
             return value
         if not isinstance(value, str):
             raise ValueError(
                 f"{cls.__name__} must be str or {cls.__name__}, got {type(value).__name__}."
             )
-        normalized = value.strip().lower()
         try:
-            return cls(normalized)
+            return cls(value.strip().lower())
         except ValueError as exc:
-            raise ValueError(cls._invalid_value_message(value)) from exc
+            valid = ", ".join(f"'{m.value}'" for m in cls)
+            raise ValueError(f"Invalid {cls.__name__} '{value}'; expected one of: {valid}.") from exc
 
 
 class ExchangeId(_ParseableStrEnum):
-    """Canonical spot exchange identifiers."""
-
     BINANCE = "binance"
     BYBIT = "bybit"
     OKX = "okx"
 
-    @classmethod
-    def _invalid_value_message(cls, value: str) -> str:
-        return f"Unsupported exchange '{value}'."
-
 
 class Side(_ParseableStrEnum):
-    """Order execution side."""
-
     BUY = "buy"
     SELL = "sell"
 
-    @classmethod
-    def _invalid_value_message(cls, value: str) -> str:
-        return f"Invalid side '{value}'; expected 'buy' or 'sell'."
-
 
 class OrderType(_ParseableStrEnum):
-    """Supported execution order types."""
-
     MARKET = "market"
     LIMIT_IOC = "limit_ioc"
 
-    @classmethod
-    def _invalid_value_message(cls, value: str) -> str:
-        return f"Unsupported order_type '{value}'; expected 'market' or 'limit_ioc'."
-
 
 class FeeMode(_ParseableStrEnum):
-    """Trading fee currency settlement convention."""
-
     QUOTE_ALWAYS = "quote_always"
     BASE_ON_BUY = "base_on_buy"
 
-    @classmethod
-    def _invalid_value_message(cls, value: str) -> str:
-        return f"Unsupported fee_currency_mode '{value}'; expected 'quote_always' or 'base_on_buy'."
-
 
 class ExecutionStatus(_ParseableStrEnum):
-    """Explicit outcome variants for arbitrage execution."""
-
     FULL_ARBITRAGE = "full_arbitrage"
     ONE_LEG_UNWOUND = "one_leg_unwound"
     ONE_LEG_FAILED = "one_leg_failed"
     REJECTED_PRE_TRADE = "rejected_pre_trade"
 
-    @classmethod
-    def _invalid_value_message(cls, value: str) -> str:
-        return f"Unsupported execution status '{value}'."
-
     @property
     def is_full_success(self) -> bool:
-        """Return True only when both legs filled cleanly without emergency unwind."""
         return self is ExecutionStatus.FULL_ARBITRAGE
 
     @property
     def is_executed(self) -> bool:
-        """Return True when at least one order leg executed and generated realized PnL/fees."""
         return self in (
             ExecutionStatus.FULL_ARBITRAGE,
             ExecutionStatus.ONE_LEG_UNWOUND,
@@ -112,47 +72,18 @@ class ExecutionStatus(_ParseableStrEnum):
 
 
 class LatencyMode(_ParseableStrEnum):
-    """Latency simulation operating mode."""
-
     LIVE = "live"
     HYBRID = "hybrid"
     STATIC = "static"
 
-    @classmethod
-    def _invalid_value_message(cls, value: str) -> str:
-        return f"Invalid latency_mode '{value}'; expected 'live', 'hybrid', or 'static'."
-
-
-class LatencyLeg(_ParseableStrEnum):
-    """Latency sampling leg type."""
-
-    ORDER = "order"
-    FEED = "feed"
-
-    @classmethod
-    def _invalid_value_message(cls, value: str) -> str:
-        return f"Invalid latency leg '{value}'; expected 'order' or 'feed'."
-
 
 class RebalanceEventKind(_ParseableStrEnum):
-    """Lifecycle stages for portfolio rebalance events."""
-
     REBALANCED = "rebalanced"
     TRANSFER_INITIATED = "transfer_initiated"
-    TRANSFER_SETTLED = "transfer_settled"
-
-    @classmethod
-    def _invalid_value_message(cls, value: str) -> str:
-        return f"Invalid rebalance event kind '{value}'."
 
 
-def to_strict_decimal(
-    value: Any,
-    field_name: str,
-    *,
-    require_finite: bool = True,
-) -> Decimal:
-    """Convert Decimal/str/int to Decimal while strictly rejecting float, bool, and non-finite values."""
+def to_strict_decimal(value: Any, field_name: str, *, require_finite: bool = True) -> Decimal:
+    """Convert Decimal/str/int to Decimal while rejecting float, bool, and non-finite inputs."""
     if isinstance(value, (float, bool)):
         raise ValueError(
             f"Float and boolean values are strictly forbidden for {field_name}; "
@@ -174,7 +105,7 @@ def to_strict_decimal(
 
 
 def to_strict_int(value: Any, field_name: str) -> int:
-    """Convert int/str to int while strictly rejecting bool and float."""
+    """Convert int/str to int while rejecting bool and float."""
     if isinstance(value, (bool, float)):
         raise ValueError(f"{field_name} must be an integer, got {type(value).__name__}.")
     if isinstance(value, int):
@@ -188,7 +119,6 @@ def to_strict_int(value: Any, field_name: str) -> int:
 
 
 def split_pair(pair: str) -> tuple[str, str]:
-    """Split and validate a `BASE/QUOTE` symbol into uppercase `(base, quote)` assets."""
     if not isinstance(pair, str):
         raise ValueError(f"Trading pair must be str, got {type(pair).__name__}.")
     parts = pair.split("/")
@@ -198,7 +128,6 @@ def split_pair(pair: str) -> tuple[str, str]:
 
 
 def normalize_pair(raw_pair: str) -> str:
-    """Normalize a raw pair such as `sol/usdt` or `SOLUSDT` into `BASE/QUOTE`."""
     cleaned = raw_pair.strip().upper()
     if "/" in cleaned:
         base, quote = split_pair(cleaned)
@@ -209,13 +138,12 @@ def normalize_pair(raw_pair: str) -> str:
 
 
 def to_exchange_symbol(pair: str) -> str:
-    """Convert canonical `BASE/QUOTE` pair into exchange concatenated symbol `BASEQUOTE`."""
     base, quote = split_pair(pair)
     return f"{base}{quote}"
 
 
 def median_int(values: Sequence[int]) -> int:
-    """Compute exact integer median of a non-empty sequence without using floats."""
+    """Compute exact integer median without using floats."""
     if not values:
         raise ValueError("median_int requires at least one value.")
     ordered = sorted(values)
@@ -235,7 +163,6 @@ def parse_taker_fees_map(
         | None
     ),
 ) -> dict[ExchangeId, Decimal]:
-    """Validate and normalize an optional exchange -> taker fee mapping into strict Decimals."""
     if taker_fees is None:
         return {}
     parsed: dict[ExchangeId, Decimal] = {}
